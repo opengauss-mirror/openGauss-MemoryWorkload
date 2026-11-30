@@ -1,0 +1,110 @@
+schema: deployment/1
+env_file: .env
+local_images_only: true
+name: mem0-direct-locomo
+agents:
+  claw:
+    skill: openclaw
+    image:
+      name: ${OPENCLAW_IMAGE}
+    command:
+    - openclaw
+    - gateway
+    - run
+    container_port: 18789
+    healthcheck_interval_seconds: 5
+    healthcheck:
+    - CMD
+    - node
+    - -e
+    - fetch('http://127.0.0.1:18789/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))
+    verify:
+      command:
+      - node
+      - -e
+      - (async()=>{if(!(await fetch(process.env.MEMORY_URL+'/health')).ok)throw Error('memory not ready');console.log(JSON.stringify({version:require('/app/package.json').version,endpoints:{MEMORY_URL:process.env.MEMORY_URL},reachable:{memory:true},effective_parameters:{}}))})().catch(e=>{console.error(e.message);process.exit(1)})
+      expected_version: 2026.6.9
+    client:
+      endpoint_env: OPENCLAW_GATEWAY_URL
+      environment_from:
+        OPENCLAW_GATEWAY_TOKEN: DIRECT_GATEWAY_TOKEN
+    environment:
+      OPENCLAW_CONFIG_PATH: /etc/openclaw.json
+    config_files:
+      runtime:
+        source: configs/openclaw-direct.json
+        target: /etc/openclaw.json
+        format: json
+        mode: '0644'
+        expand_env: true
+    service_endpoints:
+      MEMORY_URL: memory
+memories:
+  mem0:
+    skill: mem0
+    model_proxy:
+      image:
+        name: ${MEMORY_TOKEN_PROXY_IMAGE:-python:3.11-slim-bookworm}
+      llm_base_url: ${LLM_BASE_URL}
+      embedding_base_url: ${EMBEDDING_BASE_URL}
+      llm_environment: MEM0_MODEL_BASE_URL
+    client:
+      endpoint_env: MEM0_API_URL
+      environment_from:
+        MEM0_HTTP_PROFILE: MEM0_HTTP_PROFILE
+    image:
+      name: ${DIRECT_MEMORY_IMAGE}
+    container_port: 8000
+    service_endpoints:
+      VECTOR_URL: vector
+    healthcheck:
+    - CMD
+    - python
+    - -c
+    - import os,json,socket,urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=5); socket.create_connection(('vector',6333),3).close();
+      print(json.dumps(dict(version='http-health/1', endpoints={k:os.environ[k] for k in ['VECTOR_URL']}, reachable=dict.fromkeys(['vector'],True),
+      effective_parameters={})))
+    verify:
+      command:
+      - python
+      - -c
+      - import os,json,socket,urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=5);
+        socket.create_connection(('vector',6333),3).close(); print(json.dumps(dict(version='http-health/1', endpoints={k:os.environ[k]
+        for k in ['VECTOR_URL']}, reachable=dict.fromkeys(['vector'],True), effective_parameters={})))
+      expected_version: http-health/1
+    environment:
+      QDRANT_HOST: vector
+    environment_from:
+      MEM0_MODEL_BASE_URL: LLM_BASE_URL
+    config_files:
+      runtime:
+        source: configs/mem0-direct.yaml
+        target: /app/config.yaml
+        format: yaml
+        expand_env: true
+        mode: '0644'
+    state_mounts:
+    - target: /app/history
+combinations:
+- id: mem0-openclaw
+  benchmark: ${BENCHMARK_ID:-locomo}
+  agent: claw
+  memory: mem0
+  memory_integration: backend_direct
+  data_path: ${DATA_PATH}
+  vector: database
+vectors:
+  database:
+    image:
+      name: ${QDRANT_IMAGE}
+    container_port: 6333
+    healthcheck:
+    - CMD
+    - bash
+    - -ec
+    - exec 3<>/dev/tcp/127.0.0.1/6333
+    state_mounts:
+    - target: /qdrant/storage
+experiment:
+  fresh: true
+  cleanup_owned_deployment: true

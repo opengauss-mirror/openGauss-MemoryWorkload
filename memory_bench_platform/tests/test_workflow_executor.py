@@ -739,3 +739,63 @@ def test_preparation_only_bypasses_runtime_failure(tmp_path, monkeypatch, input_
         "failed", "skipped", "skipped" if input_error else "passed", "passed",
     ]
     assert calls == (["unrelated"] if input_error else ["first", "next", "unrelated"])
+
+
+
+def test_plugin_qa_receipts_allow_diagnostic_grading_without_confirming_run(tmp_path, monkeypatch):
+    from memory_bench_platform.cli import (
+        _apply_native_run_validity, _extract_case_result_rows, _summarize_native_evaluation,
+    )
+    from memory_bench_platform.protocol import MemoryPluginTaskOutput
+
+    proofs = {
+        "verified": {"recall_verified": True},
+        "unverified": {"recall_verified": False, "recall_verification_reason": "multiple receipts"},
+        "violation": {"qa_memory_status": "violation", "recall_verification_reason": "unauthorized_history_read"},
+    }
+
+    def agent(_skill, _request):
+        return {"status": "ok", "agent_answer": "answer"}
+
+    def plugin(_skill, request):
+        proof = proofs[request.task_id.split(":")[0]] if request.action == "after_agent" else {}
+        return MemoryPluginTaskOutput(status="ok", state="completed", output=proof)
+
+    monkeypatch.setattr("memory_bench_platform.workflow.run_agent_task", agent)
+    monkeypatch.setattr("memory_bench_platform.workflow.run_memory_plugin_task", plugin)
+    cases = [
+        CaseRecord(case_id=case_id, run_id="run", title=case_id, goal="answer",
+                   capability="memory/question-answering",
+                   reference={"evaluation_target": "qa_answer", "expected_answer": "answer",
+                              "expected_step_id": case_id})
+        for case_id in proofs
+    ]
+    steps = [
+        StepRecord(step_id=case_id, case_id=case_id, name="answer", operator_kind="agent",
+                   inputs={"question": "question", "metadata": {"purpose": "memory_qa"}})
+        for case_id in proofs
+    ]
+    context = WorkflowRuntimeContext(
+        run_id="run", run_dir=str(tmp_path), benchmark_id="locomo", agent_id="openclaw",
+        memory_integration="agent_plugin", memory_plugin_id="demo",
+        run_contract={"memory_plugin_runtime": {"actions": ["before_agent", "after_agent"]}},
+    )
+    output = execute_cases(run_id="run", agent_id="openclaw", cases=cases, steps=steps,
+                           execution_spec=ExecutionSpec(), runtime_context=context, run_dir=tmp_path)
+    judges = output["judge_results"]
+    results = output["step_results"]
+    assert all(result.passed is True for result in judges)
+    assert [row["qa_memory_verification"]["status"]
+            for row in _extract_case_result_rows(cases, judges, results)] == list(proofs)
+    summary = _apply_native_run_validity(_summarize_native_evaluation(cases, steps, judges, results))
+    verification = summary["qa_memory_verification"]
+    assert verification["answered"]["graded"] == 3
+    assert verification["verified"]["correct"] == 1
+    assert verification["verified_coverage"] == 0.3333
+    assert verification["violations"]["correct"] == 1
+    assert summary["evaluation_coverage"] == 1.0
+    assert summary["raw_benchmark_score"] == 1.0
+    assert summary["benchmark_score"] is None
+    assert set(summary["run_validity"]["reasons"]) == {
+        "qa_memory_recall_unverified", "qa_memory_access_violation",
+    }

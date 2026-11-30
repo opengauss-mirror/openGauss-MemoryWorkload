@@ -144,7 +144,7 @@ def test_native_exit_zero_does_not_hide_invalid_evaluation(tmp_path, monkeypatch
 
 @pytest.mark.parametrize('provider', ['ogmemory', 'mem0', 'openviking', 'hindsight', 'jiuwenmemory', 'memos'])
 @pytest.mark.parametrize("enable_parallel", [False, True])
-@pytest.mark.parametrize("benchmark", ["locomo", "longmemeval"])
+@pytest.mark.parametrize("benchmark", ["locomo", "longmemeval", "beam"])
 def test_shipped_examples_prepare_native_runtime(tmp_path, provider, monkeypatch, enable_parallel, benchmark):
     import shutil
     from dotenv import dotenv_values
@@ -160,9 +160,17 @@ def test_shipped_examples_prepare_native_runtime(tmp_path, provider, monkeypatch
     repo = Path(__file__).resolve().parents[2]
     shutil.copytree(repo / 'examples' / (provider + '-openclaw'), example)
     dataset = tmp_path / 'data.json'
-    dataset.write_text(json.dumps([SAMPLE, {**SAMPLE, "sample_id": "second-conversation"}]))
+    samples = [SAMPLE, {**SAMPLE, "sample_id": "second-conversation"}]
+    if benchmark == "beam":
+        samples = [{
+            "conversation_id": name,
+            "chat": [{"role": "user", "content": "Tea is my favourite drink."}],
+            "probing_questions": {"information_extraction": [
+                {"question": "Favourite drink?", "rubric": ["Mentions tea"]}]},
+        } for name in ("first", "second")]
+    dataset.write_text(json.dumps(samples))
     deployment = example / 'deployment.yaml'
-    template = deployment.read_text().replace("benchmark: locomo", f"benchmark: {benchmark}")
+    template = deployment.read_text()
     if enable_parallel:
         for setting in ("execution:", "  sample_concurrency: 2", "  qa_concurrency: 2", "  judge_concurrency: 4"):
             template = template.replace("  # " + setting, "  " + setting)
@@ -170,7 +178,7 @@ def test_shipped_examples_prepare_native_runtime(tmp_path, provider, monkeypatch
     native = tmp_path / 'backend.yaml'
     native.write_text('{}')
     values = dotenv_values(example / '.env.example', interpolate=False)
-    values.update(DATA_PATH=str(dataset), MEMORY_CONFIG_PATH=str(native))
+    values.update(BENCHMARK_ID=benchmark, DATA_PATH=str(dataset), MEMORY_CONFIG_PATH=str(native))
     spec = raw['combinations'][0]['plugin_runtime']
     if spec.get('upstream_plugin'):
         values['PLUGIN_PATH'] = str(fixture_root / spec['upstream_plugin'])
@@ -189,14 +197,40 @@ def test_shipped_examples_prepare_native_runtime(tmp_path, provider, monkeypatch
         mounts = prepare_instance_configs(group, target / 'configs')
         rendered = render_project(group, cfg.name, mounts, target)
         bindings = prepare_plugin_runtimes(group, target, rendered)
+        if provider in ("mem0", "memos", "hindsight"):
+            from memory_bench_platform.deployment_compose import TOKEN_PROXY_SERVICE, TOKEN_PROXY_URL
+            proxy = rendered["services"][TOKEN_PROXY_SERVICE]
+            assert "ports" not in proxy
+            assert proxy["healthcheck"]["interval"] == "5s"
+            expected_upstream = json.loads(proxy["environment"]["PROXY_CONFIG"])
+            assert expected_upstream["llm_base_url"] == values["LLM_BASE_URL"]
+            if provider == "hindsight":
+                memory = rendered["services"]["memory"]
+                assert memory["environment"]["HINDSIGHT_API_LLM_BASE_URL"] == TOKEN_PROXY_URL
+                assert expected_upstream["embedding_base_url"] is None
+                assert memory["depends_on"][TOKEN_PROXY_SERVICE]["condition"] == "service_healthy"
+            else:
+                assert expected_upstream["embedding_base_url"] == values["EMBEDDING_BASE_URL"]
+                for artifact in bindings.values():
+                    directory = Path(artifact["directory"])
+                    if provider == "mem0":
+                        config = json.loads((directory / "openclaw.json").read_text())
+                        oss = config["plugins"]["entries"]["openclaw-mem0"]["config"]["oss"]
+                        assert all(oss[k]["config"]["baseURL"] == TOKEN_PROXY_URL
+                                   for k in ("llm", "embedder"))
+                    else:
+                        cfg = yaml.safe_load((directory / "memos/config.yaml").read_text())
+                        assert all(cfg[k]["endpoint"] == TOKEN_PROXY_URL for k in ("llm", "embedding"))
         assert len(bindings) == (2 if enable_parallel else 1)
         binding = bindings[provider + '-openclaw']
     output = json.loads((Path(binding['directory']) / 'openclaw.json').read_text())
+    assert output['models']['providers']['bench']['baseUrl'] == values['LLM_BASE_URL']
     assert output['models']['providers']['bench']['apiKey'] == values['LLM_API_KEY']
     assert output['agents']['defaults']['model']['primary'] == 'bench/' + values['LLM_MODEL']
     if provider == 'mem0':
         oss = output['plugins']['entries']['openclaw-mem0']['config']['oss']
-        assert oss['embedder']['config']['embeddingDims'] == 1024
+        assert 'embeddingDims' not in oss['embedder']['config']
+        assert oss['vectorStore']['config']['embeddingModelDims'] == 1024
     if provider == 'ogmemory':
         native = yaml.safe_load(Path(mounts['memory'][0]['source']).read_text())
         assert native['llm']['api_key'] == '${LLM_API_KEY}'

@@ -219,7 +219,9 @@ def test_invalid_qa_preserves_proof_and_releases_only_qa_lease(tmp_path,monkeypa
     monkeypatch.setattr(a,'audit_session',lambda *args:{'qa_valid':False,'unauthorized_successful_reads':1})
     request={'action':'after_agent','runtime_context':{'run_dir':str(tmp_path)},'inputs':{'check_context':pending,'agent_result':{'status':'ok','output':{'session_handle':{'session_id':'uuid','gateway_session_key':'agent:main:q'}}}}}
     response=a.dispatch(request,tmp_path,{'container':'test'}, {})
-    assert response['status']=='failed' and response['error']['type']=='InvalidQARead'
+    assert response['status']=='ok'
+    assert response['output']['qa_memory_status']=='violation'
+    assert response['output']['qa_valid'] is False
     assert response['output']['qa_valid'] is False
     assert json.loads(Path(response['output']['receipt']).read_text())['read_audit']['unauthorized_successful_reads']==1
     assert json.loads((tmp_path/'phase.json').read_text())['pending'] is None

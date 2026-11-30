@@ -5,6 +5,7 @@ import runpy
 
 ROOT = Path(__file__).resolve().parent
 COMMON = runpy.run_path(str(ROOT.parent.parent / "scripts/deployment_openclaw.py"))
+MODEL_PROXY = True
 MEMORY_PLACEMENT = "agent"
 PLUGIN = "openclaw-mem0"
 MUTABLE = ("autoCapture", "autoRecall", "userId")
@@ -41,6 +42,10 @@ def prepare(spec, context):
     path = directory / "openclaw.json"
     config = json.loads(path.read_text())
     config["gateway"]["bind"] = "lan"
+    if proxy_url := context.get("model_proxy_url"):
+        oss = config["plugins"]["entries"][PLUGIN]["config"]["oss"]
+        oss["llm"]["config"]["baseURL"] = proxy_url
+        oss["embedder"]["config"]["baseURL"] = proxy_url
     adapter["save"](path, config)
     provenance_path = directory / "provenance.json"
     provenance = json.loads(provenance_path.read_text())

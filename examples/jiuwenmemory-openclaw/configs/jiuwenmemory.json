@@ -1,0 +1,50 @@
+{
+  "profile": "local",
+  "memory_api": {
+    "globals": {
+      "vector_enabled": true,
+      "graph_enabled": false,
+      "rerank_enabled": false,
+      "chunk_size": 512,
+      "llm_model": "${MEMORY_LLM_MODEL}",
+      "llm_base_url": "${JIUWEN_LLM_BASE_URL:-http://127.0.0.1:8799/v1}",
+      "llm_api_key": "${LLM_API_KEY}",
+      "llm_max_tokens": 4096,
+      "embedder_model": "${EMBEDDING_MODEL}",
+      "embedder_base_url": "${JIUWEN_EMBEDDER_BASE_URL:-http://127.0.0.1:8799/v1}",
+      "embedder_api_key": "${EMBEDDING_API_KEY}",
+      "embedder_dim": "${EMBEDDING_DIMENSION:int}"
+    },
+    "llm": {
+      "default": {
+        "target": "openai"
+      }
+    },
+    "embedder": {
+      "default": {
+        "target": "openai"
+      }
+    },
+    "extractor": {
+      "default": {
+        "target": "llm",
+        "params": {
+          "llm": "default"
+        }
+      }
+    },
+    "security": {
+      "default": {
+        "target": "standard",
+        "params": {
+          "authenticator": {
+            "target": "api_key",
+            "params": {
+              "root_api_key": "${MEMORY_API_KEY}"
+            }
+          }
+        }
+      }
+    }
+  }
+}

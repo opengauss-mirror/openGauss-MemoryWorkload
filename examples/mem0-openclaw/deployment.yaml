@@ -35,12 +35,17 @@ agents:
 memories:
   mem0:
     skill: mem0
+    model_proxy:
+      image:
+        name: ${MEMORY_TOKEN_PROXY_IMAGE:-python:3.11-slim-bookworm}
+      llm_base_url: ${LLM_BASE_URL}
+      embedding_base_url: ${EMBEDDING_BASE_URL}
     client:
       endpoint_env: MEMORY_API_URL
     placement: agent
 combinations:
 - id: mem0-openclaw
-  benchmark: locomo
+  benchmark: ${BENCHMARK_ID:-locomo}
   agent: claw
   memory: mem0
   memory_integration: agent_plugin

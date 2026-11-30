@@ -394,7 +394,8 @@ def _execute_case(
                         structured_output={
                             "output": unified_output,
                             "agent_status": operator_output.get("status"),
-                            "agent_answer": text_output if step.operator_kind == "agent" else "",
+                            "agent_answer": (operator_output.get("agent_answer") or text_output)
+                            if step.operator_kind == "agent" else "",
                             "text_output": text_output,
                             "stdout_text": str(operator_output.get("stdout", "")).strip(),
                             "raw": operator_output,

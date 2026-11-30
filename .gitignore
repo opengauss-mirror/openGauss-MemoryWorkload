@@ -17,3 +17,5 @@ data/
 examples/**/.env
 examples/**/.memory-bench/
 examples/**/runs/
+
+examples/**/.env.plugin

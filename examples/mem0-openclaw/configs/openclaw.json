@@ -32,8 +32,7 @@
               "config": {
                 "apiKey": "${EMBEDDING_API_KEY}",
                 "baseURL": "${EMBEDDING_BASE_URL}",
-                "model": "${EMBEDDING_MODEL}",
-                "embeddingDims": "${EMBEDDING_DIMENSION:int}"
+                "model": "${EMBEDDING_MODEL}"
               }
             },
             "llm": {

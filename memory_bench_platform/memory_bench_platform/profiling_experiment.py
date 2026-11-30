@@ -78,7 +78,8 @@ def run_experiment(config_path: Path, profiling_path: Path | None, cwd: Path, do
             raise RuntimeError("deployment is not ready: " + "; ".join(checked.drift))
         record("verify", "completed")
         before = set((cwd / "runs").glob(f"{config.name}-*/suite_summary.json"))
-        rc = run_deployment(config.name, cwd, None, docker, profiling_config=profiling_path)
+        accounting = {"owned_experiment": True} if owned and cleanup_owned_deployment else {}
+        rc = run_deployment(config.name, cwd, None, docker, profiling_config=profiling_path, **accounting)
         summaries = set((cwd / "runs").glob(f"{config.name}-*/suite_summary.json")) - before
         if len(summaries) != 1:
             raise RuntimeError("suite summary is missing or ambiguous")

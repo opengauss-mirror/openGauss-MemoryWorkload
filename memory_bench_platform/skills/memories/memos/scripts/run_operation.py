@@ -114,6 +114,7 @@ def run_operation(request, *, environ=None, urlopen=None):
     opener = urlopen or urllib.request.build_opener(NoRedirect()).open
     started = time.monotonic()
     operation = {}
+    error = {}
     try:
         inputs = request.get("inputs") or {}
         scope = inputs.get("scope_id")
@@ -184,12 +185,15 @@ def run_operation(request, *, environ=None, urlopen=None):
                 raise ValueError("MemOS write result belongs to another scope")
             status = _wait_for_task(opener, base, headers, user, operation["task_id"], started + timeout)
             output.update(session_id=session, memory_count=len(data), scheduler_status=status)
+            if inputs.get("initial_ingest") is True and not data:
+                error = {"code": "IndexReadinessUnconfirmed",
+                         "message": "MemOS completed the first write but returned no memory IDs"}
         else:
             memories = _memories(data)
             output.update(memories=memories, top_k=limit,
                           evidence_text="\n\n".join(row["memory"] for row in memories))
-        response = {"status": "ok", "state": "completed", "operation": operation,
-                    "output": output, "metrics": [], "artifacts": [], "error": {}}
+        response = {"status": "failed" if error else "ok", "state": "failed" if error else "completed",
+                    "operation": operation, "output": output, "metrics": [], "artifacts": [], "error": error}
     except Exception as exc:
         # Do not include remote response bodies, URLs, credentials or prompts.
         response = {"status": "failed", "state": "failed", "operation": operation,

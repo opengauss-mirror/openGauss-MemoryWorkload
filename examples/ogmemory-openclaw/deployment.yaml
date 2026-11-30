@@ -37,16 +37,16 @@ memories:
       endpoint_env: OGMEM_API_URL
     image:
       name: ${MEMORY_IMAGE}
-    container_port: 8090
+    container_port: ${MEMORY_PORT:int}
     healthcheck:
     - CMD
     - python3
     - -c
-    - import json,os,urllib.request,yaml,psycopg2;from pathlib import Path;h=json.load(urllib.request.urlopen('http://127.0.0.1:8090/api/v1/health',timeout=5));assert
+    - import json,os,urllib.request,yaml,psycopg2;from pathlib import Path;h=json.load(urllib.request.urlopen('http://127.0.0.1:'+os.environ['BENCH_PORT']+os.environ['BENCH_HEALTH_PATH'],timeout=5));assert
       h.get('status')=='ok' and h.get('agfs') is True;c=yaml.safe_load(Path('/tmp/ogmem.resolved.yaml').read_text());db=psycopg2.connect(c['vector_db']['connection_string'],connect_timeout=5);cur=db.cursor();cur.execute("SELECT
       '[1,0]'::vector <=> '[1,0]'::vector");assert cur.fetchone()[0]==0;db.close();print(json.dumps({'version':'http-health/1','endpoints':{'VECTOR_URL':os.environ['VECTOR_URL']},'reachable':{'vector':True},'effective_parameters':{}}))
     environment:
-      BENCH_PORT: '8090'
+      BENCH_PORT: ${MEMORY_PORT}
       BENCH_HEALTH_PATH: /api/v1/health
       OGMEM_CONFIG: /etc/ogmem/config.yaml
       OPENGAUSS_HOST: vector
@@ -57,7 +57,7 @@ memories:
       command:
       - python3
       - -c
-      - import json,os,urllib.request,yaml,psycopg2;from pathlib import Path;h=json.load(urllib.request.urlopen('http://127.0.0.1:8090/api/v1/health',timeout=5));assert
+      - import json,os,urllib.request,yaml,psycopg2;from pathlib import Path;h=json.load(urllib.request.urlopen('http://127.0.0.1:'+os.environ['BENCH_PORT']+os.environ['BENCH_HEALTH_PATH'],timeout=5));assert
         h.get('status')=='ok' and h.get('agfs') is True;c=yaml.safe_load(Path('/tmp/ogmem.resolved.yaml').read_text());db=psycopg2.connect(c['vector_db']['connection_string'],connect_timeout=5);cur=db.cursor();cur.execute("SELECT
         '[1,0]'::vector <=> '[1,0]'::vector");assert cur.fetchone()[0]==0;db.close();print(json.dumps({'version':'http-health/1','endpoints':{'VECTOR_URL':os.environ['VECTOR_URL']},'reachable':{'vector':True},'effective_parameters':{}}))
       expected_version: http-health/1
@@ -85,7 +85,7 @@ memories:
     - target: /data/chroma
 combinations:
 - id: ogmemory-openclaw
-  benchmark: locomo
+  benchmark: ${BENCHMARK_ID:-locomo}
   agent: claw
   memory: ogmemory
   memory_integration: agent_plugin

@@ -1,0 +1,19 @@
+llm:
+  provider: openai
+  config:
+    model: ${LLM_MODEL}
+    api_key: ${LLM_API_KEY}
+    openai_base_url: $${MEM0_MODEL_BASE_URL}
+embedder:
+  provider: openai
+  config:
+    model: ${EMBEDDING_MODEL}
+    api_key: ${EMBEDDING_API_KEY}
+    openai_base_url: $${MEM0_MODEL_BASE_URL}
+vector_store:
+  provider: qdrant
+  config:
+    host: $${QDRANT_HOST}
+    port: 6333
+    collection_name: memories
+    embedding_model_dims: ${EMBEDDING_DIMENSION:int}

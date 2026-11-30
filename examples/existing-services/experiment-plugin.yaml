@@ -1,0 +1,10 @@
+schema: experiment/1
+env_file: .env.plugin
+run:
+  benchmark: ${BENCHMARK_ID:-locomo}
+  agent: openclaw
+  memory_backend: ${MEMORY_BACKEND:-ogmemory}
+  memory_integration: agent_plugin
+  data_path: ${DATA_PATH}
+  qa_concurrency: 1
+  judge_concurrency: 1

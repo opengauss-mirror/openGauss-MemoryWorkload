@@ -3,13 +3,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
+import os
 from pathlib import Path
 
-from .deployment_config import DeploymentGroup, Service
+from .deployment_config import DeploymentGroup, Mount, Service
 from .paths import SKILLS_ROOT
 
 
 _ESCAPED_LITERALS = "x-workload-escaped-literals"
+_PROXY_BYPASS_ENV = ("NO_PROXY", "no_proxy")
 _OPENCLAW_DNS_SCRIPT = "/opt/memory-bench/ipv4_provider_dns.cjs"
 
 
@@ -43,7 +46,9 @@ def _service(template: Service, root: Path, mounts: list[dict[str, object]], net
     result: dict[str, object] = {"image": template.image.name, "networks": networks,
                                   "healthcheck": {"test": template.healthcheck},
                                   "environment": {**template.environment,
-                                                  **{name: "${" + source + "}" for name, source in template.environment_from.items()},
+                                                  **{name: os.environ.get(source, "") if name in _PROXY_BYPASS_ENV
+                                                     else "${" + source + "}"
+                                                     for name, source in template.environment_from.items()},
                                                   **endpoint_vars}}
     if template.healthcheck_interval_seconds is not None:
         result["healthcheck"]["interval"] = f"{template.healthcheck_interval_seconds}s"
@@ -63,7 +68,7 @@ def _service(template: Service, root: Path, mounts: list[dict[str, object]], net
         options = result["environment"].get("NODE_OPTIONS", "").strip()
         result["environment"]["NODE_OPTIONS"] = f"{options} --require={_OPENCLAW_DNS_SCRIPT}".strip()
     for mount in template.config_mounts:
-        volumes.append({"type": "bind", "source": str((root / mount.source).resolve()),
+        volumes.append({"type": "bind", "source": str(mount.resolve_source(root)),
                         "target": mount.target, "read_only": True})
     for index, mount in enumerate(template.state_mounts):
         if mount.host_visible:
@@ -124,6 +129,43 @@ def _url(template: Service, name: str, endpoint_name: str | None = None) -> str:
     scheme = endpoint.endpoint_scheme if endpoint else template.endpoint_scheme
     port = endpoint.container_port if endpoint else template.container_port
     return f"{scheme}://{name}:{port}"
+
+
+
+TOKEN_PROXY_SERVICE = "memory_token_proxy"
+TOKEN_PROXY_URL = f"http://{TOKEN_PROXY_SERVICE}:8799/v1"
+
+
+def model_proxy_service(group):
+    spec = group.memory_template.model_proxy
+    if spec is None:
+        return None
+    settings = {"memory_backend": group.memory_template.skill, "llm_base_url": spec.llm_base_url,
+                "embedding_base_url": spec.embedding_base_url}
+    script = ("import json,os,sys; sys.path.insert(0,'/opt/workload'); "
+              "from token_proxy import serve_owned_config; "
+              "serve_owned_config(json.loads(os.environ['PROXY_CONFIG']),"
+              "'/audit',8799,host='0.0.0.0')")
+    return Service(image=spec.image, command=["python", "-c", script],
+                   environment={"PROXY_CONFIG": json.dumps(settings)},
+                   healthcheck=["CMD", "python", "-c",
+                                "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8799/health',timeout=2).close()"],
+                   healthcheck_interval_seconds=5,
+                   config_mounts=[Mount(builtin="token_proxy", target="/opt/workload/token_proxy.py")],
+                   state_mounts=[Mount(target="/audit", host_visible=True)])
+
+def _bypass_internal_proxy(services: dict) -> None:
+    host_values = [os.environ.get(name, "") for name in _PROXY_BYPASS_ENV]
+    for service in services.values():
+        networks = set(service["networks"])
+        peers = [name for name, other in services.items() if networks.intersection(other["networks"])]
+        environment = service["environment"]
+        values = [*host_values, *(environment.get(name, "") for name in _PROXY_BYPASS_ENV)]
+        domains = [domain.strip() for value in values
+                   for domain in value.split(",") if domain.strip()]
+        merged = "*" if "*" in domains else ",".join(
+            dict.fromkeys([*domains, "localhost", "127.0.0.1", "::1", *peers]))
+        environment.update(dict.fromkeys(_PROXY_BYPASS_ENV, merged))
 
 
 def render_project(group: DeploymentGroup, deployment_name: str,
@@ -208,6 +250,21 @@ def render_project(group: DeploymentGroup, deployment_name: str,
                                        *(part for name in names for part in ("--upstream", _url(template, name))),
                                        "--expected", str(combo.agent_replicas)]
             services[pool_name] = pool_service
+    if proxy := model_proxy_service(group):
+        spec = group.memory_template.model_proxy
+        if group.memory_template.placement == "agent":
+            consumers = [name for combo in group.combinations for name in combo.agent_services()]
+        else:
+            consumers = ["memory"]
+            for key in [spec.llm_environment, *spec.additional_environments]:
+                services["memory"]["environment"][key] = TOKEN_PROXY_URL
+        networks_for_proxy = sorted({network for name in consumers for network in services[name]["networks"]})
+        services[TOKEN_PROXY_SERVICE] = _service(proxy, group.source_root, [], networks_for_proxy, {}, [],
+                                                 TOKEN_PROXY_SERVICE, state_root)
+        services[TOKEN_PROXY_SERVICE]["entrypoint"] = []
+        for name in consumers:
+            services[name].setdefault("depends_on", {})[TOKEN_PROXY_SERVICE] = {"condition": "service_healthy"}
+    _bypass_internal_proxy(services)
     for name, service in services.items():
         for mount in service.get("volumes", []):
             if mount["type"] == "volume":

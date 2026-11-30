@@ -14,7 +14,8 @@ from pathlib import Path
 
 import yaml
 
-from .deployment_compose import compose_document, compose_expectations, render_project, required_resources
+from .deployment_compose import (TOKEN_PROXY_SERVICE, compose_document, compose_expectations,
+                                 model_proxy_service, render_project, required_resources)
 from .deployment_config import (DeploymentConfig, DeploymentGroup, PreparationStep, Service,
                                 _pointer_value, apply_config_overrides, load_deployment, resolve_groups)
 from .deployment_config_files import prepare_instance_configs
@@ -68,6 +69,8 @@ def _service_templates(group: DeploymentGroup, rendered: dict | None = None) -> 
     if group.memory_mock_template:
         result["mock_memory" if group.shared_memory_instance_id else "mock"] = group.memory_mock_template
     result.update({"mock_" + id_.replace("-", "_"): template for id_, template in group.agent_mocks.items()})
+    if proxy := model_proxy_service(group):
+        result[TOKEN_PROXY_SERVICE] = proxy
     if rendered is not None:
         result = {name: template for name, template in result.items() if name in rendered["services"]}
     return result
@@ -112,7 +115,7 @@ def _verify_service(docker: DockerClient, container_id: str, template: Service,
             if key in template.service_endpoints and result.get("endpoints", {}).get(key) != value:
                 issues.append(f"endpoint changed: {key}")
         for dependency in rendered.get("depends_on", {}):
-            if result.get("reachable", {}).get(dependency) is not True:
+            if dependency != TOKEN_PROXY_SERVICE and result.get("reachable", {}).get(dependency) is not True:
                 issues.append(f"dependency unreachable: {dependency}")
         expected = _expected_parameters(template, rendered.get("volumes", []))
         for name, value in expected.items():
@@ -320,6 +323,10 @@ def deploy(config_path: Path, cwd: Path, docker: DockerClient,
             group_dir = directory / group.project_key
             group_dir.mkdir(mode=0o700)
             for service in _service_templates(group).values():
+                for mount in service.config_mounts:
+                    if mount.builtin:
+                        source = mount.resolve_source(group.source_root)
+                        state.source_hashes[str(source)] = _hash(source)
                 for config_file in service.config_files.values():
                     source = (group.source_root / config_file.source).resolve()
                     state.source_hashes[str(source)] = _hash(source)

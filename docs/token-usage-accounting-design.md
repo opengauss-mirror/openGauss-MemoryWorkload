@@ -43,7 +43,7 @@ observed_system_llm_tokens = 记忆侧已知 LLM 小计 + 全部 Agent 已知 LL
 | OpenClaw Agent | 优先读取会话 JSONL 中本次新增 assistant usage，响应 usage 作为回退 | 隐藏子 Agent、SDK 内部重试及未归档请求可能不可见 |
 | 其他 Agent | 从原始响应读取 OpenAI 兼容 usage | 视作一次 Agent attempt 的汇总，不假设只发生一次模型调用 |
 | OpenViking | 读取流程原本已查询的明确 task 的 `result.token_usage.llm/embedding` | 主要覆盖历史任务；召回内部用量没有统一采集，不为统计额外查询任务或发起检索 |
-| oGMemory | 显式启用的独占实例 run 窗口计数器差值 | 默认不查询；必须声明独占实例，不能拆成逐 QA 实测消耗 |
+| oGMemory | 显式启用的独占实例 run 窗口计数器差值 | 独占实例可由一键实验自动确认，其他场景需要显式声明，不能拆成逐 QA 实测消耗 |
 | 通用模型请求采集 | 所有记忆系统可配置同一 OpenAI 兼容模型代理，逐请求读取 usage；后端名称仅作运行身份绑定 | 只覆盖经过代理的 LLM/Embedding；需单轮独占、端点可配置；不是任意协议或托管黑盒的自动适配 |
 | mem0 OSS 内部 | 使用上述通用采集器，无 mem0 专用代理或 CLI 分支 | Python 后端与官方 Node 插件分别通过原生端点配置接入 |
 
@@ -418,3 +418,24 @@ Workload 已实现的能力；本文第 2～8 节及对应代码才是当前范�
 - [mem0 官方 Python LLM](https://github.com/mem0ai/mem0/blob/main/mem0/llms/openai.py)、[Embedding](https://github.com/mem0ai/mem0/blob/main/mem0/embeddings/openai.py)：核对原生端点配置与 usage 返回边界。LLM 回调只覆盖该客户端，不等同于插件与 Embedding 的统一统计。
 - [mem0 官方 benchmark 模型客户端](https://github.com/mem0ai/memory-benchmarks/blob/main/benchmarks/common/llm_client.py)：回答客户端与记忆系统内部请求的边界分开核对，不假设 benchmark 的回答 usage 覆盖后端成本。
 - [ProsusAI MemEval token tracker](https://github.com/ProsusAI/MemEval/blob/807ae6d7d8a5b76f6fe964d5a581d96c036e2ac4/src/agents_memory/token_tracker.py)。
+
+## 一键实验自动接通
+
+当 experiment 新建并负责清理一个后端，且该后端只用于一个组合时，
+部署流程可自动为该组合配置记忆侧采集。已有服务默认按后端选择采集来源：oGMemory 和 OpenViking 使用原生用量，其余四种已适配系统使用模型代理。已有服务须提供独占容器或已接通代理的审计目录；OpenViking 直接使用任务回执。复用部署和共享多个组合的后端不会自动绑定独占计数窗口。设置了 MEMORY_BENCH_MEMORY_TOKEN_SOURCE
+时按用户选择处理。
+
+- oGMemory 使用容器身份和前后两次原生计数器快照。
+- Jiuwen 示例通过标有 token_proxy_audit 的独占 host_visible 状态挂载，
+  将既有代理的审计记录交给原有 model_proxy 采集器。代理端口限容器内访问，
+  代理仅处理记忆系统请求。实验清理前，运行档案会保存采集窗口的用量证据。
+- Mem0 和 MemOS 的一键部署示例在直连和插件两种模式下均将记忆侧 LLM 与 Embedding 请求转至专用代理，分别统计用量。
+- Hindsight 部署示例通过代理记录后端 LLM，其内置 Embedding 无代理用量。
+- OpenViking 沿用原生任务用量。
+
+声明 memory 服务的 model_proxy 后，Compose 会启动仅在组内网络可访问的代理，
+使用该组的私有审计目录。服务用多个环境变量配置模型地址时，可在 `model_proxy.additional_environments` 中列出其余需要转到同一代理的 `environment_from` 键。聊天与 Embedding 请求按接口路径发送到各自的上游，Agent 和 Judge 使用原来的地址。
+代理镜像须有 Python 和 CA 根证书。示例默认使用 python:3.11-slim-bookworm，
+可用 MEMORY_TOKEN_PROXY_IMAGE 选择本地等效镜像。legacy 部署配置未声明该字段时按原地址连接。
+
+缺失的 usage 和窗口结束时未完成的请求保留未知。Judge 仍单独于这份账目。
