@@ -566,13 +566,19 @@ def _dispatch(request, root, info, config):
             else:
                 state.pop(lease, None)
             output = {'checked': True, 'phase': pending['phase'], 'receipt': str(receipt), 'recall': recall}
-            if audit is not None and not audit['qa_valid']:
-                # Agent already completed and capture is disabled: release only this
-                # QA lease, preserving the invalid answer and all recorded usage.
-                save(state_path, state)
-                return {'protocol_version': 'memory-plugin/1', 'status': 'failed', 'state': 'failed',
-                        'output': {**output, 'qa_valid': False}, 'artifacts': [], 'metrics': [],
-                        'error': {'type': 'InvalidQARead', 'message': 'QA invalid: history read audit failed; see ' + str(receipt)}}
+            if audit is not None:
+                if audit.get('unauthorized_successful_reads'):
+                    output.update(qa_valid=False, qa_memory_status='violation',
+                                  recall_verification_reason='unauthorized_history_read')
+                elif not audit['qa_valid']:
+                    save(state_path, state)
+                    return {'protocol_version': 'memory-plugin/1', 'status': 'failed', 'state': 'failed',
+                            'output': {**output, 'qa_valid': False}, 'artifacts': [], 'metrics': [],
+                            'error': {'type': 'InvalidQARead', 'message': 'QA invalid: history read audit failed; see ' + str(receipt)}}
+                else:
+                    output['recall_verified'] = bool(recall and recall.get('recall_verified', True))
+                    if not output['recall_verified']:
+                        output['recall_verification_reason'] = (recall or {}).get('recall_verification_reason') or 'native_recall_receipt_missing'
         else:
             raise ValueError('Unsupported lifecycle action: ' + action)
     save(state_path, state)

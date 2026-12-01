@@ -105,3 +105,18 @@ def test_runtime_context_freezes_source_selection(tmp_path, monkeypatch):
     ctx = tokens.context(runtime)
     monkeypatch.setenv('MEMORY_BENCH_MEMORY_TOKEN_SOURCE', 'native')
     assert tokens.memory_source(ctx) == 'model_proxy'
+
+
+@pytest.mark.parametrize("mode", ["backend_direct", "agent_plugin"])
+@pytest.mark.parametrize("backend,source", [
+    ("ogmemory", "native"), ("openviking", "native"), ("mem0", "model_proxy"),
+    ("memos", "model_proxy"), ("jiuwenmemory", "model_proxy"), ("hindsight", "model_proxy"),
+])
+def test_default_memory_collector(tmp_path, monkeypatch, mode, backend, source):
+    monkeypatch.delenv("MEMORY_BENCH_MEMORY_TOKEN_SOURCE", raising=False)
+    runtime = SimpleNamespace(run_id="run", run_dir=str(tmp_path), memory_id=backend, memory_integration=mode)
+    ctx = tokens.context(runtime)
+    assert ctx["memory_token_source"] == source
+    assert collectors.resolve(ctx) is not None
+    monkeypatch.setenv("MEMORY_BENCH_MEMORY_TOKEN_SOURCE", "off")
+    assert collectors.resolve(tokens.context(runtime)) is None

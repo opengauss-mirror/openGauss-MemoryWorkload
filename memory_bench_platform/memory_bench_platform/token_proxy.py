@@ -177,7 +177,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = ROUTES.get(self.path)
-        if route is None:
+        if route is None or route[0] not in self.server.upstreams:
             self.reply(404, b'{"error":{"type":"unsupported_model_endpoint"}}')
             return
         try:
@@ -299,7 +299,7 @@ class Handler(BaseHTTPRequestHandler):
                                        outcome="succeeded" if status is not None and 200 <= status < 300 and error is None else "failed")
 
 
-def make_server(config, audit_dir, port=0):
+def make_server(config, audit_dir, port=0, *, host="127.0.0.1"):
     backend = config.get("memory_backend")
     if not isinstance(backend, str) or not backend.strip() or len(backend) > 128:
         raise ValueError("memory_backend must name the dedicated memory system")
@@ -308,14 +308,17 @@ def make_server(config, audit_dir, port=0):
         raise ValueError("jiuwen_source_id_guidance is a boolean option for JiuwenMemory only")
     upstreams = {}
     for kind in ("llm", "embedding"):
-        url = urlsplit(config[kind + "_base_url"])
+        value = config.get(kind + "_base_url")
+        if kind == "embedding" and value is None:
+            continue
+        url = urlsplit(value or "")
         if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password or url.query or url.fragment:
             raise ValueError("Use an HTTP(S) base URL without credentials, query or fragment")
         upstreams[kind] = url
     timeout = float(config.get("request_timeout_seconds", 900))
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("request_timeout_seconds must be finite and positive")
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
     try:
         server.audit = Audit(audit_dir, backend)
         server.jiuwen_source_id_guidance = guidance
@@ -327,7 +330,11 @@ def make_server(config, audit_dir, port=0):
 
 
 def serve(config_path, audit_dir, port):
-    server = make_server(json.loads(Path(config_path).read_text()), audit_dir, port)
+    serve_config(json.loads(Path(config_path).read_text()), audit_dir, port)
+
+
+def serve_config(config, audit_dir, port, *, host="127.0.0.1"):
+    server = make_server(config, audit_dir, port, host=host)
     print(json.dumps({"base_url": f"http://127.0.0.1:{server.server_port}/v1",
                       "audit_dir": str(server.audit.root), "proxy_id": server.audit.proxy_id}), flush=True)
     try:
@@ -336,3 +343,21 @@ def serve(config_path, audit_dir, port):
         pass
     finally:
         server.server_close()
+
+
+def serve_owned(config_path, audit_parent, port):
+    """Write private audit files as the owner of the deployment bind mount."""
+    serve_owned_config(json.loads(Path(config_path).read_text()), audit_parent, port)
+
+
+def serve_owned_config(config, audit_parent, port, *, host="127.0.0.1"):
+    audit_parent = Path(audit_parent)
+    if os.geteuid() == 0:
+        owner = audit_parent.stat()
+        os.setgroups([])
+        os.setgid(owner.st_gid)
+        os.setuid(owner.st_uid)
+    audit = audit_parent / "audit"
+    if audit.exists():
+        audit.rename(audit_parent / ("previous-" + uuid.uuid4().hex))
+    serve_config(config, audit, port, host=host)

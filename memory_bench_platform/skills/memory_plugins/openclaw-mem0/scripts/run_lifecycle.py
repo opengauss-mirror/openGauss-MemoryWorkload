@@ -1,4 +1,4 @@
-"""Dedicated OpenClaw runtime for the unmodified official @mem0/openclaw-mem0 1.2.0 plugin."""
+"""Dedicated OpenClaw runtime for the unmodified official @mem0/openclaw-mem0 1.2.1 plugin."""
 import argparse
 import fcntl
 import hashlib
@@ -34,8 +34,8 @@ def prepare_runtime(source, destination, upstream, runtime_dir=None, gateway_por
         raise ValueError("Invalid port, top_k or timeout")
     upstream = upstream.resolve()
     package = json.loads((upstream / "package.json").read_text())
-    if package.get("name") != "@mem0/openclaw-mem0" or package.get("version") != "1.2.0":
-        raise ValueError("Install official @mem0/openclaw-mem0@1.2.0 (receipt format is version-specific)")
+    if package.get("name") != "@mem0/openclaw-mem0" or package.get("version") not in {"1.2.0", "1.2.1"}:
+        raise ValueError("Install official @mem0/openclaw-mem0@1.2.1 (receipt format is version-specific)")
     config = json.loads(source.read_text())
     entry = dict(config.get("plugins", {}).get("entries", {}).get(PLUGIN, {}).get("config", {}))
     if entry.get("mode") != "open-source" or not entry.get("oss"):
@@ -148,12 +148,16 @@ class RecoverableRecallError(RuntimeError):
     pass
 
 
+class UnverifiedRecall(RecoverableRecallError):
+    pass
+
+
 class RecallTimeout(RecoverableRecallError):
     pass
 
 
 def native_receipt(text, phase):
-    # Official 1.2.0 logs do not carry request IDs. This check is valid only with
+    # Official 1.2.1 logs do not carry request IDs. This check is valid only with
     # an exclusive Gateway, serial calls, fresh sessions and a per-call log window.
     lines = [line for line in text.splitlines() if "openclaw-mem0:" in line]
     if any("capture failed:" in line for line in lines):
@@ -162,15 +166,12 @@ def native_receipt(text, phase):
     matches = [int(m[1]) for line in lines if (m := re.search(pattern, line))]
     if phase == "qa" and any("auto-captured" in line for line in lines):
         raise RuntimeError("Memory capture occurred during QA")
-    if len(matches) > 1:
-        error = RecoverableRecallError if phase == "qa" else RuntimeError
-        raise error("Multiple native receipts in one request window; exclusive Gateway required")
     if any("recall failed:" in line for line in lines):
         if phase == "qa":
             raise RecoverableRecallError("Official Mem0 recall failed; inspect Gateway logs")
         raise RuntimeError("Official Mem0 hook failed; inspect Gateway logs")
     if phase == "qa":
-        # Upstream 1.2.0 leaves its timeout timer armed even after success.
+        # Upstream 1.2.1 leaves its timeout timer armed even after success.
         # A timeout before injection is a failure; one after injection is that
         # known late warning. Drain timers before opening the next log window.
         for line in lines:
@@ -178,6 +179,9 @@ def native_receipt(text, phase):
                 break
             if "recall timed out" in line:
                 raise RecallTimeout("Official recall exceeded its deadline")
+    if len(matches) > 1:
+        error = UnverifiedRecall if phase == "qa" else RuntimeError
+        raise error("Multiple native receipts in one request window; exclusive Gateway required")
     return {"native_marker": "auto-captured" if phase == "ingest" else "injecting",
             "memory_count": matches[0],
             "native_log": next(line for line in lines if re.search(pattern, line))} if matches else None
@@ -207,15 +211,15 @@ def load_runtime():
     if not state_dir or Path(state_dir).resolve() != path.parent / "state":
         raise ValueError("OPENCLAW_STATE_DIR must use this runtime's state directory")
     gateway_container(path)
-    return path, config
+    return path, config, provenance["version"]
 
 
 def run(request):
-    path, config = load_runtime()
+    path, config, version = load_runtime()
     # Protect ownership and pending-request updates across lifecycle processes.
     with open(path.with_suffix(".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return dispatch(request, path, config)
+        return dispatch(request, path, config, version)
 
 
 def isolate_ingest_window(path, state):
@@ -240,7 +244,7 @@ def qa_lease_key(request):
     return 'pending'
 
 
-def dispatch(request, path, config):
+def dispatch(request, path, config, version):
     inputs = request.get("inputs", {})
     action = request.get("action") or inputs.get("action")
     owner = str(request.get("runtime_context", {}).get("run_dir") or "")
@@ -252,7 +256,7 @@ def dispatch(request, path, config):
     lease = qa_lease_key(request)
     output, artifacts = {}, []
     if action == "validate":
-        output = {"implementation": "official_mem0_openclaw", "package": "@mem0/openclaw-mem0", "version": "1.2.0"}
+        output = {"implementation": "official_mem0_openclaw", "package": "@mem0/openclaw-mem0", "version": version}
     elif action == "prepare":
         if state.get("pending") or any(k.startswith("qa_pending:") for k in state):
             raise ValueError("Cannot prepare an episode during an unfinished request")
@@ -266,7 +270,7 @@ def dispatch(request, path, config):
                  "seen_scopes": [*seen, scope]}
         state["user_id"] = "mbp-" + hashlib.sha256((owner + ":" + scope).encode()).hexdigest()[:24]
         configure(path, config, state, "ingest")
-        output = {"scope_id": scope, "user_id": state["user_id"], "version": "1.2.0"}
+        output = {"scope_id": scope, "user_id": state["user_id"], "version": version}
     elif action == "finalize":
         if state.get("owner") != owner:
             raise ValueError("Cannot finalize another run's runtime")
@@ -301,7 +305,7 @@ def dispatch(request, path, config):
         elif action == "before_agent":
             if not state.get("gateway_ready") or state.get("config_sha256") != hashlib.sha256(path.with_name("openclaw.json").read_bytes()).hexdigest():
                 raise ValueError("Gateway has not loaded the active configuration")
-            # Let 1.2.0's uncancelled recall timer expire outside the next window.
+            # Let 1.2.1's uncancelled recall timer expire outside the next window.
             time.sleep(max(0, state.get("next_request_after", 0) - time.time()))
             req = inputs["agent_request"]
             meta = req.get("metadata", {})
@@ -371,14 +375,15 @@ def dispatch(request, path, config):
                     while True:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
-                            raise RecallTimeout("No positive native Mem0 completion marker; empty results/skipped hooks cannot be verified by official 1.2.0")
+                            error = UnverifiedRecall if pending["phase"] == "qa" else RecallTimeout
+                            raise error("No positive native Mem0 completion marker; empty results/skipped hooks cannot be verified by the official plugin")
                         text = logs(container, pending["log_since"], timeout=min(20, remaining))
                         proof = native_receipt(text, pending["phase"])
                         if proof and time.monotonic() < deadline:
                             break
                         interval = 0.2 if pending["phase"] == "qa" else 1
                         time.sleep(min(interval, max(0, deadline - time.monotonic())))
-                except (RecoverableRecallError, subprocess.TimeoutExpired):
+                except (RecoverableRecallError, subprocess.TimeoutExpired) as exc:
                     settings = config["plugins"]["entries"][PLUGIN]["config"]
                     if (state["phase"] == pending["phase"] == "qa" and state.get("gateway_ready")
                             and settings.get("autoCapture") is False and settings.get("autoRecall") is True
@@ -387,9 +392,13 @@ def dispatch(request, path, config):
                         configure(path, config, state, "qa")
                         state["pending"] = None
                         save(path, state)
-                    raise
+                    if not isinstance(exc, UnverifiedRecall) or state.get("pending") is not None:
+                        raise
+                    proof = {"recall_verified": False, "recall_verification_reason": str(exc)}
+            if pending["phase"] == "qa":
+                proof.setdefault("recall_verified", True)
             data = {**pending, **proof, "session_id": handle["session_id"], "user_id": state["user_id"],
-                    "verification": "session_identity" if lease != "pending" else "exclusive_serial_gateway_log_window", "package_version": "1.2.0"}
+                    "verification": "session_identity" if lease != "pending" else "exclusive_serial_gateway_log_window", "package_version": version}
             save(receipt, data)
             if pending['phase'] == 'ingest':
                 state.pop('unsettled_ingest', None)

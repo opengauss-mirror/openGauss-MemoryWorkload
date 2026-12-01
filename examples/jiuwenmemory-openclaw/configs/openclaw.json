@@ -20,5 +20,15 @@
         "primary": "bench/${LLM_MODEL}"
       }
     }
+  },
+  "mcp": {
+    "servers": {
+      "jiuwen": {
+        "headers": {
+          "Authorization": "Bearer ${MEMORY_API_KEY}"
+        },
+        "requestTimeoutMs": "${JIUWEN_MCP_REQUEST_TIMEOUT_MS:int}"
+      }
+    }
   }
 }

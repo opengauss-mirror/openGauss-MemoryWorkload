@@ -15,18 +15,20 @@ _VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 _TYPED = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):(int|float|bool)\}")
 
 
-def expand_environment(value):
+def expand_environment(value, *, lookup=None):
     """Expand values after JSON/YAML parsing: credentials cannot become syntax."""
+    if lookup is None:
+        lookup = os.environ.get
     if isinstance(value, dict):
-        return {key: expand_environment(item) for key, item in value.items()}
+        return {key: expand_environment(item, lookup=lookup) for key, item in value.items()}
     if isinstance(value, list):
-        return [expand_environment(item) for item in value]
+        return [expand_environment(item, lookup=lookup) for item in value]
     if not isinstance(value, str):
         return value
     typed = _TYPED.fullmatch(value)
     if typed:
         name, kind = typed.groups()
-        raw = os.environ.get(name)
+        raw = lookup(name)
         try:
             if raw is None:
                 raise ValueError()
@@ -38,7 +40,7 @@ def expand_environment(value):
 
     def replace(match):
         name, default = match.groups()
-        result = os.environ.get(name)
+        result = lookup(name)
         if not result:
             if default is not None:
                 return default

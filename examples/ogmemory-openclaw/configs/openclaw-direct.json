@@ -1,0 +1,46 @@
+{
+  "models": {
+    "providers": {
+      "bench": {
+        "baseUrl": "${LLM_BASE_URL}",
+        "apiKey": "${LLM_API_KEY}",
+        "api": "openai-completions",
+        "models": [
+          {
+            "id": "${LLM_MODEL}",
+            "name": "${LLM_MODEL}"
+          }
+        ]
+      }
+    }
+  },
+  "agents": {
+    "defaults": {
+      "skipBootstrap": true,
+      "model": {
+        "primary": "bench/${LLM_MODEL}"
+      }
+    }
+  },
+  "gateway": {
+    "mode": "local",
+    "bind": "lan",
+    "port": 18789,
+    "auth": {
+      "mode": "token",
+      "token": "${DIRECT_GATEWAY_TOKEN}"
+    },
+    "http": {
+      "endpoints": {
+        "responses": {
+          "enabled": true
+        }
+      }
+    }
+  },
+  "tools": {
+    "deny": [
+      "*"
+    ]
+  }
+}

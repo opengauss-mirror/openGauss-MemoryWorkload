@@ -1,0 +1,4 @@
+ARG MEMOS_BASE=workload-memos-base:a7367d07
+FROM ${MEMOS_BASE}
+# The product API uses Redis for scheduler task receipts.
+RUN apt-get update && apt-get install -y --no-install-recommends redis-server && rm -rf /var/lib/apt/lists/*

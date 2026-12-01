@@ -20,7 +20,7 @@ agfs:
   base_url: http://127.0.0.1:1833
   mount_prefix: /local/plugin
 service:
-  http_port: 8090
+  http_port: ${MEMORY_PORT:int}
   workers: 1
   threads: 2
 mcp:

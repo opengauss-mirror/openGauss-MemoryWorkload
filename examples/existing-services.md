@@ -1,0 +1,361 @@
+# 用已有记忆服务和 OpenClaw 运行评测
+
+在运行 Workload 的 Linux 主机打开 Bash。需要一个已配置回答模型、启用 `/v1/responses` 的 OpenClaw Gateway，以及可访问的记忆服务和评分模型。若记忆服务使用 Embedding，请先在该服务中配置可用的模型、地址、密钥及匹配的向量维度。`/readyz` 只能确认 Gateway 就绪。以下命令在同一终端执行。
+
+```bash
+git clone https://gitcode.com/opengauss/openGauss-MemoryWorkload
+cd openGauss-MemoryWorkload
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+memory-bench run --help >/dev/null
+```
+
+默认运行 LoCoMo。在仓库根目录下载所选数据（选择一组命令）。
+
+```bash
+mkdir -p data
+# LoCoMo 全量
+curl -fL --retry 3 https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json -o data/locomo10.json
+```
+
+```bash
+mkdir -p data
+# LongMemEval S
+curl -fL --retry 3 https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json -o data/longmemeval_s_cleaned.json
+```
+
+BEAM 使用官方会话和逐题评分规则。下面从 Hugging Face 的 `100K` split 导出一条完整会话供首次测试。已有 BEAM JSON 或 JSONL 时，只需安装评分依赖 `python -m pip install -e '.[beam]'`，并将 DATA_PATH 指向自己的文件。[官方数据集](https://huggingface.co/datasets/Mohammadta/BEAM)
+
+```bash
+mkdir -p data
+python -m pip install -e '.[beam]' datasets
+python - <<'PYTHON'
+import json
+from pathlib import Path
+from datasets import load_dataset
+
+rows = load_dataset("Mohammadta/BEAM", split="100K", streaming=True)
+row = next(iter(rows))
+sample = {key: row[key] for key in ("conversation_id", "chat", "probing_questions")}
+Path("data/beam-one.json").write_text(json.dumps([sample], ensure_ascii=False), encoding="utf-8")
+PYTHON
+```
+
+| 目标 | .env 的 BENCHMARK_ID | DATA_PATH（相对示例目录） | 评分配置 |
+|---|---|---|---|
+| LoCoMo | `locomo` | `../../data/locomo10.json` | 填写 `LOCOMO_BASE_URL`、`LOCOMO_METRIC_MODEL`、`LOCOMO_API_KEY` |
+| LongMemEval | `longmemeval` | `../../data/longmemeval_s_cleaned.json` | 取消注释并填写 `LONGMEMEVAL_BASE_URL`、`LONGMEMEVAL_METRIC_MODEL`、`LONGMEMEVAL_API_KEY` |
+| BEAM | `beam` | `../../data/beam-one.json` | 取消注释并填写 `BEAM_BASE_URL`、`BEAM_METRIC_MODEL`、`BEAM_API_KEY` |
+
+自备文件也可使用绝对路径。LoCoMo 使用 conversation 和 QA 格式。LongMemEval 每条记录包含一个问题、参考答案和带日期的 haystack sessions。更换同格式的样本集只改 DATA_PATH。评测结果比较时请记录实际使用的文件。[LongMemEval 数据文件](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/tree/main)
+
+已有 oGMemory 服务使用实例当前运行的版本。需要用官方 `dev` 建立同版本的测试服务和插件时，按[部署并测试](deploy-and-test.md)的 oGMemory 步骤准备。
+
+完成上述准备后，在仓库根目录选择下面一个模式和一个记忆系统。每个例子通过 `MEMORY_BACKEND` 指定本次后端。模板中的示例地址、密钥和路径须换为当前服务的值；已在 Shell 导出的其他同名变量优先于配置文件。
+
+## backend_direct：连接已有记忆 API
+
+下面每个例子都使用 `.env`。选择已关闭记忆插件自动写入与召回的回答 Gateway，填写从 Workload 主机可达的 `OPENCLAW_GATEWAY_URL` 和访问令牌 `OPENCLAW_GATEWAY_TOKEN`。填写所选数据集的 `DATA_PATH`、`BENCHMARK_ID` 和评分模型三项配置（见上表），再按下方说明启用对应服务的变量，删除变量前的 `#` 并填写真实值。
+
+先在当前 Bash 定义连接检查，下面的示例会调用它。检查数据文件和 `/readyz`，并发送一次简短回答请求验证令牌。
+
+```bash
+check_answer_gateway() {
+python - "examples/existing-services" ".env" <<'PYTHON'
+import json, os, sys, urllib.request
+from pathlib import Path
+from dotenv import dotenv_values
+
+root = Path(sys.argv[1])
+cfg = {**dotenv_values(root / sys.argv[2], interpolate=False), **os.environ}
+data = (root / cfg["DATA_PATH"]).resolve(strict=True)
+url = cfg["OPENCLAW_GATEWAY_URL"].rstrip("/")
+with urllib.request.urlopen(url + "/readyz", timeout=10) as r:
+    print("Gateway ready", r.status, "dataset", data)
+body = json.dumps({"model": "openclaw", "input": "Reply OK.", "stream": False}).encode()
+req = urllib.request.Request(url + "/v1/responses", data=body, headers={
+    "Authorization": "Bearer " + cfg["OPENCLAW_GATEWAY_TOKEN"], "Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=120) as r:
+    response = json.load(r)
+    if response.get("status") != "completed":
+        raise SystemExit("Gateway response did not complete")
+    print("Gateway response completed")
+PYTHON
+}
+```
+
+### oGMemory · backend_direct
+
+在 `.env` 填宿主机可访问的 `OGMEM_API_URL` 和服务密钥 `OGMEM_API_KEY`。
+
+```bash
+(
+set -eu
+dir=examples/existing-services
+test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
+vi "$dir/.env"
+check_answer_gateway
+MEMORY_BACKEND=ogmemory memory-bench run --config "$dir/experiment.yaml"
+)
+```
+
+### OpenViking · backend_direct
+
+启用并填写 `OPENVIKING_API_URL`、`OPENVIKING_API_KEY`、`OPENVIKING_ACCOUNT_ID`、`OPENVIKING_USER_ID`、`OPENVIKING_BIN`。Workload 主机须安装与服务匹配的 `ov` 命令。 首次使用时先选择显示语言。英文界面可用 `ov language en`。
+
+```bash
+(
+set -eu
+dir=examples/existing-services
+test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
+vi "$dir/.env"
+# 首次使用 ov 时设置显示语言。已设置且想沿用时可跳过此行。
+ov language zh-CN
+ov --help >/dev/null
+check_answer_gateway
+MEMORY_BACKEND=openviking memory-bench run --config "$dir/experiment.yaml"
+)
+```
+
+### Mem0 · backend_direct
+
+启用 `MEM0_API_URL`，将 `MEM0_HTTP_PROFILE` 设为该 OSS 服务对应的 `server` 或 `benchmark`；启用鉴权时填写 `MEM0_API_KEY`。
+
+```bash
+(
+set -eu
+dir=examples/existing-services
+test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
+vi "$dir/.env"
+check_answer_gateway
+MEMORY_BACKEND=mem0 memory-bench run --config "$dir/experiment.yaml"
+)
+```
+
+### MemOS · backend_direct
+
+启用 `MEMOS_API_URL`，指向已启用 scheduler 和任务状态查询的 MemOS product API；按服务要求填写 `MEMOS_API_KEY`。
+新样本首次写入若未返回记忆 ID，报告会标记写入未确认。
+
+```bash
+(
+set -eu
+dir=examples/existing-services
+test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
+vi "$dir/.env"
+check_answer_gateway
+MEMORY_BACKEND=memos memory-bench run --config "$dir/experiment.yaml"
+)
+```
+
+### JiuwenMemory · backend_direct
+
+启用 `JIUWENMEMORY_API_URL`、`JIUWENMEMORY_ORG`、`JIUWENMEMORY_USER`，根地址去掉 `/v1` 或 `/mcp`；按服务要求填写 `JIUWENMEMORY_API_KEY`。
+
+```bash
+(
+set -eu
+dir=examples/existing-services
+test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
+vi "$dir/.env"
+check_answer_gateway
+MEMORY_BACKEND=jiuwenmemory memory-bench run --config "$dir/experiment.yaml"
+)
+```
+
+### Hindsight · backend_direct
+
+启用 `HINDSIGHT_API_URL`，填写宿主机可访问的服务根地址；启用鉴权时填写 `HINDSIGHT_API_KEY`。
+
+```bash
+(
+set -eu
+dir=examples/existing-services
+test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
+vi "$dir/.env"
+check_answer_gateway
+MEMORY_BACKEND=hindsight memory-bench run --config "$dir/experiment.yaml"
+)
+```
+
+## agent_plugin：连接已有插件 Gateway
+
+在专用 Gateway 的 Docker 主机上执行。Workload 会切换写入与只读 QA 配置并重启该容器，请独占使用。先查询自己的容器、宿主端口和运行目录；若还没有兼容的专用 Gateway，请按[部署并测试](deploy-and-test.md)准备。
+
+```bash
+docker ps --filter label=memory-bench.runtime --format 'table {{.Names}}	{{.Ports}}'
+read -rp '本次测试专用的 Gateway 容器名: ' gw
+runtime=$(docker inspect -f '{{index .Config.Labels "memory-bench.runtime"}}' "$gw")
+if ! test -r "$runtime/openclaw.json" || ! test -d "$runtime/state"; then
+  echo "未找到配置或状态目录，请核对 Gateway 容器和宿主机挂载。" >&2
+  exit 1
+fi
+docker inspect -f '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}' "$gw"
+docker port "$gw"
+printf '运行目录 %s\n' "$runtime"
+```
+
+下面每个例子都使用 `.env.plugin`。填写 `OPENCLAW_CONFIG_PATH`（运行目录下的 `openclaw.json`）、`OPENCLAW_STATE_DIR`（同目录下的 `state`）、`OPENCLAW_GATEWAY_URL`（宿主映射地址）和 `OPENCLAW_GATEWAY_TOKEN`（`gateway.auth.token`）。填写所选数据集的 `DATA_PATH`、`BENCHMARK_ID` 和评分模型三项配置（见上表），再按下方说明启用对应服务的变量，删除变量前的 `#` 并填写真实值。
+
+先在当前 Bash 定义连接检查，下面的示例会调用它。只访问 `/readyz`，避免预检消息进入历史。
+
+```bash
+check_plugin_gateway() {
+python - "examples/existing-services" ".env.plugin" <<'PYTHON'
+import json, os, sys, urllib.request
+from pathlib import Path
+from dotenv import dotenv_values
+
+root = Path(sys.argv[1])
+cfg = {**dotenv_values(root / sys.argv[2], interpolate=False), **os.environ}
+data = (root / cfg["DATA_PATH"]).resolve(strict=True)
+url = cfg["OPENCLAW_GATEWAY_URL"].rstrip("/")
+with urllib.request.urlopen(url + "/readyz", timeout=10) as r:
+    print("Gateway ready", r.status, "dataset", data)
+PYTHON
+}
+```
+
+### oGMemory · agent_plugin
+
+填写 `OGMEM_GATEWAY_CONTAINER`、`OGMEM_PLUGIN_STATE_FILE`（运行目录下的 `phase.json`）、`OGMEM_API_URL` 和 `OGMEM_API_KEY`。
+
+```bash
+(
+set -eu
+dir=examples/existing-services
+test -f "$dir/.env.plugin" || install -m 600 "$dir/.env.plugin.example" "$dir/.env.plugin"
+vi "$dir/.env.plugin"
+check_plugin_gateway
+MEMORY_BACKEND=ogmemory memory-bench run --config "$dir/experiment-plugin.yaml"
+)
+```
+
+### OpenViking · agent_plugin
+
+启用 `OPENVIKING_GATEWAY_CONTAINER`、`OPENVIKING_DEPLOYMENT_RUNTIME`、`OPENVIKING_PLUGIN_API_URL`、`OPENVIKING_PLUGIN_API_KEY`。使用部署模板生成的运行目录、宿主机可访问的 API 和插件使用的密钥。
+
+```bash
+(
+set -eu
+dir=examples/existing-services
+test -f "$dir/.env.plugin" || install -m 600 "$dir/.env.plugin.example" "$dir/.env.plugin"
+vi "$dir/.env.plugin"
+check_plugin_gateway
+MEMORY_BACKEND=openviking memory-bench run --config "$dir/experiment-plugin.yaml"
+)
+```
+
+### Mem0 · agent_plugin
+
+启用 `MEM0_GATEWAY_CONTAINER` 和 `MEM0_PLUGIN_STATE_FILE`（运行目录下的 `phase.json`）。确认官方插件已连接本次测试的向量库。
+
+```bash
+(
+set -eu
+dir=examples/existing-services
+test -f "$dir/.env.plugin" || install -m 600 "$dir/.env.plugin.example" "$dir/.env.plugin"
+vi "$dir/.env.plugin"
+check_plugin_gateway
+MEMORY_BACKEND=mem0 memory-bench run --config "$dir/experiment-plugin.yaml"
+)
+```
+
+### MemOS · agent_plugin
+
+启用 `MEMOS_LOCAL_GATEWAY_CONTAINER`、`MEMOS_LOCAL_RUNTIME_DIR`、`MEMOS_LOCAL_VIEWER_URL`。Viewer 使用容器 18799 对应的宿主端口；准备未被前一次 run 占用的专用运行目录和 SQLite。
+
+```bash
+(
+set -eu
+dir=examples/existing-services
+test -f "$dir/.env.plugin" || install -m 600 "$dir/.env.plugin.example" "$dir/.env.plugin"
+vi "$dir/.env.plugin"
+check_plugin_gateway
+MEMORY_BACKEND=memos memory-bench run --config "$dir/experiment-plugin.yaml"
+)
+```
+
+### JiuwenMemory · agent_plugin
+
+启用 `JIUWEN_MCP_GATEWAY_CONTAINER`、`JIUWENMEMORY_DEPLOYMENT_RUNTIME`、`JIUWENMEMORY_MCP_URL`。MCP 地址取 `openclaw.json` 中 `mcp.servers.jiuwen.url` 原值，须从 Gateway 容器可达。
+
+```bash
+(
+set -eu
+dir=examples/existing-services
+test -f "$dir/.env.plugin" || install -m 600 "$dir/.env.plugin.example" "$dir/.env.plugin"
+vi "$dir/.env.plugin"
+check_plugin_gateway
+MEMORY_BACKEND=jiuwenmemory memory-bench run --config "$dir/experiment-plugin.yaml"
+)
+```
+
+### Hindsight · agent_plugin
+
+启用 `HINDSIGHT_GATEWAY_CONTAINER`、`HINDSIGHT_PLUGIN_RUNTIME`、`HINDSIGHT_PLUGIN_API_URL`。保留已验证的官方插件挂载和 `provenance.json`，填写宿主可访问的 API。
+
+```bash
+(
+set -eu
+dir=examples/existing-services
+test -f "$dir/.env.plugin" || install -m 600 "$dir/.env.plugin.example" "$dir/.env.plugin"
+vi "$dir/.env.plugin"
+check_plugin_gateway
+MEMORY_BACKEND=hindsight memory-bench run --config "$dir/experiment-plugin.yaml"
+)
+```
+
+## 查看结果与保留的数据
+
+两种模式都会保留已有的 Gateway 和记忆服务。测试写入的记忆可能留在后端；如需从空数据开始，请使用专用测试实例或该后端支持的独立数据空间。报告和日志保存在本次运行目录。
+
+在命令输出的本次运行目录查看 `reports/summary.json`。先核对 `run_validity.valid` 和 `evaluation_coverage`，再看 `benchmark_score`。逐题结果在 `reports/case_results.json`。使用 JiuwenMemory 插件时，还要检查 `artifacts/memory_plugin/openclaw-jiuwenmemory/` 的回执。写入看 `ingest_verified`，问答看 `recall_verified`；仅有搜索调用次数不足以确认召回成功。
+
+BEAM 的 `benchmark_score` 是按类别计算的宏平均分。需要分类明细时，将下方路径设为本次运行目录。
+
+```bash
+read -rp "本次运行目录: " run_dir
+memory-bench score-run --benchmark beam --run-dir "$run_dir"
+```
+
+分类得分在 `reports/beam_scores.json`，同时核对已评分题数和总题数。[BEAM 评分说明](../docs/beam.md)
+
+## 已有服务的记忆侧 Token（默认开启）
+
+两个模式默认开启 Token 统计并按后端选择采集方式。直连填写 `.env`，插件填写 `.env.plugin`；已有旧版配置文件时，将新版模板末尾的 Token 配置段同步过去。Agent 和 Judge 继续使用原有模型地址。
+
+| 记忆系统 | 怎样采集 |
+|---|---|
+| oGMemory | 在 `MEMORY_BENCH_OGMEMORY_CONTAINER` 填写本轮独占的记忆服务容器名，共享实例留空。Workload 通过已配置的记忆 API 读取本轮前后的计数器。 |
+| OpenViking | 默认读取抽取任务回执中的 LLM 和 Embedding 用量，只覆盖返回用量的任务。 |
+| Mem0、MemOS、JiuwenMemory、Hindsight | 使用专供本轮的 Workload 模型代理，让记忆服务或插件的 LLM 和用到的 Embedding 请求经过代理。将 `MEMORY_BENCH_TOKEN_PROXY_AUDIT_DIR` 填为代理为本轮创建的、Workload 主机可读写的独占审计目录。仅填写变量不会改变服务路由。[代理启动示例](../docs/hindsight-backend-direct.md) |
+
+仅关闭记忆侧采集可设置 `MEMORY_BENCH_MEMORY_TOKEN_SOURCE=off`；关闭全部 Token 统计可设置 `MEMORY_BENCH_TOKEN_USAGE=0`。若缺少专用计数器或代理数据，记忆侧用量会显示为未观测。
+
+### 查看插件 QA 的回执验证
+
+`reports/case_results.json` 的 `qa_memory_verification` 标注该题的插件证据。
+`verified` 表示回执已确认，`unverified` 表示回执缺失或无法关联，
+`violation` 表示已确认违反评测条件。
+例如 Mem0 在本题日志窗口产生多条无法关联的回执时，正常回答仍可评分。
+MemOS 成功读取本题搜索未命中的原文时，评分只用于诊断。
+
+在 `reports/summary.json` 的 `resource_summary.evaluation.qa_memory_verification`
+中查看已评分题的准确率（`answered`）、通过记忆路径验证的题目准确率（`verified`）
+和回执验证覆盖率（`verified_coverage`）。存在未验证或违规题时，整轮
+`benchmark_score` 为空，`raw_benchmark_score` 保留本轮已评分题的结果。
+Agent 请求失败、明确的后端失败或无法完成安全收尾时，仍按运行失败处理。
+
+## 结果示例：准确率和 Token 消耗
+
+下面是 oGMemory 的一次 LoCoMo 单题实测（`agent_plugin`）。打开本次运行目录下的 `reports/summary.json` 看评分，打开 `reports/token_summary.md` 看用量。
+
+| 指标 | 本次结果 | 怎么读 |
+|---|---|---|
+| 准确率 | **100%（1/1）** | `benchmark_score=1.0`，本次只测了 1 道题。 |
+| 评分覆盖率与有效性 | **100%，有效** | `evaluation_coverage=1.0` 表示所有应评分题目都已评分，`run_validity.valid=true` 表示通过运行检查。正式分数为空时，先查 `run_validity.reasons`。 |
+| 已观测系统 LLM Token | **13,511** | Agent 写入历史 4,948，Agent 回答 8,563；记忆侧 LLM 未观测。对应 `token_summary.json` 的 `observed_system_llm_tokens`。 |
+
+**比较用量时先看采集范围。** Judge 用量排除在系统统计之外，Embedding 单列。本例的 `complete_system_llm_tokens=null` 表示无法确认完整消耗；未观测的调用不能按 0 计算。比较两次结果时，应使用相同题集，并核对两份 Token 报告覆盖的调用阶段。

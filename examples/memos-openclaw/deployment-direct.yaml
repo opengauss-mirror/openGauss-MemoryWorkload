@@ -1,0 +1,152 @@
+schema: deployment/1
+env_file: .env
+local_images_only: true
+name: memos-direct-locomo
+agents:
+  claw:
+    skill: openclaw
+    image:
+      name: ${OPENCLAW_IMAGE}
+    command:
+    - openclaw
+    - gateway
+    - run
+    container_port: 18789
+    healthcheck_interval_seconds: 5
+    healthcheck:
+    - CMD
+    - node
+    - -e
+    - fetch('http://127.0.0.1:18789/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))
+    verify:
+      command:
+      - node
+      - -e
+      - (async()=>{if(!(await fetch(process.env.MEMORY_URL+'/health')).ok)throw Error('memory not ready');console.log(JSON.stringify({version:require('/app/package.json').version,endpoints:{MEMORY_URL:process.env.MEMORY_URL},reachable:{memory:true},effective_parameters:{}}))})().catch(e=>{console.error(e.message);process.exit(1)})
+      expected_version: 2026.6.9
+    client:
+      endpoint_env: OPENCLAW_GATEWAY_URL
+      environment_from:
+        OPENCLAW_GATEWAY_TOKEN: DIRECT_GATEWAY_TOKEN
+    environment:
+      OPENCLAW_CONFIG_PATH: /etc/openclaw.json
+    config_files:
+      runtime:
+        source: configs/openclaw-direct.json
+        target: /etc/openclaw.json
+        format: json
+        mode: '0644'
+        expand_env: true
+    service_endpoints:
+      MEMORY_URL: memory
+memories:
+  memos:
+    skill: memos
+    model_proxy:
+      image:
+        name: ${MEMORY_TOKEN_PROXY_IMAGE:-python:3.11-slim-bookworm}
+      llm_base_url: ${LLM_BASE_URL}
+      embedding_base_url: ${EMBEDDING_BASE_URL}
+      llm_environment: OPENAI_API_BASE
+      additional_environments: [MEMRADER_API_BASE, QWEN_API_BASE, MOS_EMBEDDER_API_BASE]
+    client:
+      endpoint_env: MEMOS_API_URL
+    image:
+      name: ${DIRECT_MEMORY_IMAGE}
+    container_port: 8000
+    service_endpoints:
+      VECTOR_URL: vector
+      GRAPH_URL: graph
+    healthcheck:
+    - CMD
+    - python
+    - -c
+    - import os,json,socket,urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=5); socket.create_connection(('vector',6333),3).close();
+      socket.create_connection(('graph',7687),3).close(); socket.create_connection(('127.0.0.1',6379),3).close();
+      print(json.dumps(dict(version='http-health/1', endpoints={k:os.environ[k] for k in ['VECTOR_URL', 'GRAPH_URL']},
+      reachable=dict.fromkeys(['vector', 'graph'],True), effective_parameters={})))
+    verify:
+      command:
+      - python
+      - -c
+      - import os,json,socket,urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=5);
+        socket.create_connection(('vector',6333),3).close(); socket.create_connection(('graph',7687),3).close();
+        socket.create_connection(('127.0.0.1',6379),3).close(); print(json.dumps(dict(version='http-health/1', endpoints={k:os.environ[k]
+        for k in ['VECTOR_URL', 'GRAPH_URL']}, reachable=dict.fromkeys(['vector', 'graph'],True), effective_parameters={})))
+      expected_version: http-health/1
+    environment:
+      QDRANT_HOST: vector
+      QDRANT_PORT: '6333'
+      NEO4J_BACKEND: neo4j-community
+      NEO4J_USER: neo4j
+      NEO4J_DB_NAME: neo4j
+      NEO4J_URI: bolt://graph:7687
+      MOS_NEO4J_SHARED_DB: 'true'
+      API_SCHEDULER_ON: 'true'
+      MEMSCHEDULER_USE_REDIS_QUEUE: 'true'
+      MEMSCHEDULER_REDIS_HOST: 127.0.0.1
+      MEMSCHEDULER_REDIS_PORT: '6379'
+      MOS_RERANKER_BACKEND: cosine_local
+      MOS_EMBEDDER_BACKEND: universal_api
+    environment_from:
+      OPENAI_API_KEY: LLM_API_KEY
+      QWEN_API_KEY: LLM_API_KEY
+      QWEN_API_BASE: LLM_BASE_URL
+      MEMRADER_API_KEY: LLM_API_KEY
+      OPENAI_API_BASE: LLM_BASE_URL
+      MEMRADER_API_BASE: LLM_BASE_URL
+      MOS_CHAT_MODEL: LLM_MODEL
+      MEMRADER_MODEL: LLM_MODEL
+      MEMREADER_GENERAL_MODEL: LLM_MODEL
+      PREFERENCE_EXTRACTOR_MODEL: LLM_MODEL
+      FEEDBACK_MODEL: LLM_MODEL
+      SUGGESTION_MODEL: LLM_MODEL
+      MEMSCHEDULER_MODEL: LLM_MODEL
+      DOCUMENT_PARSER_MODEL: LLM_MODEL
+      MOS_EMBEDDER_MODEL: EMBEDDING_MODEL
+      MOS_EMBEDDER_API_KEY: EMBEDDING_API_KEY
+      MOS_EMBEDDER_API_BASE: EMBEDDING_BASE_URL
+      EMBEDDING_DIMENSION: EMBEDDING_DIMENSION
+      NEO4J_PASSWORD: NEO4J_PASSWORD
+    command:
+    - sh
+    - -ec
+    - redis-server --bind 127.0.0.1 --daemonize yes && exec uvicorn memos.api.server_api:app --host 0.0.0.0 --port
+      8000
+combinations:
+- id: memos-openclaw
+  benchmark: ${BENCHMARK_ID:-locomo}
+  agent: claw
+  memory: memos
+  memory_integration: backend_direct
+  data_path: ${DATA_PATH}
+  vector: database
+  graph: database
+experiment:
+  fresh: true
+  cleanup_owned_deployment: true
+vectors:
+  database:
+    image:
+      name: ${QDRANT_IMAGE}
+    container_port: 6333
+    healthcheck:
+    - CMD
+    - bash
+    - -ec
+    - exec 3<>/dev/tcp/127.0.0.1/6333
+    state_mounts:
+    - target: /qdrant/storage
+graphs:
+  database:
+    image:
+      name: ${NEO4J_IMAGE}
+    container_port: 7687
+    endpoint_scheme: bolt
+    state_mounts:
+    - target: /data
+    healthcheck:
+    - CMD-SHELL
+    - wget -qO /dev/null http://localhost:7474
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD}

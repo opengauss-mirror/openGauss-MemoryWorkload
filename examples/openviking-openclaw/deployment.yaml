@@ -22,8 +22,8 @@ agents:
       command:
       - node
       - -e
-      - (async()=>{if(!(await
-        fetch(process.env.MEMORY_URL+'/health')).ok)throw Error('memory not ready');console.log(JSON.stringify({version:require('/app/package.json').version,endpoints:{MEMORY_URL:process.env.MEMORY_URL},reachable:{memory:true},effective_parameters:{}}))})().catch(e=>{console.error(e.message);process.exit(1)})
+      - (async()=>{if(!(await fetch(process.env.MEMORY_URL+'/health')).ok)throw Error('memory
+        not ready');console.log(JSON.stringify({version:require('/app/package.json').version,endpoints:{MEMORY_URL:process.env.MEMORY_URL},reachable:{memory:true},effective_parameters:{}}))})().catch(e=>{console.error(e.message);process.exit(1)})
       expected_version: 2026.6.9
     client:
       endpoint_env: OPENCLAW_GATEWAY_URL
@@ -44,6 +44,7 @@ memories:
     - import os,urllib.request;urllib.request.urlopen('http://127.0.0.1:'+os.environ['BENCH_PORT']+os.environ['BENCH_HEALTH_PATH'],timeout=5)
     environment:
       BENCH_PORT: ${MEMORY_PORT}
+      OPENVIKING_CONFIG_FILE: ${MEMORY_CONFIG_TARGET}
       BENCH_HEALTH_PATH: /health
     verify:
       command:
@@ -51,19 +52,22 @@ memories:
       - -c
       - import json;print(json.dumps({'version':'http-health/1','endpoints':{},'reachable':{},'effective_parameters':{}}))
       expected_version: http-health/1
-    config_mounts:
-    - source: ${MEMORY_CONFIG_PATH}
-      target: ${MEMORY_CONFIG_TARGET}
     state_mounts:
     - target: ${MEMORY_DATA_TARGET}
+    config_files:
+      runtime:
+        source: ${MEMORY_CONFIG_PATH}
+        target: ${MEMORY_CONFIG_TARGET}
+        format: json
+        expand_env: true
 combinations:
 - id: openviking-openclaw
-  benchmark: locomo
+  benchmark: ${BENCHMARK_ID:-locomo}
   agent: claw
   memory: openviking
   memory_integration: agent_plugin
   data_path: ${DATA_PATH}
-  # 默认串行。启用跨样本 QA 并发时，同时取消 execution、sample_concurrency 和 qa_concurrency 的注释。
+  # 默认串行。启用跨样本 QA 并发时，同时取消以下四行注释。
   # execution:
   #   sample_concurrency: 2
   #   qa_concurrency: 2

@@ -39,6 +39,17 @@ def test_ingest_sync_scope_and_history():
     assert "Alice: Paris" in body["messages"][0]["content"]
 
 
+@pytest.mark.parametrize("rows, expected", [([], "failed"), ([{"memory_id": "m1"}], "completed")])
+def test_first_ingest_requires_native_memory_receipt(rows, expected):
+    result, calls = invoke("ingest", {"content": "Alice lives in Paris", "initial_ingest": True},
+                           {"code": 200, "message": "Memory added successfully", "data": rows})
+    assert len(calls) == 1
+    assert result["state"] == expected
+    assert result["output"]["memory_count"] == len(rows)
+    if not rows:
+        assert result["error"]["code"] == "IndexReadinessUnconfirmed"
+
+
 @pytest.mark.parametrize("data", [{"text_mem": [{"memories": [{"memory": "Paris"}]}]}, {"memory_detail_list": [{"memory_value": "Paris"}]}])
 def test_search_native_shapes_and_auth(data):
     r, calls = invoke(inputs={"query": "Where?", "node_limit": 7}, data={"code": 200, "message": "Search completed successfully", "data": data}, env={"MEMOS_API_KEY": "secret"})
@@ -84,7 +95,8 @@ def test_manifest_and_composer():
     scenario=BenchmarkScenario.model_validate(json.loads((ROOT/"tests/golden/multi_checkpoint_scenario.json").read_text()))
     caps=get_memory_manifest("memos").capabilities
     plan=compose_run_plan(scenario, RunBinding(benchmark_id=scenario.benchmark_id, agent_id="openclaw", memory_id="memos", memory_integration="backend_direct", run_id="test"), {"memory":caps})
-    assert any(s["inputs"].get("action")=="ingest" for s in plan["steps"])
+    ingests = [s["inputs"] for s in plan["steps"] if s["inputs"].get("action") == "ingest"]
+    assert [i["initial_ingest"] for i in ingests] == [True, False]
     assert not any(s["inputs"].get("action") in ("flush", "status") for s in plan["steps"])
 
 

@@ -166,6 +166,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_trace_arguments(p_plan)
 
     p_run = sub.add_parser("run")
+    p_run.add_argument("--config", type=Path, help="experiment/1 configuration for existing services")
     p_run.add_argument("--benchmark")
     p_run.add_argument("--agent")
     p_run.add_argument("--deployment")
@@ -327,6 +328,7 @@ def _extract_case_result_rows(cases: list[CaseRecord], judge_results: list, step
         else:
             matched_results = [item for item in step_results if item.step_id.startswith(f"{judge.case_id}-")]
         response = ""
+        verification = None
         if matched_results:
             structured = matched_results[-1].structured_output
             extractor = str(case.reference.get("evaluation_extractor") or "qa_answer") if case else "qa_answer"
@@ -346,6 +348,7 @@ def _extract_case_result_rows(cases: list[CaseRecord], judge_results: list, step
                 )
             raw = structured.get("raw", {}) if isinstance(structured, dict) else {}
             raw_stderr = str(raw.get("stderr", "") or "") if isinstance(raw, dict) else ""
+            verification = raw.get("qa_memory_verification") if isinstance(raw, dict) else None
         else:
             raw_stderr = ""
         reference = case.reference if case else {}
@@ -357,6 +360,7 @@ def _extract_case_result_rows(cases: list[CaseRecord], judge_results: list, step
                 "response": response,
                 "category": str(reference.get("category", "") or reference.get("question_type", "")),
                 "error_detail": raw_stderr or (matched_results[-1].gate_detail if matched_results else ""),
+                **({"qa_memory_verification": verification} if verification else {}),
                 "label": judge.label,
                 "passed": judge.passed,
                 "score": judge.score,
@@ -484,7 +488,26 @@ def _summarize_native_evaluation(
         scores = [item.passed for item in valid_results if item.case_id in ids]
         return {"cases": len(ids), "graded": len(scores), "correct": sum(scores),
                 "accuracy": round(sum(scores) / len(scores), 4) if scores else None}
+    case_verification = {}
+    for step in steps:
+        if step.case_id not in qa_cases or step.operator_kind != "agent" or step.step_id not in result_by_id:
+            continue
+        verification = result_by_id[step.step_id].structured_output.get("raw", {}).get("qa_memory_verification")
+        if verification:
+            case_verification[step.case_id] = verification["status"]
+    verification_summary = {}
+    if case_verification:
+        verified = {cid for cid, state in case_verification.items() if state == "verified"} - degraded_cases
+        verification_summary = {
+            "answered": qa_group(qa_cases),
+            "verified": qa_group(verified),
+            "unverified": qa_group({cid for cid, state in case_verification.items() if state == "unverified"}),
+            "violations": qa_group({cid for cid, state in case_verification.items() if state == "violation"}),
+            "not_reported": qa_group(qa_cases - case_verification.keys()),
+            "verified_coverage": round(len(verified) / len(qa_cases), 4),
+        }
     return {
+        **({"qa_memory_verification": verification_summary} if verification_summary else {}),
         "case_total": len(judge_results),
         "case_passed": passed_cases,
         "case_failed": failed_cases,
@@ -533,6 +556,13 @@ def _apply_native_run_validity(
         reasons.append("runtime_failure_rate_above_maximum")
     if any(row.get("degraded_reason") == "memory_compact_timeout" for row in summary.get("checkpoints", [])):
         reasons.append("memory_compact_timeout")
+    verification = summary.get("qa_memory_verification", {})
+    if verification.get("unverified", {}).get("cases"):
+        reasons.append("qa_memory_recall_unverified")
+    if verification.get("violations", {}).get("cases"):
+        reasons.append("qa_memory_access_violation")
+    if verification.get("not_reported", {}).get("graded"):
+        reasons.append("qa_memory_verification_not_reported")
     for reason in additional_reasons or []:
         if reason not in reasons:
             reasons.append(reason)
@@ -965,6 +995,22 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
     from .deployment_env import deployment_environment
+    selected_config = getattr(args, "config", None)
+    if selected_config is not None and args.command in {"run", "experiment"}:
+        from .experiment_config import configured_command, is_experiment
+        try:
+            unified = is_experiment(selected_config)
+            if args.command == "run" or unified:
+                # Mixing configuration and selection flags silently changes experiments.
+                supplied = vars(args)
+                allowed = {"command", "config"}
+                defaults = vars(parser.parse_args([args.command, "--config", str(selected_config)]))
+                if any(value != defaults.get(key) for key, value in supplied.items() if key not in allowed):
+                    raise ValueError("--config cannot be combined with other run/experiment options")
+                with configured_command(selected_config, args.command) as configured_argv:
+                    return main(configured_argv)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
     config_path = None
     if args.command in {"deploy", "experiment"}:
         config_path = getattr(args, "config", None)

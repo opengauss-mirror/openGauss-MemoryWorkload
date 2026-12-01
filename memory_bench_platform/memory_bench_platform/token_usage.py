@@ -114,7 +114,11 @@ def normalize_usage(raw, profile="openai-compatible-v1", model_kind="llm"):
 
 
 def memory_source(ctx=None):
-    return (ctx or {}).get("memory_token_source", os.environ.get("MEMORY_BENCH_MEMORY_TOKEN_SOURCE", "native"))
+    ctx = ctx or {}
+    if "memory_token_source" in ctx:
+        return ctx["memory_token_source"]
+    default = "model_proxy" if ctx.get("memory_backend") in {"mem0", "memos", "jiuwenmemory", "hindsight"} else "native"
+    return os.environ.get("MEMORY_BENCH_MEMORY_TOKEN_SOURCE", default)
 
 
 def current_context():
@@ -124,7 +128,7 @@ def current_context():
 def context(runtime, **values):
     return {"run_dir": runtime.run_dir, "run_id": runtime.run_id,
             "memory_backend": runtime.memory_id, "memory_integration": runtime.memory_integration,
-            "memory_token_source": memory_source(), **values}
+            "memory_token_source": memory_source({"memory_backend": runtime.memory_id}), **values}
 
 
 def initialize(ctx):
