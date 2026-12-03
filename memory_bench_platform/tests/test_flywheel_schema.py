@@ -45,7 +45,7 @@ def _protocol():
     return {"entrypoint": "native", "expected_case_set_sha256": SHA,
             "benchmark_implementation_sha256": SHA, "execution": _execution_limits(),
             "quality": {"capability": "scored", "primary_metric": "accuracy",
-                        "aggregation": _aggregation(), "judge": _model(),
+                        "aggregation": _aggregation(), "correctness_checks": [], "judge": _model(),
                         "prompt_sha256": SHA, "settings_sha256": SHA},
             "models": {"memory_llm": _model()},
             "resource_limits": {"memory": {"cpus": 4, "memory_mb": 4096, "numa_node": None}},
@@ -90,7 +90,7 @@ def _snapshot(run_id="run-1"):
             "quality": {"capability": "scored", "primary_metric": "accuracy", "score_kind": "binary",
                         "primary_score": 1.0, "case_total": 2, "case_graded": 2,
                         "evaluation_coverage": 1.0, "expected_case_set_sha256": SHA,
-                        "aggregation": _aggregation(), "cases": {"case-1": 1, "case-2": 1},
+                        "aggregation": _aggregation(), "correctness_checks": [], "cases": {"case-1": 1, "case-2": 1},
                         "groups": {"case-1": {"sample": "sample-1", "category": "category-1"}}},
             "performance": {"source": "step_timing", "metrics": {"step:memory:recall": _metric()}},
             "resources": {"cpu_mean_pct": None, "mem_used_peak_mb": None},
@@ -125,7 +125,8 @@ def _summary():
 def _comparison():
     estimate = {"baseline": 10, "candidate": 8, "delta_rel": -.2, "ci95": [-.2, -.2]}
     rate = {"baseline": 1.0, "candidate": 1.0, "delta": 0.0}
-    group = {"workload": _workload(), "variant_diff": [], "quality_gate": _quality_gate(),
+    group = {"workload": _workload(), "comparison_policy": _policy(), "policy_sha256": SHA,
+             "baseline_key": "locomo-" + "a" * 16, "variant_diff": [], "quality_gate": _quality_gate(),
              "reliability_gate": {"state": "passed", "baseline": _summary(),
                                   "candidate": _summary(), "reasons": []},
              "required_gate": {"state": "passed", "missing_metrics": []},
@@ -139,7 +140,7 @@ def _comparison():
     return {"schema": "compare-result/1", "compare_id": "compare-1", "role": "discovery",
             "started_at": STAMP, "completed_at": STAMP, "confirmation_of": None,
             "comparison_policy": _policy(), "policy_sha256": SHA,
-            "inputs": {"baseline_registry": {"path": "inputs/baseline_registry.json", "sha256": SHA},
+            "inputs": {"baseline_registry": {"locomo-" + "a" * 16: {"path": "inputs/baseline_registry/locomo.json", "sha256": SHA}}, "evidence": [],
                        "baseline": [{"run_id": "base-1", "path": "inputs/baseline/1.json", "snapshot_sha256": SHA}],
                        "candidate": [{"run_id": "run-1", "path": "inputs/candidate/1.json", "snapshot_sha256": SHA}]},
             "method_versions": {"snapshot": "snapshot/1", "quality": "run-bootstrap/1",
@@ -429,3 +430,82 @@ def test_write_creates_parent_and_preserves_utf8(tmp_path):
     api.write_document(target, payload, "findings.schema.json")
     assert "补齐证据后复跑" in target.read_text(encoding="utf-8")
     assert json.loads(target.read_text(encoding="utf-8")) == payload
+
+
+@pytest.mark.parametrize("path", ["../run.json", "inputs/../../run.json", "..", "inputs/.."])
+def test_archive_references_cannot_leave_the_archive(path):
+    api = _api()
+    payload = _documents()["findings"]
+    api.validate_document(payload, "findings.schema.json")
+    payload["findings"][0]["evidence"][0]["path"] = path
+    with pytest.raises(ValueError):
+        api.validate_document(payload, "findings.schema.json")
+
+
+def test_performance_only_correctness_checks_are_archived():
+    api = _api()
+    payload = _snapshot()
+    payload["protocol"]["quality"]["capability"] = "performance_only"
+    payload["protocol"]["quality"].update(primary_metric=None, aggregation=None, judge=None,
+                                          prompt_sha256=None, settings_sha256=None)
+    payload["protocol"]["quality"]["correctness_checks"] = [
+        {"id": "non_empty", "metric": "non_empty_rate", "operator": "gte", "threshold": 1}]
+    payload["quality"].update(capability="performance_only", score_kind=None, primary_score=None,
+                              primary_metric=None, aggregation=None, case_total=None, case_graded=None,
+                              evaluation_coverage=None, expected_case_set_sha256=None, cases={}, groups={},
+                              correctness_checks=[{"id": "non_empty", "state": "passed",
+                                                   "observed": 1, "reason": None}])
+    api.validate_document(payload, "metric-snapshot.schema.json")
+    payload["quality"]["correctness_checks"][0].update(state="unavailable", observed=None,
+                                                        reason="collector_unavailable")
+    api.validate_document(payload, "metric-snapshot.schema.json")
+    payload["quality"]["correctness_checks"][0]["raw_response"] = "PRIVATE"
+    with pytest.raises(ValueError):
+        api.validate_document(payload, "metric-snapshot.schema.json")
+
+
+def test_multiple_combinations_keep_separate_baseline_policies_and_hashes():
+    api = _api()
+    payload = _comparison()
+    payload.update(comparison_policy=None, policy_sha256=None)
+    second = deepcopy(payload["combinations"]["combo"])
+    second["comparison_policy"]["quality_margin"] = .02
+    second["policy_sha256"] = "b" * 64
+    second["workload"]["benchmark_id"] = "beam"
+    second["baseline_key"] = "beam-" + "b" * 16
+    payload["combinations"]["second"] = second
+    payload["inputs"]["baseline_registry"][second["baseline_key"]] = {
+        "path": "inputs/baseline_registry/beam.json", "sha256": "b" * 64}
+    payload["inputs"]["evidence"] = [{"path": "inputs/evidence/run-1-findings.json", "sha256": SHA}]
+    api.validate_document(payload, "compare-result.schema.json")
+    payload["inputs"]["baseline_registry"][second["baseline_key"]]["raw_config"] = "PRIVATE"
+    with pytest.raises(ValueError):
+        api.validate_document(payload, "compare-result.schema.json")
+
+
+@pytest.mark.parametrize("path", ["/Users/private/model", "C:/models/model", "C:\\models\\model", "\\\\host\\model"])
+@pytest.mark.parametrize("field", ["model_id", "revision"])
+def test_model_identity_excludes_absolute_paths(field, path):
+    api = _api()
+    payload = _snapshot()
+    api.validate_document(payload, "metric-snapshot.schema.json")
+    payload["protocol"]["models"]["memory_llm"][field] = path
+    with pytest.raises(ValueError):
+        api.validate_document(payload, "metric-snapshot.schema.json")
+
+
+def test_namespaced_model_identity_is_preserved():
+    api = _api()
+    payload = _snapshot()
+    payload["protocol"]["models"]["memory_llm"]["model_id"] = "organization/model-name"
+    api.validate_document(payload, "metric-snapshot.schema.json")
+
+
+@pytest.mark.parametrize("field,value", [("baseline", 1.1), ("candidate", -0.1), ("delta", 2), ("delta", -2)])
+def test_comparison_success_rate_is_a_ratio(field, value):
+    api = _api()
+    payload = _comparison()
+    api.validate_document(payload, "compare-result.schema.json")
+    payload["combinations"]["combo"]["metrics"]["step:memory:recall"]["success_rate"][field] = value
+    with pytest.raises(ValueError):
+        api.validate_document(payload, "compare-result.schema.json")

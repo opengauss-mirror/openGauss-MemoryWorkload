@@ -147,7 +147,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 1024,
-      "pattern": "^(?!/)(?!.*[:\\\\\\s\\x00-\\x1f]).+$"
+      "pattern": "^(?!/)(?!.*[:\\\\\\s\\x00-\\x1f])(?!.*(?:^|/)\\.\\.(?:/|$)).+$"
     },
     "reason": {
       "type": "string",
@@ -205,7 +205,7 @@
               ],
               "minLength": 1,
               "maxLength": 256,
-              "pattern": "^(?!.*://)[^\\r\\n]+$"
+              "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
             },
             "logical_cpus": {
               "type": [
@@ -407,7 +407,7 @@
           ],
           "minLength": 1,
           "maxLength": 256,
-          "pattern": "^(?!.*://)[^\\r\\n]+$"
+          "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
         },
         "revision": {
           "type": [
@@ -416,7 +416,7 @@
           ],
           "minLength": 1,
           "maxLength": 256,
-          "pattern": "^(?!.*://)[^\\r\\n]+$"
+          "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
         },
         "settings_sha256": {
           "type": [
@@ -462,6 +462,86 @@
       "required": [
         "state_verified",
         "state_digest"
+      ],
+      "additionalProperties": false
+    },
+    "correctness_check": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+        },
+        "metric": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+        },
+        "operator": {
+          "enum": [
+            "gte",
+            "lte",
+            "eq"
+          ]
+        },
+        "threshold": {
+          "anyOf": [
+            {
+              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/number"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "metric",
+        "operator",
+        "threshold"
+      ],
+      "additionalProperties": false
+    },
+    "check_result": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+        },
+        "state": {
+          "enum": [
+            "passed",
+            "failed",
+            "unavailable"
+          ]
+        },
+        "observed": {
+          "anyOf": [
+            {
+              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/number"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/reason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "state",
+        "observed",
+        "reason"
       ],
       "additionalProperties": false
     },
@@ -519,6 +599,12 @@
                 }
               ]
             },
+            "correctness_checks": {
+              "type": "array",
+              "items": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/correctness_check"
+              }
+            },
             "judge": {
               "anyOf": [
                 {
@@ -548,11 +634,30 @@
             "capability",
             "primary_metric",
             "aggregation",
+            "correctness_checks",
             "judge",
             "prompt_sha256",
             "settings_sha256"
           ],
-          "additionalProperties": false
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "capability": {
+                    "const": "performance_only"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "correctness_checks": {
+                    "minItems": 1
+                  }
+                }
+              }
+            }
+          ]
         },
         "models": {
           "type": "object",
@@ -631,7 +736,7 @@
               ],
               "minLength": 1,
               "maxLength": 256,
-              "pattern": "^(?!.*://)[^\\r\\n]+$"
+              "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
             },
             "extractor_version": {
               "type": [
@@ -640,7 +745,7 @@
               ],
               "minLength": 1,
               "maxLength": 256,
-              "pattern": "^(?!.*://)[^\\r\\n]+$"
+              "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
             },
             "warmup_sha256": {
               "type": [
@@ -812,7 +917,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 256,
-      "pattern": "^(?!.*://)[^\\r\\n]+$"
+      "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
     },
     "ratio": {
       "type": "number",

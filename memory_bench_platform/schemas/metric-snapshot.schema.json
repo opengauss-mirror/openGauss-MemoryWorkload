@@ -93,7 +93,7 @@
               ],
               "minLength": 1,
               "maxLength": 256,
-              "pattern": "^(?!.*://)[^\\r\\n]+$"
+              "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
             }
           },
           "additionalProperties": false
@@ -137,7 +137,7 @@
           ],
           "minLength": 1,
           "maxLength": 256,
-          "pattern": "^(?!.*://)[^\\r\\n]+$"
+          "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
         },
         "dataset_sha256": {
           "type": [
@@ -644,6 +644,12 @@
             }
           ]
         },
+        "correctness_checks": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/check_result"
+          }
+        },
         "cases": {
           "type": "object",
           "propertyNames": {
@@ -700,6 +706,7 @@
         "evaluation_coverage",
         "expected_case_set_sha256",
         "aggregation",
+        "correctness_checks",
         "cases",
         "groups"
       ],
@@ -729,6 +736,22 @@
                   }
                 },
                 "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "capability": {
+                "const": "performance_only"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "correctness_checks": {
+                "minItems": 1
               }
             }
           }

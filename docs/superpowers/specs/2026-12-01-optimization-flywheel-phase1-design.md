@@ -144,7 +144,7 @@ memory_bench_platform/schemas/
 | 状态 | `state_policy`、准备命令/配置哈希、预期 seed/state digest |
 | 允许的变化 | `optimization_target` 对应的逻辑服务集合，默认只允许 memory 服务的版本/镜像/配置哈希变化 |
 
-模型与评分控制项属于固定条件，即使位于被优化 memory 配置内也不能随 variant 静默改变。第一阶段使用部署声明和来源适配器对实际解析配置做核对；无法提取、无法验证的控制项保持 unknown/unverified，仅允许探索性比较，不建设 tunables 框架。不同硬件资源预算的比较应明确另建协议，不称为同条件优化。
+模型身份只保存逻辑名称（允许 organization/model）与版本/内容哈希，不得复制本地模型的绝对文件路径。模型与评分控制项属于固定条件，即使位于被优化 memory 配置内也不能随 variant 静默改变。第一阶段使用部署声明和来源适配器对实际解析配置做核对；无法提取、无法验证的控制项保持 unknown/unverified，仅允许探索性比较，不建设 tunables 框架。不同硬件资源预算的比较应明确另建协议，不称为同条件优化。
 
 新增 `ExperimentOptions.state_policy`，取值如下；为兼容旧 YAML 默认 `carry_over`：
 
@@ -207,7 +207,7 @@ state digest 表示逻辑初始数据/seed 身份，不以含可变索引布局�
 - 质量提取器保存匿名 sample/category 分组与聚合协议，按归档契约复核 primary_score；BEAM 必须保持 sample → category → overall 的实际权重，不能用所有题直接平均替代。聚合定义由 benchmark manifest/既有评分协议声明（mean 或固定顺序的分组 mean），通用提取器按受限声明执行，声明只允许有序 mean reductions：例如 BEAM 依次按 (sample,category)、category、全局求 mean；不按 benchmark_id 分支，也不加载归档中任意代码；无法复核时质量证据不可用。
 - execution 从 run.json 与最终 experiment_evidence 提取 UTC 起止时间、故障分类、状态核实结果和策略预声明哈希；新 run 使用含时区的 UTC 时间，旧归档的无时区时间不能靠当前机器时区猜测。必要元数据缺失保持 null。它支持只靠不可变快照验证新候选时间及受控状态，不需要回查原 run。
 - 性能样本保留失败请求和重试，不能只统计成功者。step timing 每个终结 attempt 是一个观测，skipped/pending/running 不计；保留有限非负 duration，成功率覆盖全部终结 attempt。其语义是 attempt 延迟，不冒充包含所有重试的逻辑请求总延迟。
-- `performance_only` 必须由执行协议明确声明，并列出协议要求的成功/非空等正确性检查；空 cases 或质量提取失败本身不能推出 not_applicable。
+- `performance_only` 必须由执行协议明确声明；protocol.quality.correctness_checks 保存至少一项 id/metric/operator/threshold 声明，snapshot.quality.correctness_checks 保存对应 id/state/observed/reason，state 为 passed/failed/unavailable；空 cases 或质量提取失败本身不能推出 not_applicable。
 - 任一提取器失败不让 `analyze-run` 失败，而是记 `state: failed|unavailable` 与原因；缺失字段为 `null`，绝不填 0。
 
 ### 5.4 Run 对比 `memory-bench compare`
@@ -226,7 +226,7 @@ memory-bench compare --against-baseline --candidate <fresh-experiment-dir> --con
 
 #### 5.4.1 判定策略先于候选测量固定
 
-每个组合持有 `comparison_policy`，与实验固定条件分开保存；其规范化哈希为 `policy_sha256`。基线注册时固定该策略，后续 discovery/confirmation 必须沿用。参数变化可做探索性报告，但不能晋升到采用另一策略的基线；重置策略必须显式 force 并写 reason。
+每个组合持有 `comparison_policy`，与实验固定条件分开保存；其规范化哈希为 `policy_sha256`。基线注册时固定该策略，后续 discovery/confirmation 必须沿用。多组合比较在每个 combinations 项保存其 comparison_policy/policy_sha256/baseline_key；顶层策略仅是所有组合相同时的摘要，不同时为 null，不能用一个全局策略覆盖不同 key。参数变化可做探索性报告，但不能晋升到采用另一策略的基线；重置策略必须显式 force 并写 reason。
 
 | 参数 | 默认或约束 |
 |---|---|
@@ -276,11 +276,11 @@ memory-bench compare --against-baseline --candidate <fresh-experiment-dir> --con
 
 输出目录 `runs/comparisons/<ts>-<short-hash>/` 必须自包含：
 
-- `inputs/baseline/*.json`、`inputs/candidate/*.json` 保存所有实际用于判定的完整 metric snapshots（含 samples），并固定 attempt/exclusion 清单；使用注册表时另复制读取当时的基线文件为 `inputs/baseline_registry.json`。
-- `compare.json`（compare-result/1）记录输入内容哈希、来源 run IDs、原注册表 SHA-256、workload/protocol/variant、完整 policy 及哈希、方法/平台版本、UTC started_at/completed_at、所有门槛、CI 和未决原因；数值重算只读归档内 inputs，不依赖原 run 目录或当前 baseline。文件路径相对本比较归档。
-- `findings.json` 和 `compare_report.html` 给出质量、可靠性、必需指标、variant 差异、证据角色与限制。日后 history 删样本不影响旧比较重算。
+- `inputs/baseline/*.json`、`inputs/candidate/*.json` 保存所有实际用于判定的完整 metric snapshots（含 samples），并固定 attempt/exclusion 清单；使用注册表时按 key 分别复制为 `inputs/baseline_registry/<key>.json`；inputs.baseline_registry 以 key 映射每份 path/SHA-256，支持不同组合的独立基线。
+- `compare.json`（compare-result/1）记录输入内容哈希、来源 run IDs、原注册表 SHA-256、workload/protocol/variant、完整 policy 及哈希、方法/平台版本、UTC started_at/completed_at、所有门槛、CI 和未决原因；数值重算只读归档内 inputs，不依赖原 run 目录或当前 baseline。文件路径必须位于本比较归档内，不接受绝对路径、URL、反斜杠或任何 .. 父目录段。
+- `findings.json` 和 `compare_report.html` 给出质量、可靠性、必需指标、variant 差异、证据角色与限制。需要引用的单 run findings 复制到 inputs/evidence/，路径和哈希登记在 inputs.evidence；不能跨到原 run 目录引用。日后 history 删样本不影响旧比较重算。
 
-默认比较角色为 discovery。`--confirm-of` 创建 confirmation：必须引用 discovery 中已固定的 baseline 输入、registry SHA、policy、协议和候选 variant；候选为 discovery 完成之后启动的全新 run，每组至少 min_runs，run ID 不得重叠。不能改变目标、指标、门槛或被测配置再称为确认。可复用同一不可变基线快照，报告必须说明这是**新候选重复确认**，不是基线侧也重新采样的独立 A/B 实验；共享基线的噪声与跨机漂移仍是限制。后续自动搜索不能把反复改参数的试验伪装成 confirmation。
+默认比较角色为 discovery。`--confirm-of` 创建 confirmation 时，把 discovery 的 compare.json 及其 manifest 列出的不可变输入一并复制到 inputs/discovery/，不复制未知文件；confirmation_of.path 指向该副本，避免归档外路径。确认比较必须引用 discovery 中已固定的 baseline 输入、registry SHA、policy、协议和候选 variant；候选为 discovery 完成之后启动的全新 run，每组至少 min_runs，run ID 不得重叠。不能改变目标、指标、门槛或被测配置再称为确认。可复用同一不可变基线快照，报告必须说明这是**新候选重复确认**，不是基线侧也重新采样的独立 A/B 实验；共享基线的噪声与跨机漂移仍是限制。后续自动搜索不能把反复改参数的试验伪装成 confirmation。
 
 compare CLI 提供 `--quality-margin/--min-coverage/--alpha/--min-effect/--guardrail-margin` 覆盖参数；执行后覆盖只能得到标注了非预声明/策略漂移的探索结果。要用于晋升，须在 experiment YAML 中声明或在执行前加载 baseline policy，再冻结哈希。其余策略参数由 YAML 或基线载入。所有实际值写入 compare.json，不能只写用户显式传入的部分。
 

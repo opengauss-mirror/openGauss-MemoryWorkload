@@ -92,7 +92,7 @@
 
 **Interfaces:** `canonical_json(value: object) -> str`，固定 `sort_keys=True`、紧凑分隔符、UTF-8、禁止 NaN/Infinity；`sha256_json(value: object) -> str`；`validate_document(payload: dict, schema_name: str) -> None`；`write_document(path: Path, payload: dict, schema_name: str) -> None`。schema_name 为上表文件名，schema 通过现有 `schemas` 安装包寻址。
 
-- [x] **Step 1: 写失败测试。** `test_all_five_minimal_documents_validate`；`test_nested_business_field_rejected`；`test_nan_and_inf_rejected`；`test_field_order_does_not_change_hash`，断言 `sha256_json({"a":1,"b":2}) == sha256_json({"b":2,"a":1})`。fixture 固定 protocol/declared_policy_sha256、匿名质量分组、四种质量 gate、故障分类、七种 verdict、三档 strength、确认角色和 inputs 清单；no_baseline 为 lookup_status，verdict=inconclusive。统计计算使用 JSON 数值，禁止字符串形式的 NaN。
+- [x] **Step 1: 写失败测试。** `test_all_five_minimal_documents_validate`；`test_nested_business_field_rejected`；`test_nan_and_inf_rejected`；`test_field_order_does_not_change_hash`，断言 `sha256_json({"a":1,"b":2}) == sha256_json({"b":2,"a":1})`。fixture 固定 protocol/declared_policy_sha256、匿名质量分组、纯性能正确性检查声明/结果、多key策略与注册表引用、四种质量 gate、故障分类、七种 verdict、三档 strength、确认角色和 inputs 清单；no_baseline 为 lookup_status，verdict=inconclusive。统计计算使用 JSON 数值，禁止字符串形式的 NaN。
 - [x] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_schema.py -q`；预期缺少新接口而失败。
 - [x] **Step 3: 实现契约与工具。** 公用定义用 schema `$defs`；动态映射如 cases、metrics、config_hashes 使用受约束的值类型。findings subject 不接受任意原始字段。输出错误采用稳定原因码，不复制异常原文。两份 package 列表均加入 `memory_bench_platform.flywheel`。
 - [x] **Step 4: 验证 green。** 运行同一测试命令；预期全部通过，并使用临时安装目标分别验证两份项目定义能导入 `flywheel`、找到五份 schema，不修改当前环境。
@@ -130,7 +130,7 @@
 
 - [ ] **Step 1: 写失败测试。** BEAM sample/category 不均衡 fixture，断言重算等于官方层级值且不等于全题均值；continuous 保存 score=.5 而非 passed=False。保存匿名 groups、预期评分题集哈希、capability 与完整 coverage；空 cases/评分失败保持 unknown，不自动 performance_only。context 未冻结或模型 unverified 保留缺口。profiling 有事件时优先，即使 trace 无效；阶段采集缺失回退 step，失败/重试都计入 attempt 数。移动归档、删除 live state 后 fingerprint 稳定；改变任一实际使用输入文件哈希会改变 created_from。
 - [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_snapshot.py memory_bench_platform/tests/test_beam_benchmark.py -q`。
-- [ ] **Step 3: 实现提取器。** quality 读取 run/context、analysis/summary/case_results 和必要的归档 Cases，保留匿名分组与聚合定义；由受信任benchmark manifest声明分组mean顺序，通用代码不能按benchmark_id特判；聚合声明只允许有序mean reductions，LoCoMo为全题mean，BEAM依次按(sample,category)、category、全局mean。只用白名单字段复核，原生合成 case ID 可保留，文本型 ID 哈希。profiling 使用 load_client_events 与归档半开阶段窗口匹配、去重；无证据才回退，缺少某个 required metric 由 compare 保留缺口。step 关联 step_id、operator_kind、action；终结 attempt 含失败重试，skipped 不计；无时间窗则 QPS=null。完整计数与截断 samples 分离。created_from 记录全部实际输入 SHA 和 extractor_version；hardware facts 与 protocol 放入快照，execution 保存run起止时间/最终状态证据/策略预声明哈希，key 仅用workload。
+- [ ] **Step 3: 实现提取器。** quality 读取 run/context、analysis/summary/case_results 和必要的归档 Cases，提取performance_only检查的id/state/observed/reason（未执行为unavailable），保留匿名分组与聚合定义；由受信任benchmark manifest声明分组mean顺序，通用代码不能按benchmark_id特判；聚合声明只允许有序mean reductions，LoCoMo为全题mean，BEAM依次按(sample,category)、category、全局mean。只用白名单字段复核，原生合成 case ID 可保留，文本型 ID 哈希。profiling 使用 load_client_events 与归档半开阶段窗口匹配、去重；无证据才回退，缺少某个 required metric 由 compare 保留缺口。step 关联 step_id、operator_kind、action；终结 attempt 含失败重试，skipped 不计；无时间窗则 QPS=null。完整计数与截断 samples 分离。created_from 记录全部实际输入 SHA 和 extractor_version；hardware facts 与 protocol 放入快照，execution 保存run起止时间/最终状态证据/策略预声明哈希，key 仅用workload。
 - [ ] **Step 4: 验证 green。** 运行同一命令；write_snapshot 重复结果一致，variant 变化不改 key，固定协议/题集/资源变化改 key；提取失败只返回稳定原因码，不复制异常内容。
 - [ ] **Step 5: 提交。** 建议 `feat: preserve auditable quality aggregation and controlled metric snapshots`。
 
@@ -150,7 +150,7 @@
 
 **Files:** 创建 `memory_bench_platform/memory_bench_platform/flywheel/compare.py`、`memory_bench_platform/tests/test_flywheel_compare.py`；复用 flywheel_fixtures.py。
 
-**Interfaces:** `CompareOptions` 为不可变策略对象，字段/default 与 Global Constraints 一致，另含 `required_metrics: tuple[str,...]`、`primary_metrics: tuple[str,...]`、`method_version: str`。`SnapshotInput(snapshot: dict, source_ref: str, snapshot_sha256: str)`；`ResolvedGroup(inputs: tuple[SnapshotInput,...], attempts: tuple[dict,...], planned_count: int | None)`。导出 `resolve_inputs(paths: Sequence[Path], *, cwd: Path) -> dict[str, ResolvedGroup]`、`compare_groups(baseline: dict[str, ResolvedGroup], candidate: dict[str, ResolvedGroup], *, options: CompareOptions) -> dict`。纯计算不写文件、不调用部署服务。
+**Interfaces:** `CompareOptions` 为不可变策略对象，字段/default 与 Global Constraints 一致，另含 `required_metrics: tuple[str,...]`、`primary_metrics: tuple[str,...]`、`method_version: str`。`SnapshotInput(snapshot: dict, source_ref: str, snapshot_sha256: str)`；`ResolvedGroup(inputs: tuple[SnapshotInput,...], attempts: tuple[dict,...], planned_count: int | None, comparison_policy: dict | None)`。导出 `resolve_inputs(paths: Sequence[Path], *, cwd: Path) -> dict[str, ResolvedGroup]`、`compare_groups(baseline: dict[str, ResolvedGroup], candidate: dict[str, ResolvedGroup], *, options: CompareOptions, options_by_group: Mapping[str, CompareOptions] | None = None) -> dict`。纯计算不写文件、不调用部署服务。
 
 - [ ] **Step 1: 写失败测试。** 参数化七种 verdict、indicative/moderate/replicated、四种 quality gate、所有 required guardrail 和总览优先级。核心反例：baseline 有 ingest/recall，candidate 缺 recall 且 ingest 更快，只能 inconclusive；十轮九次 system_failure 不得隐藏为一轮 improved；harness failure 保留分母但不误记性能回退，unknown failure 不能晋升。覆盖覆盖率 .949/.99、相同题集但漏评、空 cases/unknown capability、每侧单 variant、judge/模型/资源/采集变化、同ID重复/冲突、仅一侧组合。三个完整 run 的 .90→.86 应 quality_regression，连续 .5→.459 同样阻断。默认不给策略时 missing_metric_policy；事后 CLI 策略标非预声明。
 - [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_compare.py -q`。
@@ -166,8 +166,8 @@
 
 - [ ] **Step 1: 写失败测试。** 创建比较后删除原 run、覆盖 registry 并截断 history，recompute 仍得到相同 gates/CI/verdict；修改 inputs 哈希拒绝。确认链测试新候选run、启动时间严格晚于 discovery 完成、run ID 不重叠、baseline/policy/protocol/variant 完全一致；改门槛/候选版本/复用旧run拒绝。HTML 显示 role、one-sided quality bounds、two-sided latency CI、全部 gate、失败分母、退化分布和共享baseline限制；文本转义。quality 或 guardrail 未决不生成 improvement，缺口生成 data_gap。CLI 正常比较返回0，输入错误非0，fail-on 命中3。
 - [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_cli.py memory_bench_platform/tests/test_flywheel_report.py memory_bench_platform/tests/test_flywheel_findings.py -q`。
-- [ ] **Step 3: 实现归档。** comparison 下 inputs/baseline、inputs/candidate 保存完整快照，baseline_registry.json 保存原读取文件；compare.json 冻结 attempts、策略与方法版本、来源引用、UTC started_at/completed_at、种子和哈希。recompute 只读 inputs，无原目录依赖。--required-metric/--primary-metric/--quality-margin/--alpha/--min-effect 等参数归一到 policy，非预声明仅探索；--confirm-of 使用 discovery 冻结的策略和baseline，不能事后修改。against-baseline 的注册表加载在任务8接入。confidence 依据 gates/CI 与受控重复，不按次数直接 supported。
-- [ ] **Step 4: 验证 green。** 运行同一命令；检查所有共享路径相对归档、evidence pointer 可解析。生成 improved/mixed/inconclusive 三份 fixture HTML，打开检查可读性；新候选确认明确标注基线快照被复用，不称独立双侧 A/B。
+- [ ] **Step 3: 实现归档。** comparison 下 inputs/baseline、inputs/candidate 保存完整快照，inputs/baseline_registry/<key>.json分别保存原文件，inputs.baseline_registry逐key记录path/SHA；compare.json 冻结 attempts、策略与方法版本、来源引用、UTC started_at/completed_at、种子和哈希。每组合保存实际policy及baseline_key；顶层policy只作共同摘要，多个key不能共用一个registry哈希。单run findings复制至inputs/evidence并登记哈希，确认时复制discovery的manifest与inputs至inputs/discovery，引用不越出归档。recompute只读inputs，无原目录依赖。--required-metric/--primary-metric/--quality-margin/--alpha/--min-effect 等参数归一到 policy，非预声明仅探索；--confirm-of 使用 discovery 冻结的策略和baseline，不能事后修改。against-baseline 的注册表加载在任务8接入。confidence 依据 gates/CI 与受控重复，不按次数直接 supported。
+- [ ] **Step 4: 验证 green。** 运行同一命令；检查所有共享路径受归档根约束、无父目录段，evidence pointer 可解析。生成 improved/mixed/inconclusive 三份 fixture HTML，打开检查可读性；新候选确认明确标注基线快照被复用，不称独立双侧 A/B。
 - [ ] **Step 5: 提交。** 建议 `feat: archive immutable comparison evidence and candidate confirmations`。
 
 ### Task 8：固定策略注册表与确认后晋升
@@ -250,9 +250,9 @@ PYTHONPATH=. python3 -m pytest tests -q
 ## 6. Task 1 实施与验证记录（2026-12-02）
 
 - 起始提交：`5413b65a74c0acfac046c69e177329425192d16d`；分支：`codex/optimization-flywheel-task1`。只实现 Task 1 的归档格式、校验、规范化与包注册，未实现统计/比较/晋升行为。
-- 契约单元测试：76 项通过；最初 64 项因新接口缺失而失败，再实现并验证。补充的 UTC 日期回归也经历失败→通过，不依赖 jsonschema 的可选 date-time extra。
-- 根项目和平台子项目均成功构建 wheel、分别安装到临时目标；从安装目标导入 flywheel 并验证五类归档，跨文件引用全部离线解析。
-- 全量平台回归（平台子目录运行）：1624 项通过、11 项失败。以下 11 项均在未修改的起始提交单独复现；8 项涉及 macOS 缺少 Linux /proc，3 项为既有 CLI argv 未定义。未为 Task 1 修改无关实现。
+- 契约单元测试：95 项通过；最初 64 项因新接口缺失而失败，再实现并验证。补充的 UTC 日期回归也经历失败→通过，不依赖 jsonschema 的可选 date-time extra。
+- 根项目和平台子项目均成功构建 wheel、分别安装到临时目标；从安装目标导入 flywheel 并验证五类归档，跨文件引用全部离线解析（审查修复后重新构建验证）。
+- 全量平台回归（平台子目录运行）：1650 项通过、11 项失败。以下 11 项均在未修改的起始提交单独复现；8 项涉及 macOS 缺少 Linux /proc，3 项为既有 CLI argv 未定义。未为 Task 1 修改无关实现。
 
 ```text
 tests/test_e2e_stub_run.py::test_stub_run_creates_run_json_and_summary
@@ -267,3 +267,5 @@ tests/test_resource_monitor.py::test_resource_monitor_background_sampling_writes
 tests/test_resource_monitor.py::test_resource_monitor_cpu_sampling_uses_delta_between_snapshots
 tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_use_deltas
 ```
+
+独立审查后的同一修复批次补齐了父目录引用拒绝、纯性能正确性声明/结果、多组合独立策略与注册表引用、模型绝对路径拒绝，以及成功率范围约束。相关问题先复现再修复；比较与晋升的跨文档语义仍属于后续任务。

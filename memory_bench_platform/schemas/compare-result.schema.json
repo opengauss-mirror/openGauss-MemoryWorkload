@@ -70,22 +70,29 @@
       "type": "object",
       "properties": {
         "baseline_registry": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "properties": {
-            "path": {
-              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/archive_path"
-            },
-            "sha256": {
-              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_.-]*-[a-f0-9]{16}$"
+          },
+          "patternProperties": {
+            ".+": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/archive_path"
+                },
+                "sha256": {
+                  "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+                }
+              },
+              "required": [
+                "path",
+                "sha256"
+              ],
+              "additionalProperties": false
             }
           },
-          "required": [
-            "path",
-            "sha256"
-          ],
           "additionalProperties": false
         },
         "baseline": {
@@ -133,12 +140,32 @@
             ],
             "additionalProperties": false
           }
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/archive_path"
+              },
+              "sha256": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+              }
+            },
+            "required": [
+              "path",
+              "sha256"
+            ],
+            "additionalProperties": false
+          }
         }
       },
       "required": [
         "baseline_registry",
         "baseline",
-        "candidate"
+        "candidate",
+        "evidence"
       ],
       "additionalProperties": false
     },
@@ -175,6 +202,30 @@
         ".+": {
           "type": "object",
           "properties": {
+            "comparison_policy": {
+              "anyOf": [
+                {
+                  "$ref": "urn:memory-bench:flywheel:compare-result:1#/$defs/policy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "policy_sha256": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "baseline_key": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-z][a-z0-9_.-]*-[a-f0-9]{16}$"
+            },
             "workload": {
               "anyOf": [
                 {
@@ -201,7 +252,7 @@
                     ],
                     "minLength": 1,
                     "maxLength": 256,
-                    "pattern": "^(?!.*://)[^\\r\\n]+$"
+                    "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
                   },
                   "candidate": {
                     "type": [
@@ -210,7 +261,7 @@
                     ],
                     "minLength": 1,
                     "maxLength": 256,
-                    "pattern": "^(?!.*://)[^\\r\\n]+$"
+                    "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
                   }
                 },
                 "required": [
@@ -282,7 +333,7 @@
                   ],
                   "minLength": 1,
                   "maxLength": 256,
-                  "pattern": "^(?!.*://)[^\\r\\n]+$"
+                  "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
                 },
                 "degenerate": {
                   "type": [
@@ -590,20 +641,24 @@
                             "number",
                             "null"
                           ],
-                          "minimum": 0
+                          "minimum": 0,
+                          "maximum": 1
                         },
                         "candidate": {
                           "type": [
                             "number",
                             "null"
                           ],
-                          "minimum": 0
+                          "minimum": 0,
+                          "maximum": 1
                         },
                         "delta": {
                           "type": [
                             "number",
                             "null"
-                          ]
+                          ],
+                          "minimum": -1,
+                          "maximum": 1
                         }
                       },
                       "required": [
@@ -794,6 +849,9 @@
             }
           },
           "required": [
+            "comparison_policy",
+            "policy_sha256",
+            "baseline_key",
             "workload",
             "variant_diff",
             "quality_gate",
