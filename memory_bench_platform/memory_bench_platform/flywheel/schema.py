@@ -79,6 +79,20 @@ def validate_document(payload: dict, schema_name: str) -> None:
         raise ValueError("invalid_document") from None
 
 
+def validate_definition(payload: dict, schema_name: str, definition: str) -> None:
+    """Validate a declared control against an existing offline contract definition."""
+    if schema_name not in _SCHEMAS:
+        raise ValueError("unknown_schema")
+    validator = _validators()[schema_name]
+    if definition not in validator.schema.get("$defs", {}):
+        raise ValueError("unknown_definition")
+    canonical_json(payload)
+    try:
+        validator.evolve(schema={"$ref": validator.schema["$id"] + "#/$defs/" + definition}).validate(payload)
+    except ValidationError:
+        raise ValueError("invalid_document") from None
+
+
 def write_document(path: Path, payload: dict, schema_name: str) -> None:
     """Validate and serialize before creating directories or opening the target."""
     validate_document(payload, schema_name)

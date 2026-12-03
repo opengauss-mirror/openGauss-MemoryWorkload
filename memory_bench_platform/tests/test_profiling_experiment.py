@@ -24,7 +24,10 @@ def _fake_run(tmp_path, *, return_code=0):
         (suite / "suite_summary.json").write_text(json.dumps({"combinations": [
             {"run_id": "child-1", "status": "passed" if return_code == 0 else "failed"}]}),
             encoding="utf-8")
-        (tmp_path / "runs" / "child-1").mkdir(exist_ok=True)
+        child = tmp_path / "runs" / "child-1"
+        (child / "reports").mkdir(parents=True, exist_ok=True)
+        for name in ("run.json", "reports/summary.json", "reports/case_results.json"):
+            (child / name).write_text("{}")
         return return_code
     return run
 
@@ -209,3 +212,17 @@ def test_experiment_cli_routes_config_and_cleanup(tmp_path, monkeypatch, capsys)
               "--cleanup-owned-deployment"])
     assert seen[0][1]["cleanup_owned_deployment"] is True
     assert capsys.readouterr().out.strip() == str(tmp_path)
+
+
+def test_preparation_failure_with_planned_context_preserves_failed_experiment(tmp_path,monkeypatch):
+    from memory_bench_platform import profiling_experiment as module
+    config,profile=_files(tmp_path)
+    def failed_run(*args,**kwargs):
+        child=tmp_path/'runs'/'child'; (child/'records').mkdir(parents=True)
+        (child/'records'/'deployment_context.json').write_text('{}')
+        suite=tmp_path/'runs'/'suite-test'; suite.mkdir()
+        (suite/'suite_summary.json').write_text(json.dumps({'combinations':[{'run_id':'child','status':'failed'}]}))
+        return 1
+    monkeypatch.setattr(module,'run_deployment',failed_run)
+    result=module.run_experiment(config,profile,tmp_path,RecordingDocker())
+    assert result.status=='failed'

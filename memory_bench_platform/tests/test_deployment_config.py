@@ -300,3 +300,34 @@ def test_invalid_deployment_concurrency(tmp_path, execution, message):
     path.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match=message):
         load_deployment(path)
+
+
+def test_experiment_options_default_to_exploratory(tmp_path):
+    path,_=fixture_config(tmp_path)
+    config=load_deployment(path)
+    assert config.experiment.state_policy=='carry_over'
+    assert config.experiment.optimization_target==['memory']
+    assert config.hardware_profile is None
+
+
+@pytest.mark.parametrize('target', ['unknown','agent'])
+def test_state_commands_validate_shared_targets(tmp_path,target):
+    path,raw=fixture_config(tmp_path)
+    raw['shared_memory_instances']['mem0-common']['preparation']={
+        'state_probe':{'enabled':True,'target':target,'command':['probe']}}
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError): load_deployment(path)
+
+
+def test_metric_declarations_fill_policy_and_reject_conflicts(tmp_path):
+    from test_flywheel_schema import _policy
+    path,raw=fixture_config(tmp_path)
+    policy=_policy()
+    required=policy.pop('required_metrics'); primary=policy.pop('primary_metrics')
+    raw['experiment']={'comparison_policy':policy,'required_metrics':required,'primary_metrics':primary}
+    path.write_text(yaml.safe_dump(raw))
+    config=load_deployment(path)
+    assert config.experiment.comparison_policy['required_metrics']==required
+    raw['experiment']['comparison_policy']['required_metrics']=['drain.p95_ms','ingest.p95_ms']
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError): load_deployment(path)

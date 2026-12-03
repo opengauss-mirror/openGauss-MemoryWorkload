@@ -158,3 +158,71 @@ def test_pooled_run_imports_cannot_override_mandatory_routing(tmp_path, monkeypa
     assert seen[0]["OPENCLAW_POOL_ENABLED"] == "1"
     assert seen[0]["OPENCLAW_TRANSPORT"] == "http"
     assert seen[0]["OPENCLAW_GATEWAY_URL"] == "http://127.0.0.1:49789"
+
+
+@pytest.mark.parametrize('policy,changed,failed', [
+    ('reset_each_run', False, False), ('read_only_seeded',False,False),
+    ('read_only_seeded',True,False), ('reset_each_run',False,True), ('carry_over',False,False),
+])
+def test_experiment_state_order_and_final_evidence(tmp_path, monkeypatch, policy, changed, failed):
+    path, raw = fixture_config(tmp_path)
+    raw['hardware_profile']='arm237'
+    raw['experiment']={'state_policy':policy}
+    prep=raw['shared_memory_instances']['mem0-common'].setdefault('preparation',{})
+    for name in ('reset_before_run','state_probe'):
+        prep[name]={'enabled':True,'target':'memory','command':[name]}
+    raw['combinations'][0]['preparation']={'warmup':{'enabled':True,'target':'memory','command':['warmup']}}
+    path.write_text(yaml.safe_dump(raw))
+    events=[]
+    class Docker(RecordingDocker):
+        def exec_json(self, container, command, **kwargs):
+            if command[0] in ('reset_before_run','state_probe','warmup'):
+                events.append(command[0])
+                if failed and command[0]=='reset_before_run': return {'ok':False,'secret':'private'}
+                return {'ok':True,'state_digest': ('b' if changed and 'run' in events else 'a')*64,'secret':'private'}
+            return super().exec_json(container,command,**kwargs)
+    docker=Docker(); deploy(path,tmp_path,docker)
+    analyzed=[]
+    monkeypatch.setattr('memory_bench_platform.result_analysis.analyze_run',lambda p: analyzed.append(p))
+    def invoke(argv, *,env,cwd):
+        run_id=argv[argv.index('--run-id')+1]; run_dir=cwd/'runs'/run_id
+        context=json.loads((run_dir/'records'/'deployment_context.json').read_text())
+        assert context['protocol_status']=='planned'
+        assert argv[argv.index('--hardware-profile')+1]=='arm237'
+        assert 'private' not in json.dumps(context)
+        assert 'round' not in context['protocol']['state']
+        (run_dir/'run.json').write_text(json.dumps({'environment':{}}))
+        (run_dir/'reports').mkdir(); (run_dir/'reports'/'summary.json').write_text('{}')
+        events.append('run')
+        return 0
+    rc=run_deployment('suite',tmp_path,'claw-common',docker,invoke)
+    assert rc == (1 if failed or changed and policy=='read_only_seeded' else 0)
+    summary=json.loads(next((tmp_path/'runs').glob('*/suite_summary.json')).read_text())
+    record=summary['combinations'][0]
+    evidence=record['experiment_evidence']
+    assert evidence['state_verified'] is (policy!='carry_over' and not failed and not changed)
+    assert 'private' not in json.dumps(record)
+    if failed:
+        assert evidence['failure_kind']=='system_failure'; assert 'run' not in events
+    elif policy=='reset_each_run':
+        assert events==['reset_before_run','state_probe','warmup','run','state_probe']
+    elif policy=='read_only_seeded':
+        assert events==['state_probe','warmup','run','state_probe']
+    else:
+        assert events==['warmup','run']
+    if not failed: assert len(analyzed)==1
+
+
+def test_review_incomplete_native_archive_does_not_abort_remaining_combinations(tmp_path):
+    path,_=fixture_config(tmp_path); docker=RecordingDocker(); deploy(path,tmp_path,docker)
+    calls=[]
+    def invoke(argv,*,env,cwd):
+        calls.append(argv)
+        run_dir=cwd/'runs'/argv[argv.index('--run-id')+1]
+        (run_dir/'run.json').write_text('{"environment":{}}')
+        (run_dir/'reports').mkdir(); (run_dir/'reports'/'summary.json').write_text('{}')
+        return 1
+    assert run_deployment('suite',tmp_path,None,docker,invoke)==1
+    assert len(calls)==2
+    summary=json.loads(next((tmp_path/'runs').glob('*/suite_summary.json')).read_text())
+    assert all(c['experiment_evidence']['failure_kind']=='harness_failure' for c in summary['combinations'])

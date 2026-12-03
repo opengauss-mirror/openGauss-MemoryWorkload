@@ -598,3 +598,14 @@ def test_comparison_success_rate_is_a_ratio(field, value):
     payload["combinations"]["combo"]["metrics"]["step:memory:recall"]["success_rate"][field] = value
     with pytest.raises(ValueError):
         api.validate_document(payload, "compare-result.schema.json")
+
+
+def test_definition_validation_uses_offline_contract_without_echoing_values():
+    from memory_bench_platform.flywheel.schema import validate_definition
+    validate_definition(_policy(), 'compare-result.schema.json', 'policy')
+    with pytest.raises(ValueError, match='^invalid_document$'):
+        validate_definition({'secret':'private'},'compare-result.schema.json','policy')
+    with pytest.raises(ValueError, match='^unknown_definition$'):
+        validate_definition({},'compare-result.schema.json','../../policy')
+    with pytest.raises(ValueError, match='^unknown_schema$'):
+        validate_definition({},'remote.schema.json','policy')

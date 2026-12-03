@@ -584,7 +584,7 @@ def _archive_run_failure(
         encoding="utf-8",
     )
     run_record.status = "invalid" if status == "invalid" else "failed"
-    run_record.ended_at = datetime.now()
+    run_record.ended_at = datetime.now(timezone.utc)
     storage.write_run_record(run_dir, run_record)
     summary = ReportSummary(
         run_id=run_record.run_id,
@@ -1242,7 +1242,7 @@ def _main(args, parser) -> None:
         status="pending",
     )
     run_record.status = "running"
-    run_record.started_at = datetime.now()
+    run_record.started_at = datetime.now(timezone.utc)
     run_dir = storage.init_run(run_record)
     storage.write_json_record(
         run_dir,
@@ -1318,7 +1318,7 @@ def _main(args, parser) -> None:
                 category_summary={},
             )
             run_record.status = "failed"
-            run_record.ended_at = datetime.now()
+            run_record.ended_at = datetime.now(timezone.utc)
             storage.write_run_record(run_dir, run_record)
             write_summary(run_dir, summary_record.model_dump(mode="json"))
             write_case_results(run_dir, smoke_result["validation"].get("stage_results", []))
@@ -1527,7 +1527,7 @@ def _main(args, parser) -> None:
             else {"mode": "off"}
         )
         run_record.status = final_status
-        run_record.ended_at = datetime.now()
+        run_record.ended_at = datetime.now(timezone.utc)
         storage.write_run_record(run_dir, run_record)
         write_summary(run_dir, summary_record.model_dump(mode="json"))
         write_case_results(run_dir, case_results)
@@ -1561,6 +1561,16 @@ def _main(args, parser) -> None:
         storage.write_run_record(run_dir, run_record)
         storage.write_json_record(run_dir, "records/execution_spec.json", cases_payload["execution_spec"])
         storage.write_json_record(run_dir, "records/composed_run_plan.json", cases_payload)
+        from .deployment_context import CONTEXT, finalize_deployment_context, native_execution_protocol
+        if (run_dir / CONTEXT).exists():
+            context = json.loads((run_dir / CONTEXT).read_text())
+            protocol = native_execution_protocol(context, cases=cases, steps=steps,
+                execution=execution_spec, run_contract=run_contract, entrypoint=entrypoint.entrypoint_id,
+                profiling=profiling_config.model_dump(mode="json") if profiling_config else None,
+                trace=trace_config.model_dump(mode="json") if trace_config else None)
+            finalize_deployment_context(run_dir, execution_protocol=protocol)
+            run_record.config["model_mode"] = context["model_mode"]
+            storage.write_run_record(run_dir, run_record)
     except Exception as exc:
         _archive_run_failure(
             storage=storage,
@@ -1795,7 +1805,7 @@ def _main(args, parser) -> None:
             "passed" if evaluation_summary["case_failed"] == 0 else "partial"
         )
     run_record.status = final_status
-    run_record.ended_at = datetime.now()
+    run_record.ended_at = datetime.now(timezone.utc)
     storage.write_run_record(run_dir, run_record)
 
     storage.write_json_record(run_dir, "records/cases.json", [item.model_dump(mode="json") for item in cases])
