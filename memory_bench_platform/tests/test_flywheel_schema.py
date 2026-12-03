@@ -177,6 +177,16 @@ def _documents():
     return dict(zip(NAMES, [context, _snapshot(), _comparison(), findings, baseline]))
 
 
+def _history_entry(baseline):
+    entry = deepcopy(baseline["current"])
+    entry["comparison_policy"] = deepcopy(baseline["comparison_policy"])
+    entry["policy_sha256"] = baseline["policy_sha256"]
+    for snapshot in entry["snapshots"]:
+        for metric in snapshot["performance"]["metrics"].values():
+            metric.pop("samples_ms")
+    return entry
+
+
 @pytest.mark.parametrize("name", NAMES)
 def test_all_five_minimal_documents_validate(name):
     api = _api()
@@ -325,6 +335,8 @@ def test_history_requires_samples_to_be_removed():
     api = _api()
     payload = _documents()["baseline"]
     old = deepcopy(payload["current"])
+    old["comparison_policy"] = deepcopy(payload["comparison_policy"])
+    old["policy_sha256"] = payload["policy_sha256"]
     payload["history"] = [old]
     with pytest.raises(ValueError):
         api.validate_document(payload, "baseline.schema.json")
@@ -335,6 +347,61 @@ def test_history_requires_samples_to_be_removed():
     payload["current"]["snapshots"][0]["performance"]["metrics"]["step:memory:recall"].pop("samples_ms")
     with pytest.raises(ValueError):
         api.validate_document(payload, "baseline.schema.json")
+
+
+def test_history_retains_policy_before_reset():
+    api = _api()
+    payload = _documents()["baseline"]
+    payload["history"] = [_history_entry(payload)]
+    payload["comparison_policy"]["quality_margin"] = .02
+    payload["policy_sha256"] = "b" * 64
+    payload["current"].update(promotion_kind="reset", reason="Change quality margin")
+    api.validate_document(payload, "baseline.schema.json")
+
+
+@pytest.mark.parametrize("field", ["comparison_policy", "policy_sha256"])
+def test_history_requires_own_policy(field):
+    api = _api()
+    payload = _documents()["baseline"]
+    payload["history"] = [_history_entry(payload)]
+    api.validate_document(payload, "baseline.schema.json")
+    payload["history"][0].pop(field)
+    with pytest.raises(ValueError, match="^invalid_document$"):
+        api.validate_document(payload, "baseline.schema.json")
+
+
+def test_history_without_policy_cannot_inherit_current_policy():
+    api = _api()
+    payload = _documents()["baseline"]
+    entry = _history_entry(payload)
+    entry.pop("comparison_policy")
+    entry.pop("policy_sha256")
+    payload["history"] = [entry]
+    with pytest.raises(ValueError, match="^invalid_document$"):
+        api.validate_document(payload, "baseline.schema.json")
+
+
+@pytest.mark.parametrize("location", ["current", "history"])
+@pytest.mark.parametrize("verdict", ["improved", "regressed", "mixed", "inconclusive",
+                                    "quality_regression", "incomparable", "invalid"])
+def test_confirmed_promotion_requires_improved_verdict(location, verdict):
+    api = _api()
+    payload = _documents()["baseline"]
+    if location == "current":
+        entry = payload["current"]
+    else:
+        entry = _history_entry(payload)
+        payload["history"] = [entry]
+    entry.update(promotion_kind="confirmed_improvement", forced=False,
+                 compare={"compare_id": "confirmation-1", "discovery_compare_id": "discovery-1",
+                          "verdict": "improved", "strength": "replicated"})
+    api.validate_document(payload, "baseline.schema.json")
+    entry["compare"]["verdict"] = verdict
+    if verdict == "improved":
+        api.validate_document(payload, "baseline.schema.json")
+    else:
+        with pytest.raises(ValueError, match="^invalid_document$"):
+            api.validate_document(payload, "baseline.schema.json")
 
 
 @pytest.mark.parametrize("field,value", [("min_runs", 1), ("quality_margin", -.01), ("alpha", .5),

@@ -147,15 +147,7 @@
                     "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
                   },
                   "verdict": {
-                    "enum": [
-                      "improved",
-                      "regressed",
-                      "mixed",
-                      "inconclusive",
-                      "quality_regression",
-                      "incomparable",
-                      "invalid"
-                    ]
+                    "const": "improved"
                   },
                   "strength": {
                     "enum": [
@@ -193,6 +185,12 @@
       "items": {
         "type": "object",
         "properties": {
+          "comparison_policy": {
+            "$ref": "urn:memory-bench:flywheel:compare-result:1#/$defs/policy"
+          },
+          "policy_sha256": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+          },
           "snapshots": {
             "type": "array",
             "items": {
@@ -281,6 +279,8 @@
           }
         },
         "required": [
+          "comparison_policy",
+          "policy_sha256",
           "snapshots",
           "attempts",
           "variant",
@@ -317,15 +317,7 @@
                       "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
                     },
                     "verdict": {
-                      "enum": [
-                        "improved",
-                        "regressed",
-                        "mixed",
-                        "inconclusive",
-                        "quality_regression",
-                        "incomparable",
-                        "invalid"
-                      ]
+                      "const": "improved"
                     },
                     "strength": {
                       "enum": [
