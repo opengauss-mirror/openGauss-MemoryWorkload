@@ -1,0 +1,1039 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:memory-bench:flywheel:compare-result:1",
+  "title": "compare-result/1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "compare-result/1"
+    },
+    "compare_id": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+    },
+    "role": {
+      "enum": [
+        "discovery",
+        "confirmation"
+      ]
+    },
+    "started_at": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/timestamp"
+    },
+    "completed_at": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/timestamp"
+    },
+    "confirmation_of": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "compare_id": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+        },
+        "sha256": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+        },
+        "path": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/archive_path"
+        },
+        "completed_at": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/timestamp"
+        }
+      },
+      "required": [
+        "compare_id",
+        "sha256",
+        "path",
+        "completed_at"
+      ],
+      "additionalProperties": false
+    },
+    "comparison_policy": {
+      "anyOf": [
+        {
+          "$ref": "urn:memory-bench:flywheel:compare-result:1#/$defs/policy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "policy_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "inputs": {
+      "type": "object",
+      "properties": {
+        "baseline_registry": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_.-]*-[a-f0-9]{16}$"
+          },
+          "patternProperties": {
+            ".+": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/archive_path"
+                },
+                "sha256": {
+                  "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+                }
+              },
+              "required": [
+                "path",
+                "sha256"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "baseline": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "run_id": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+              },
+              "path": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/archive_path"
+              },
+              "snapshot_sha256": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+              }
+            },
+            "required": [
+              "run_id",
+              "path",
+              "snapshot_sha256"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "candidate": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "run_id": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+              },
+              "path": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/archive_path"
+              },
+              "snapshot_sha256": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+              }
+            },
+            "required": [
+              "run_id",
+              "path",
+              "snapshot_sha256"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/archive_path"
+              },
+              "sha256": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+              }
+            },
+            "required": [
+              "path",
+              "sha256"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "baseline_registry",
+        "baseline",
+        "candidate",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "method_versions": {
+      "type": "object",
+      "properties": {
+        "snapshot": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/label"
+        },
+        "quality": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/label"
+        },
+        "latency": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/label"
+        },
+        "platform": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/label"
+        }
+      },
+      "required": [
+        "snapshot",
+        "quality",
+        "latency",
+        "platform"
+      ],
+      "additionalProperties": false
+    },
+    "combinations": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+      },
+      "patternProperties": {
+        ".+": {
+          "type": "object",
+          "properties": {
+            "comparison_policy": {
+              "anyOf": [
+                {
+                  "$ref": "urn:memory-bench:flywheel:compare-result:1#/$defs/policy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "policy_sha256": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "baseline_key": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-z][a-z0-9_.-]*-[a-f0-9]{16}$"
+            },
+            "workload": {
+              "anyOf": [
+                {
+                  "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/workload"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "variant_diff": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "field": {
+                    "type": "string",
+                    "pattern": "^(?:/(?:[^~/]|~[01])*)*$"
+                  },
+                  "baseline": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
+                  },
+                  "candidate": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
+                  }
+                },
+                "required": [
+                  "field",
+                  "baseline",
+                  "candidate"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "quality_gate": {
+              "type": "object",
+              "properties": {
+                "state": {
+                  "enum": [
+                    "passed",
+                    "regressed",
+                    "inconclusive",
+                    "not_applicable"
+                  ]
+                },
+                "baseline_mean": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "candidate_mean": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "delta_quality": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": -1,
+                  "maximum": 1
+                },
+                "lower_bound": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": -1,
+                  "maximum": 1
+                },
+                "upper_bound": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": -1,
+                  "maximum": 1
+                },
+                "margin": {
+                  "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/ratio"
+                },
+                "method": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
+                },
+                "degenerate": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "paired_count": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "state",
+                "baseline_mean",
+                "candidate_mean",
+                "delta_quality",
+                "lower_bound",
+                "upper_bound",
+                "margin",
+                "method",
+                "degenerate",
+                "paired_count"
+              ],
+              "additionalProperties": false
+            },
+            "reliability_gate": {
+              "type": "object",
+              "properties": {
+                "state": {
+                  "enum": [
+                    "passed",
+                    "regressed",
+                    "inconclusive"
+                  ]
+                },
+                "baseline": {
+                  "type": "object",
+                  "properties": {
+                    "planned": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "attempted": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "completed": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "system_failures": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "harness_failures": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "unknown_failures": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "planned",
+                    "attempted",
+                    "completed",
+                    "system_failures",
+                    "harness_failures",
+                    "unknown_failures"
+                  ],
+                  "additionalProperties": false
+                },
+                "candidate": {
+                  "type": "object",
+                  "properties": {
+                    "planned": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "attempted": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "completed": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "system_failures": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "harness_failures": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "unknown_failures": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "planned",
+                    "attempted",
+                    "completed",
+                    "system_failures",
+                    "harness_failures",
+                    "unknown_failures"
+                  ],
+                  "additionalProperties": false
+                },
+                "reasons": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/reason"
+                  }
+                }
+              },
+              "required": [
+                "state",
+                "baseline",
+                "candidate",
+                "reasons"
+              ],
+              "additionalProperties": false
+            },
+            "required_gate": {
+              "type": "object",
+              "properties": {
+                "state": {
+                  "enum": [
+                    "passed",
+                    "regressed",
+                    "inconclusive"
+                  ]
+                },
+                "missing_metrics": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(?:ingest|drain|recall|step:(?:memory|memory_plugin):[a-zA-Z0-9_.-]+)\\.p95_ms$"
+                  },
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "state",
+                "missing_metrics"
+              ],
+              "additionalProperties": false
+            },
+            "metrics": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "pattern": "^(?:ingest|drain|recall|step:[a-z_]+:[a-zA-Z0-9_.-]+)$"
+              },
+              "patternProperties": {
+                ".+": {
+                  "type": "object",
+                  "properties": {
+                    "p50_ms": {
+                      "type": "object",
+                      "properties": {
+                        "baseline": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "minimum": 0
+                        },
+                        "candidate": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "minimum": 0
+                        },
+                        "delta_rel": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "ci95": {
+                          "type": [
+                            "array",
+                            "null"
+                          ],
+                          "prefixItems": [
+                            {
+                              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/number"
+                            },
+                            {
+                              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/number"
+                            }
+                          ],
+                          "items": false,
+                          "minItems": 2,
+                          "maxItems": 2
+                        }
+                      },
+                      "required": [
+                        "baseline",
+                        "candidate",
+                        "delta_rel",
+                        "ci95"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "p95_ms": {
+                      "type": "object",
+                      "properties": {
+                        "baseline": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "minimum": 0
+                        },
+                        "candidate": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "minimum": 0
+                        },
+                        "delta_rel": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "ci95": {
+                          "type": [
+                            "array",
+                            "null"
+                          ],
+                          "prefixItems": [
+                            {
+                              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/number"
+                            },
+                            {
+                              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/number"
+                            }
+                          ],
+                          "items": false,
+                          "minItems": 2,
+                          "maxItems": 2
+                        }
+                      },
+                      "required": [
+                        "baseline",
+                        "candidate",
+                        "delta_rel",
+                        "ci95"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "success_rate": {
+                      "type": "object",
+                      "properties": {
+                        "baseline": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "minimum": 0,
+                          "maximum": 1
+                        },
+                        "candidate": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "minimum": 0,
+                          "maximum": 1
+                        },
+                        "delta": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "minimum": -1,
+                          "maximum": 1
+                        }
+                      },
+                      "required": [
+                        "baseline",
+                        "candidate",
+                        "delta"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "qps": {
+                      "type": "object",
+                      "properties": {
+                        "baseline": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "minimum": 0
+                        },
+                        "candidate": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "minimum": 0
+                        },
+                        "delta": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "baseline",
+                        "candidate",
+                        "delta"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "verdict": {
+                      "enum": [
+                        "improved",
+                        "regressed",
+                        "inconclusive"
+                      ]
+                    },
+                    "guardrail": {
+                      "enum": [
+                        "passed",
+                        "regressed",
+                        "inconclusive"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "p50_ms",
+                    "p95_ms",
+                    "success_rate",
+                    "qps",
+                    "verdict",
+                    "guardrail"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            },
+            "attempts": {
+              "type": "object",
+              "properties": {
+                "baseline": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/attempt"
+                  }
+                },
+                "candidate": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/attempt"
+                  }
+                }
+              },
+              "required": [
+                "baseline",
+                "candidate"
+              ],
+              "additionalProperties": false
+            },
+            "excluded_runs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "run_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+                  },
+                  "side": {
+                    "enum": [
+                      "baseline",
+                      "candidate"
+                    ]
+                  },
+                  "reason": {
+                    "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/reason"
+                  },
+                  "failure_kind": {
+                    "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/failure_kind"
+                  }
+                },
+                "required": [
+                  "run_id",
+                  "side",
+                  "reason",
+                  "failure_kind"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "policy_predeclared": {
+              "type": "boolean"
+            },
+            "verdict": {
+              "enum": [
+                "improved",
+                "regressed",
+                "mixed",
+                "inconclusive",
+                "quality_regression",
+                "incomparable",
+                "invalid"
+              ]
+            },
+            "strength": {
+              "enum": [
+                "indicative",
+                "moderate",
+                "replicated"
+              ]
+            },
+            "lookup_status": {
+              "enum": [
+                "found",
+                "no_baseline",
+                "not_requested"
+              ]
+            },
+            "reasons": {
+              "type": "array",
+              "items": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/reason"
+              }
+            },
+            "seeds": {
+              "type": "object",
+              "properties": {
+                "quality": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "performance": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string",
+                    "pattern": "^(?:ingest|drain|recall|step:[a-z_]+:[a-zA-Z0-9_.-]+)$"
+                  },
+                  "patternProperties": {
+                    ".+": {
+                      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/count"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "quality",
+                "performance"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "comparison_policy",
+            "policy_sha256",
+            "baseline_key",
+            "workload",
+            "variant_diff",
+            "quality_gate",
+            "reliability_gate",
+            "required_gate",
+            "metrics",
+            "attempts",
+            "excluded_runs",
+            "policy_predeclared",
+            "verdict",
+            "strength",
+            "lookup_status",
+            "reasons",
+            "seeds"
+          ],
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "lookup_status": {
+                    "const": "no_baseline"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "verdict": {
+                    "const": "inconclusive"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "total_verdict": {
+      "enum": [
+        "improved",
+        "regressed",
+        "mixed",
+        "inconclusive",
+        "quality_regression",
+        "incomparable",
+        "invalid"
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "compare_id",
+    "role",
+    "started_at",
+    "completed_at",
+    "confirmation_of",
+    "comparison_policy",
+    "policy_sha256",
+    "inputs",
+    "method_versions",
+    "combinations",
+    "total_verdict"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "role": {
+            "const": "confirmation"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "confirmation_of": {
+            "type": "object",
+            "properties": {
+              "compare_id": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+              },
+              "sha256": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+              },
+              "path": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/archive_path"
+              },
+              "completed_at": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/timestamp"
+              }
+            },
+            "required": [
+              "compare_id",
+              "sha256",
+              "path",
+              "completed_at"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "confirmation_of": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "policy": {
+      "type": "object",
+      "properties": {
+        "quality_margin": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/ratio"
+        },
+        "alpha": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 0.5
+        },
+        "min_coverage": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/ratio"
+        },
+        "min_effect": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/ratio"
+        },
+        "guardrail_margin": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/nonnegative"
+        },
+        "min_request_success": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/ratio"
+        },
+        "max_success_drop": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/ratio"
+        },
+        "max_system_failure_rate": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/ratio"
+        },
+        "min_runs": {
+          "type": "integer",
+          "minimum": 3
+        },
+        "bootstrap_iterations": {
+          "const": 2000
+        },
+        "required_metrics": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:ingest|drain|recall|step:(?:memory|memory_plugin):[a-zA-Z0-9_.-]+)\\.p95_ms$"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "primary_metrics": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:ingest|drain|recall|step:(?:memory|memory_plugin):[a-zA-Z0-9_.-]+)\\.p95_ms$"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "quality_margin",
+        "alpha",
+        "min_coverage",
+        "min_effect",
+        "guardrail_margin",
+        "min_request_success",
+        "max_success_drop",
+        "max_system_failure_rate",
+        "min_runs",
+        "bootstrap_iterations",
+        "required_metrics",
+        "primary_metrics"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

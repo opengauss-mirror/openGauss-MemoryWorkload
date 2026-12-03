@@ -34,6 +34,7 @@ packages = [
   "memory_bench_platform.adapters",
   "memory_bench_platform.adapters.locomo",
   "memory_bench_platform.trace_runtime",
+  "memory_bench_platform.flywheel",
   "skills",
   "schemas",
   "templates",

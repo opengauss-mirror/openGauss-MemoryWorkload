@@ -1,0 +1,279 @@
+# 性能优化飞轮第一阶段开发计划
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task; if the user chooses delegation, use superpowers:subagent-driven-development. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 打通“原生部署运行 → 指标快照 → 受控对比 → 人工晋升团队基线”的闭环，生成可离线复核的结构化结论。
+
+**Architecture:** 新增独立 `memory_bench_platform.flywheel` 子包，只读归档，负责快照、统计、对比、基线与 findings。部署层在子进程启动前归档上下文；既有分析、CLI 和 experiment 只做薄集成。先交付单 run 快照，再交付显式 run 对比，最后接入基线和重复实验。
+
+**Tech Stack:** Python 3.11+、标准库、现有 Pydantic / jsonschema / pytest；不新增运行时依赖。
+
+**Spec:** [2026-12-01-optimization-flywheel-phase1-design.md](../specs/2026-12-01-optimization-flywheel-phase1-design.md)，以 2026-12-02 修订后的 §5–7 为准。
+
+**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1 的实现与验证记录见 §6；其余任务尚未实现，未进行真实性能测量。
+
+## Global Constraints
+
+- 主路径为 experiment / run --deployment；flywheel 只读归档，不读取 live deployment state，不导入 result_analysis 私有函数。
+- 质量按固定 benchmark 题集的完整 run 实际主指标做非劣效检验，不以多数票或符号检验替代；缺证据为 inconclusive。
+- 策略默认值（min_runs不得小于3；晋升零系统/未知失败不可放宽）：`quality_margin=0.01`（绝对 1pp）、`alpha=0.05`、`min_coverage=0.95`、`min_effect=0.05`、`guardrail_margin=0.05`、`min_request_success=0.99`、`max_success_drop=0.01`、`max_system_failure_rate=0.0`、`min_runs=3`、`bootstrap_iterations=2000`。
+- 质量通过须评分完整 coverage=1.0、相同预期题集、每侧至少 min_runs 个完整受控 run；min_coverage 只是数据缺口告知阈值，不能将 95% 评分自动当通过。
+- 质量使用单侧下界/上界，性能使用双侧 95% CI；线性插值。方法版本、种子、策略与输入归档。不得宣称三次即 statistically significant。
+- required_metrics / primary_metrics 与阈值在候选测量前固定；primary 为 required 非空子集。任一必需指标缺失不能靠取交集消除。所有 required guardrail 通过且至少一个 primary 提升才可 improved。
+- workload 含固定 protocol 哈希；允许变化的 variant 仅限声明 optimization_target，模型/judge/资源预算等固定条件不能随配置哈希变化。每侧不能混 variant。
+- carry_over 为旧 YAML 默认，允许探索但不可晋升；新增 reset_each_run / read_only_seeded 必须归档实际 reset/probe 证据。
+- 系统失败不从可靠性分母中删除；failure_kind 使用 harness_failure / system_failure / unknown_failure（正常完成为 null），分别记账。失败 run 可以不参与耗时统计，但不能因此隐藏系统失败。
+- strength 为 `indicative / moderate / replicated`；常规晋升要求 discovery 与新候选 confirmation 均通过。force 只初始化/重置，不绕过完整性、状态、硬件、重复数和可靠性要求。
+- 缺失值为 null，不填 0，不跨 profiling / step_timing 混比；最多保留 10 000 个延迟样本，完整 count/success_rate 不用截断样本计算。
+- 五份 schema 对嵌套对象及动态映射值做明确约束，写前校验；不复制业务内容、日志、凭据、endpoint、主机身份或绝对路径，baseline 的 git user.name 为明确例外，不含邮箱。
+- compare.inputs 包含完整不可变快照及原注册表文件；基线更新/原 run 删除后仍可重算。注册表锁内复核 SHA，以唯一临时文件 + os.replace 写入。
+- 保留原模块布局、两份 package 注册和旧 experiment/1 读取兼容；不新增调参、tunables、外部 timing 提取器、多用户提取器、自动确认、自动晋升、CI 或告警。
+- 本次仅修订设计与计划；实施时不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
+
+## Review Focus
+
+1. 四题新增错误但 McNemar p=.0625，或九题微升一题大降：不得由诊断检验推出质量通过；覆盖实际 BEAM 分层聚合。任务 3、4、6。
+2. recall 缺失、评分不完整、事后删指标或改阈值：只有描述性点值，不能 improved/晋升。任务 4、6、7、8。
+3. 三轮缓存/数据延续、十轮九次系统失败：不能当受控重复或只晋升剩下的一次成功。任务 2、6、9。
+4. judge/模型、资源、采集方式、题集或单侧 variant 漂移，以及复用 discovery 候选作确认：拒绝可比性/确认链。任务 2、4、6、8。
+5. registry 被并发更新、原 run 被删、旧 history 删样本、文本型 case ID：旧比较仍能重算，陈旧晋升被拒绝，产物不泄露内容。任务 1、7、8、10。
+
+---
+
+## 1. 当前代码核对与实施口径
+
+- `RunStorage.init_run()` 使用 exist_ok=True，可由父进程预建 records。context 先由部署父进程写 planned，原生 CLI 在 Cases/Steps/judge 解析完成、workflow 执行之前补齐实际题集与协议并冻结；两步都早于首次 analyze_run。后续重复分析不再改 context。
+- 当前 run_deployment 只做 warmup；seed/readiness 在 deployment_lifecycle.deploy 执行。reset_before_run / state_probe 是任务 2 新增能力，不能假定现有 preparation 已支持轮间重置。
+- `DeploymentState.config_hashes` 以渲染文件绝对路径为键，image_ids 以容器 ID 为键。归档只保存组合相关逻辑服务/配置键与哈希，不重新渲染配置、不复制容器 ID。
+- 原生 case_results 已有 score；BEAM 的实际聚合是 sample → category → overall。质量适配器保存匿名分组与聚合版本，用受信任内建实现复核 primary_score，不加载归档任意代码。固定题集质量以完整 run 为重抽单位，不再多数票合并。
+- StepRecord 用 operator_kind 和 inputs.action，StepResultRecord 用 step_id 关联。step timing 保留所有终结 attempt（含失败/重试），不冒充逻辑请求总延迟；judge 不是 step operator，不能虚构 step:judge:*。
+- `analyze_run()` 已在写 analysis.json 前生成 profiling；新增快照/findings 在 analysis.json 后、MD/HTML 前调用，不重构其他分析逻辑。
+- 硬件快照必须保留 facts；资源摘要只报告实际可得 cpu_mean_pct / mem_used_peak_mb，不把宿主 used memory 改称进程 RSS。
+- 比较策略单独计算 policy_sha256，context 记录测量前 declared_policy_sha256。缺声明的历史输入仍可描述性比较，但不会反向补成预声明。参数变化不改变旧 baseline 策略。
+- compare 可复用不可变 baseline 输入做全新候选确认，不能称为两侧均独立重测；报告明确共享基线噪声限制。正常晋升仅取 confirmation 候选快照。
+- 旧 experiment/1 缺的 attempt/protocol 证据标 unknown，不能从目录存在或退出码 0 推断完整性。相同 workload 的不同组合可能命中同一 baseline key，冲突时拒绝而非覆盖。
+
+## 2. 里程碑与依赖
+
+| 里程碑 | 任务 | 交付结果 | 预计工作量 |
+|---|---|---|---|
+| M1 归档与协议底座 | 1–3 | schema、状态准备/协议冻结、非劣效统计 | 4–6 人日 |
+| M2 单 run 证据 | 4–5 | 可复核聚合、快照、findings 与结论区 | 3–4 人日 |
+| M3 受控比较 | 6–7 | 可靠性/质量/必需指标判定、不可变输入与 CLI | 6–7 人日 |
+| M4 确认与团队基线 | 8 | 新候选确认链、受控晋升、并发保护 | 3–4 人日 |
+| M5 重复实验与验收 | 9–10 | attempt 清单、按协议循环、离线/跨机验收 | 4–5 人日 |
+
+单名熟悉仓库的开发者约 **20–26 人日**，真实模型运行和第二台机器排期另计。相较初版增加了逐轮状态证据、run 级质量门槛及确认链，不能沿用初版 15–20 人日估算。
+
+依赖：`1 → 2`，`1 → 3`，`1 + 2 + 3 → 4 → 5`，`3 + 4 → 6 → 7 → 8 → 9 → 10`。任务 5 与 6 可独立评审；单人执行按本文顺序。
+
+## 3. 文件与接口边界
+
+以下路径均相对仓库根目录。下文命令也均从仓库根目录执行。
+
+| 文件 | 职责 |
+|---|---|
+| `memory_bench_platform/memory_bench_platform/deployment_context.py` | context 构建/冻结、数据集与协议哈希、硬件采集、逐轮状态证据 |
+| `memory_bench_platform/memory_bench_platform/flywheel/__init__.py` | 子包入口，不持有全局注册状态或进行导入时 I/O |
+| `memory_bench_platform/memory_bench_platform/flywheel/schema.py` | 规范化 JSON、哈希、schema 校验和校验后写入的小型公用函数 |
+| `memory_bench_platform/memory_bench_platform/flywheel/snapshot.py` | 固定内建提取器注册表、快照、workload/variant 构建 |
+| `memory_bench_platform/memory_bench_platform/flywheel/stats.py` | 百分位、确定性抽样、run 级质量 bootstrap、性能两级 bootstrap、McNemar 诊断 |
+| `memory_bench_platform/memory_bench_platform/flywheel/compare.py` | attempt 清点、分组、固定条件、质量/可靠性/必需指标、确认链和输入归档 |
+| `memory_bench_platform/memory_bench_platform/flywheel/findings.py` | 单 run / 跨 run findings 及稳定 ID |
+| `memory_bench_platform/memory_bench_platform/flywheel/baseline.py` | 固定策略注册、确认晋升、锁内哈希检查与历史 |
+| `memory_bench_platform/memory_bench_platform/flywheel/report.py` | compare HTML 与单 run findings 的 Markdown/HTML 片段 |
+| `memory_bench_platform/schemas/{deployment-context,metric-snapshot,compare-result,findings,baseline}.schema.json` | 五份版本化外部数据契约 |
+
+不新增插件发现框架、通用任务编排器或数据库。以 schema 为 JSON 返回值的权威契约，不再维护一套重复 Pydantic 模型。
+
+### Task 1：冻结归档契约、校验与规范化工具
+
+**Files:** 创建上表五份 schema、`flywheel/__init__.py`、`flywheel/schema.py`；修改根 `pyproject.toml` 与 `memory_bench_platform/pyproject.toml`；创建 `memory_bench_platform/tests/test_flywheel_schema.py`。
+
+**Interfaces:** `canonical_json(value: object) -> str`，固定 `sort_keys=True`、紧凑分隔符、UTF-8、禁止 NaN/Infinity；`sha256_json(value: object) -> str`；`validate_document(payload: dict, schema_name: str) -> None`；`write_document(path: Path, payload: dict, schema_name: str) -> None`。schema_name 为上表文件名，schema 通过现有 `schemas` 安装包寻址。
+
+- [x] **Step 1: 写失败测试。** `test_all_five_minimal_documents_validate`；`test_nested_business_field_rejected`；`test_nan_and_inf_rejected`；`test_field_order_does_not_change_hash`，断言 `sha256_json({"a":1,"b":2}) == sha256_json({"b":2,"a":1})`。fixture 固定 protocol/declared_policy_sha256、匿名质量分组、纯性能正确性检查声明/结果、多key策略与注册表引用、四种质量 gate、故障分类、七种 verdict、三档 strength、确认角色和 inputs 清单；no_baseline 为 lookup_status，verdict=inconclusive。统计计算使用 JSON 数值，禁止字符串形式的 NaN。
+- [x] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_schema.py -q`；预期缺少新接口而失败。
+- [x] **Step 3: 实现契约与工具。** 公用定义用 schema `$defs`；动态映射如 cases、metrics、config_hashes 使用受约束的值类型。findings subject 不接受任意原始字段。输出错误采用稳定原因码，不复制异常原文。两份 package 列表均加入 `memory_bench_platform.flywheel`。
+- [x] **Step 4: 验证 green。** 运行同一测试命令；预期全部通过，并使用临时安装目标分别验证两份项目定义能导入 `flywheel`、找到五份 schema，不修改当前环境。
+- [x] **Step 5: 提交。** 仅提交本任务文件，建议 `feat: define flywheel archive contracts`。
+
+### Task 2：归档固定协议并实现逐轮状态准备
+
+**Files:** 创建 `memory_bench_platform/memory_bench_platform/deployment_context.py`；修改同目录 `deployment_config.py`、`deployment_run.py`、`cli.py`；扩展 `memory_bench_platform/tests/test_deployment_config.py`、`test_deployment_run.py`，创建 `test_deployment_context.py`。
+
+**Interfaces:** `collect_hardware_facts() -> dict`；`hash_dataset(path: Path) -> str`；`build_deployment_context(state: DeploymentState, config: DeploymentConfig, group: DeploymentGroup, combination: Combination, *, execution: dict[str, int], model_mode: str, declared_policy: dict | None) -> dict`；`prepare_run_state(group: DeploymentGroup, combination: Combination, *, state_policy: str, docker: DockerClient, containers: dict[str, str]) -> dict`；`finalize_deployment_context(run_dir: Path, *, execution_protocol: dict) -> dict`。另提供 `record_execution_evidence(run_dir: Path, *, evidence: dict) -> None`，将完成后的状态摘要写入既有 run.json.environment.experiment_evidence。context 写入复用任务 1 write_document。Preparation 增加 reset_before_run/state_probe（PreparationStep）；ExperimentOptions 增加 state_policy（默认 carry_over）、optimization_target（默认 memory）、required_metrics/primary_metrics/comparison_policy、固定模型控制声明；DeploymentConfig 增加 hardware_profile。
+
+- [ ] **Step 1: 写失败测试。** invoke 内 context 已存在且 planned；workflow 前 finalize 为 frozen，题集/评分/模型/资源/采集配置哈希来自实际解析结果，再分析不改写。mock reset/probe 断言 reset → probe → warmup → run → post-probe 顺序；只读模式必须无写操作且两次 digest 一致，reset 失败记录 system_failure，carry_over 不能 state_verified。固定条件改变影响 protocol，允许的 memory 配置变化只改 variant；未知模型控制项不能伪造 verified。覆盖 override 渲染哈希、稳定服务键、硬件缺值、文件/目录数据集哈希、实际有效并发和 --hardware-profile 传递。
+- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_deployment_context.py memory_bench_platform/tests/test_deployment_config.py memory_bench_platform/tests/test_deployment_run.py -q`。
+- [ ] **Step 3: 实现接口。** 父进程预建 records、执行本轮准备并写 declared policy 和状态结果；原生 CLI 在评分 Cases/Steps 和 run_contract 就绪、执行前补齐实际协议，再原子冻结；新run用含时区UTC起止时间，旧naive时间保持未知，不靠当前时区猜测。协议只含固定条件，round/run_id/执行时间放准备结果。probe/reset 仅保存白名单摘要；实际命令输出不入共享文件。运行后 probe 结果写 run.json.environment.experiment_evidence 与 suite，再刷新分析/快照；不改已冻结context。子进程首次分析的最终状态证据缺失时保持未决，不能将其提前标成可晋升。state digest 表示逻辑seed身份，不把可变索引布局当固定数据。现有 preparation 的 seed/readiness 生命周期保持原样。
+- [ ] **Step 4: 验证 green。** 运行同一命令；确认旧 YAML 仍能运行，只降为 carry_over 探索；原有路由、并发、gateway/profiling 和存储预建用例仍通过。
+- [ ] **Step 5: 提交。** 建议 `feat: archive controlled experiment protocols and state preparation`。
+
+### Task 3：实现非劣效与性能统计原语
+
+**Files:** 创建 `memory_bench_platform/memory_bench_platform/flywheel/stats.py`、`memory_bench_platform/tests/test_flywheel_stats.py`。
+
+**Interfaces:** `percentile(values: Sequence[float], q: float) -> float | None`；`sample_durations(values: Sequence[float], *, run_id: str, metric: str, limit: int = 10000) -> tuple[list[float], bool]`；`exact_mcnemar_worse(baseline: Mapping[str, int], candidate: Mapping[str, int]) -> dict`（仅诊断）；`bootstrap_quality(baseline: Sequence[float], candidate: Sequence[float], *, margin: float, alpha: float, min_runs: int, seed: int, iterations: int = 2000) -> dict`；`bootstrap_delta(baseline: Sequence[Sequence[float]], candidate: Sequence[Sequence[float]], *, q: float, seed: int, iterations: int = 2000) -> dict`。quality 返回 delta_quality/lower_bound/upper_bound/method/degenerate/gate，latency 返回 baseline/candidate/delta_rel/ci95。有效性、coverage 与协议由任务 6 检查，不塞进统计函数。
+
+- [ ] **Step 1: 写失败测试。** 断言 `percentile([0,10],.95)==9.5`、空值为 None。固定每侧三次 `[.90]*3` 和 `[.86]*3`、margin=.01，quality gate=regressed；同值/容忍度内提升为 passed 并记录退化分布。下界恰好 -margin 为 inconclusive；任侧少于三次为 inconclusive。McNemar 四失零得为 .0625，不能影响 quality gate。九题升 .01、一题降 .5 的主指标 run 值 .5→.459 必须 regressed。使用非退化 run 分数验证 seed、run 排序不影响结果；质量只重抽完整 run，性能保留两级重抽。10001 样本截断为10000、零分母不产生 NaN。
+- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_stats.py -q`。
+- [ ] **Step 3: 实现接口。** quality 以 run primary_score 为单位，差值分布 alpha/(1-alpha) 分位数是两个单侧界，不标双侧95%。lower > -margin 才 passed，upper < -margin 为 regressed，其余 inconclusive；没有多数票或符号检验通过路径。性能按设计 run→请求重抽。使用局部 RNG，种子 SHA-256 派生，禁止 hash()；方法版本、退化标志交由 compare 归档。有限性与取值范围按契约校验。
+- [ ] **Step 4: 验证 green。** 运行同一命令；核对手算诊断值、四种质量边界、run 层级与样本计数，确认统计结果不等于普遍业务质量保证。
+- [ ] **Step 5: 提交。** 建议 `feat: add run-level quality noninferiority and deterministic latency statistics`。
+
+### Task 4：实现可复核质量快照与性能来源
+
+**Files:** 创建 `memory_bench_platform/memory_bench_platform/flywheel/snapshot.py`、`memory_bench_platform/tests/test_flywheel_snapshot.py`、`memory_bench_platform/tests/flywheel_fixtures.py`；扩展 `test_beam_benchmark.py` 的归档聚合 fixture；修改 `memory_bench_platform/skills/benchmarks/locomo/manifest.yaml`、`memory_bench_platform/skills/benchmarks/beam/manifest.yaml` 的受限聚合声明，以及`memory_bench_platform/memory_bench_platform/manifests.py` 与 `memory_bench_platform/schemas/benchmark-manifest.schema.json` 的 evaluation 契约验证。
+
+**Interfaces:** `build_snapshot(run_dir: Path) -> dict`；`write_snapshot(run_dir: Path) -> dict`；`workload_key(workload: dict) -> str`。来源提取器内部使用 `extract(run_dir: Path) -> dict`（state/reason/payload）；质量适配器增加内部 `recompute_primary(quality: dict) -> float | None`，按受信任且版本匹配的聚合规则工作，不开放动态加载归档代码。
+
+- [ ] **Step 1: 写失败测试。** BEAM sample/category 不均衡 fixture，断言重算等于官方层级值且不等于全题均值；continuous 保存 score=.5 而非 passed=False。保存匿名 groups、预期评分题集哈希、capability 与完整 coverage；空 cases/评分失败保持 unknown，不自动 performance_only。context 未冻结或模型 unverified 保留缺口。profiling 有事件时优先，即使 trace 无效；阶段采集缺失回退 step，失败/重试都计入 attempt 数。移动归档、删除 live state 后 fingerprint 稳定；改变任一实际使用输入文件哈希会改变 created_from。
+- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_snapshot.py memory_bench_platform/tests/test_beam_benchmark.py -q`。
+- [ ] **Step 3: 实现提取器。** quality 读取 run/context、analysis/summary/case_results 和必要的归档 Cases，提取performance_only检查的id/state/observed/reason（未执行为unavailable），保留匿名分组与聚合定义；由受信任benchmark manifest声明分组mean顺序，通用代码不能按benchmark_id特判；聚合声明只允许有序mean reductions，LoCoMo为全题mean，BEAM依次按(sample,category)、category、全局mean。只用白名单字段复核，原生合成 case ID 可保留，文本型 ID 哈希。profiling 使用 load_client_events 与归档半开阶段窗口匹配、去重；无证据才回退，缺少某个 required metric 由 compare 保留缺口。step 关联 step_id、operator_kind、action；终结 attempt 含失败重试，skipped 不计；无时间窗则 QPS=null。完整计数与截断 samples 分离。created_from 记录全部实际输入 SHA 和 extractor_version；hardware facts 与 protocol 放入快照，execution 保存run起止时间/最终状态证据/策略预声明哈希，key 仅用workload。
+- [ ] **Step 4: 验证 green。** 运行同一命令；write_snapshot 重复结果一致，variant 变化不改 key，固定协议/题集/资源变化改 key；提取失败只返回稳定原因码，不复制异常内容。
+- [ ] **Step 5: 提交。** 建议 `feat: preserve auditable quality aggregation and controlled metric snapshots`。
+
+### Task 5：接入单 run findings 和结论区
+
+**Files:** 创建 `flywheel/findings.py`、`flywheel/report.py`、`memory_bench_platform/tests/test_flywheel_findings.py`；修改 `result_analysis.py`，扩展 `memory_bench_platform/tests/test_result_analysis.py`。完整路径以前述文件表为准。
+
+**Interfaces:** `build_run_findings(run_dir: Path, snapshot: dict, *, min_coverage: float = 0.95) -> dict`；`render_run_findings_markdown(findings: dict) -> str`；`render_run_findings_html(findings: dict) -> str`。findings 的 ID 为 `sha256(kind + '|' + canonical_json(subject))[:16]`。
+
+- [ ] **Step 1: 写失败测试。** bottleneck 的 supported/hypothesis 原样继承；缺 extractor、未冻结协议、无效 trace、低覆盖率或缺评分产生 data_gap；每项 evidence 指向真实归档文件与 JSON Pointer。提取器抛异常后 `analyze_run()` 仍产出既有报告与 data_gap。连续分析两次，findings ID 不变，Markdown/HTML 只有一个结论区，analysis 返回字段不变。
+- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_findings.py memory_bench_platform/tests/test_result_analysis.py -q`。
+- [ ] **Step 3: 实现薄集成。** 在 `write_analysis_json()` 后生成 snapshot/findings，随后把片段加入既有 Markdown/HTML。只映射 bottleneck 的受控字段和数值，不复制自由文本详情；`next_experiment` 使用模板，`suggested_change` 恒 null。旧外部归档不接 timing_report 提取器，只产出已支持字段和数据缺口。不要重构现有分析代码。
+- [ ] **Step 4: 验证 green。** 运行同一测试命令；保留故障 run 的既有 observed score 展示，同时快照 validity 仍阻止其用于正常性能判定。
+- [ ] **Step 5: 提交。** 建议 `feat: add structured run findings and report conclusions`。
+
+### Task 6：实现完整 attempt 记账与受控比较 gates
+
+**Files:** 创建 `memory_bench_platform/memory_bench_platform/flywheel/compare.py`、`memory_bench_platform/tests/test_flywheel_compare.py`；复用 flywheel_fixtures.py。
+
+**Interfaces:** `CompareOptions` 为不可变策略对象，字段/default 与 Global Constraints 一致，另含 `required_metrics: tuple[str,...]`、`primary_metrics: tuple[str,...]`、`method_version: str`。`SnapshotInput(snapshot: dict, source_ref: str, snapshot_sha256: str)`；`ResolvedGroup(inputs: tuple[SnapshotInput,...], attempts: tuple[dict,...], planned_count: int | None, comparison_policy: dict | None)`。导出 `resolve_inputs(paths: Sequence[Path], *, cwd: Path) -> dict[str, ResolvedGroup]`、`compare_groups(baseline: dict[str, ResolvedGroup], candidate: dict[str, ResolvedGroup], *, options: CompareOptions, options_by_group: Mapping[str, CompareOptions] | None = None) -> dict`。纯计算不写文件、不调用部署服务。
+
+- [ ] **Step 1: 写失败测试。** 参数化七种 verdict、indicative/moderate/replicated、四种 quality gate、所有 required guardrail 和总览优先级。核心反例：baseline 有 ingest/recall，candidate 缺 recall 且 ingest 更快，只能 inconclusive；十轮九次 system_failure 不得隐藏为一轮 improved；harness failure 保留分母但不误记性能回退，unknown failure 不能晋升。覆盖覆盖率 .949/.99、相同题集但漏评、空 cases/unknown capability、每侧单 variant、judge/模型/资源/采集变化、同ID重复/冲突、仅一侧组合。三个完整 run 的 .90→.86 应 quality_regression，连续 .5→.459 同样阻断。默认不给策略时 missing_metric_policy；事后 CLI 策略标非预声明。
+- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_compare.py -q`。
+- [ ] **Step 3: 实现流程。** 按设计 §5.4.2 顺序：完整 attempts→故障分类→固定条件/单侧variant→可靠性→质量→必需指标/性能。/1 缺证据标 unknown，/2 清点计划轮次；同 run 不增加次数。仅已有明确类型映射可定 harness/system，其他 unknown；run_validity=false 不是删除系统失败的理由。quality 先核对评分完整与受信任聚合，再调用任务3。所有 required guardrail passed 且至少一个 primary improved 才组合 improved；其余保留未决原因。不因选择展示指标缩减 policy。无效/不可比可报告已有观察，但不发布 improvement finding。
+- [ ] **Step 4: 验证 green。** 运行同一命令；断言 .01 成功率下降边界不触发“超过”规则，绝对成功率仍须≥.99；guardrail 上界等于 .05 为未决、低于才通过。质量边界按任务3。对照设计固定 total_verdict 优先级，不丢 gate 详情。
+- [ ] **Step 5: 提交。** 建议 `feat: gate comparisons on protocol quality reliability and required metrics`。
+
+### Task 7：交付不可变比较归档、确认入口及报告
+
+**Files:** 扩展 `flywheel/compare.py`、`findings.py`、`report.py`，修改 `cli.py`；创建 `memory_bench_platform/tests/test_flywheel_cli.py`、`test_flywheel_report.py`，扩展 test_flywheel_findings.py。
+
+**Interfaces:** `run_compare(baseline_paths: Sequence[Path], candidate_paths: Sequence[Path], *, cwd: Path, options: CompareOptions, against_baseline: bool = False, baseline_dir: Path | None = None, confirm_of: Path | None = None) -> Path`；`recompute_comparison(compare_dir: Path) -> dict`（内部/测试调用，不新增 CLI）；`validate_confirmation(discovery_dir: Path, candidate_groups: dict[str, ResolvedGroup], *, options: CompareOptions) -> dict`；`build_compare_findings(compare_result: dict, *, candidate_findings: Sequence[dict]) -> dict`；`render_compare_html(compare_result: dict, findings: dict) -> str`。
+
+- [ ] **Step 1: 写失败测试。** 创建比较后删除原 run、覆盖 registry 并截断 history，recompute 仍得到相同 gates/CI/verdict；修改 inputs 哈希拒绝。确认链测试新候选run、启动时间严格晚于 discovery 完成、run ID 不重叠、baseline/policy/protocol/variant 完全一致；改门槛/候选版本/复用旧run拒绝。HTML 显示 role、one-sided quality bounds、two-sided latency CI、全部 gate、失败分母、退化分布和共享baseline限制；文本转义。quality 或 guardrail 未决不生成 improvement，缺口生成 data_gap。CLI 正常比较返回0，输入错误非0，fail-on 命中3。
+- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_cli.py memory_bench_platform/tests/test_flywheel_report.py memory_bench_platform/tests/test_flywheel_findings.py -q`。
+- [ ] **Step 3: 实现归档。** comparison 下 inputs/baseline、inputs/candidate 保存完整快照，inputs/baseline_registry/<key>.json分别保存原文件，inputs.baseline_registry逐key记录path/SHA；compare.json 冻结 attempts、策略与方法版本、来源引用、UTC started_at/completed_at、种子和哈希。每组合保存实际policy及baseline_key；顶层policy只作共同摘要，多个key不能共用一个registry哈希。单run findings复制至inputs/evidence并登记哈希，确认时复制discovery的manifest与inputs至inputs/discovery，引用不越出归档。recompute只读inputs，无原目录依赖。--required-metric/--primary-metric/--quality-margin/--alpha/--min-effect 等参数归一到 policy，非预声明仅探索；--confirm-of 使用 discovery 冻结的策略和baseline，不能事后修改。against-baseline 的注册表加载在任务8接入。confidence 依据 gates/CI 与受控重复，不按次数直接 supported。
+- [ ] **Step 4: 验证 green。** 运行同一命令；检查所有共享路径受归档根约束、无父目录段，evidence pointer 可解析。生成 improved/mixed/inconclusive 三份 fixture HTML，打开检查可读性；新候选确认明确标注基线快照被复用，不称独立双侧 A/B。
+- [ ] **Step 5: 提交。** 建议 `feat: archive immutable comparison evidence and candidate confirmations`。
+
+### Task 8：固定策略注册表与确认后晋升
+
+**Files:** 创建 `flywheel/baseline.py`、`memory_bench_platform/tests/test_flywheel_baseline.py`；扩展 compare.py、cli.py 与 test_flywheel_cli.py。
+
+**Interfaces:** `resolve_baseline_dir(cwd: Path, explicit: Path | None = None) -> Path`；`load_baseline(directory: Path, key: str) -> dict | None`；`list_baselines(directory: Path) -> list[dict]`；`promote_compare(compare_dir: Path, *, directory: Path, combination: str | None, reason: str) -> Path`；`force_promote(paths: Sequence[Path], *, cwd: Path, directory: Path, reason: str) -> list[Path]`。统一复用 workload_key 和 CompareOptions；current 保存 confirmation 候选，baseline 顶层固定 comparison_policy/policy_sha256，current.attempts保留候选完整清单及排除项。
+
+- [ ] **Step 1: 写失败测试。** discovery 即使 improved 仍拒绝晋升；至少三次完整的新候选 confirmation 两次gates均通过才成功。force 初建/重置必须reason，仍拒绝单run、无context/profile/facts、carry_over、mock、质量不完整、模型控制unverified、系统/未知失败。已有key要求against-baseline和当前SHA一致；空key直接discovery+confirmation可初建，但锁内出现key则拒绝。候选/输入篡改、同key不同variant/policy、双进程同时更新均拒绝过期写；history删samples并保留替换前comparison_policy/policy_sha256；策略重置后缺任一历史策略字段须拒绝，current/history的confirmed_improvement遇任何非improved verdict或非replicated strength均拒绝。原比较仍可重算。路径优先级、重复--run参数、show/list、用户名unknown且无邮箱保持。
+- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_baseline.py memory_bench_platform/tests/test_flywheel_cli.py -q`。
+- [ ] **Step 3: 实现注册表。** 初次force写 promotion_kind=initialization，重置为reset，不能伪称proved improvement；两者仍核对完整性/状态/min_runs/可靠性，所有required有样本与成功率且满足绝对成功率下限。常规晋升锁内验证 discovery/confirmation 不可变输入、选中组合全部 gates、候选新鲜度及 policy 预声明，再核对registry SHA，以唯一临时文件+os.replace 写入。已有key的policy变化必须force reset。确认使用同一baseline快照；current仅取确认候选，保留完整attempts，不从成功快照数推断原始分母；记双方compare IDs。缺profile的against-baseline报声明错误，有profile但无key才lookup_status=no_baseline。注册表不加入gitignore，不把本地锁称为跨clone事务。
+- [ ] **Step 4: 验证 green。** 运行同一命令；完整执行“force参考基线→discovery→fresh confirmation→promote→history”，复制baseline目录后仍可无原run参与比较。检查旧比较inputs不受晋升影响。
+- [ ] **Step 5: 提交。** 建议 `feat: require controlled fresh-candidate confirmation for baseline promotion`。
+
+### Task 9：接入协议驱动 repeat、attempt 清单与自动比较
+
+**Files:** 修改 `deployment_config.py`、`deployment_run.py`、`profiling_experiment.py`、`cli.py`；扩展 `memory_bench_platform/tests/test_deployment_config.py`、`test_deployment_run.py`、`test_profiling_experiment.py`、`test_flywheel_compare.py`、`test_flywheel_cli.py`。
+
+**Interfaces:** 任务2定义的配置模型继续使用；`run_experiment(..., repeat: int | None = None, compare_baseline: bool | None = None, confirm_of: Path | None = None)`；ExperimentResult 保留原字段与 suite_dir，增加 `suite_dirs: tuple[Path,...]=()`。/2 文件新增 attempts 与冻结的 comparison_policy/policy_sha256；suite_summary 的每组合记录也增加 failure_kind、准备结果与时间，不能仅记录成功run。
+
+- [ ] **Step 1: 写失败测试。** repeat=2只deploy/verify一次，逐组合逐轮调用状态准备，产生两suite与不同run ID；预定attempt清单先写，子进程未启动/无run目录也保留失败记录；attempted从准备开始计，reset失败计入分母。第二轮system failure使experiment failed且比较计入分母；harness/unknown不能自动变completed。YAML/CLI可空覆盖，repeat≤0拒绝；未声明policy的旧YAML可跑但不可晋升。compare_baseline/confirm_of透传且不自动启动下一实验或promote；no_baseline不改变workload status，compare错误独立记录。/1可读但缺证据unknown，suite_dir仍指第一轮。
+- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_profiling_experiment.py memory_bench_platform/tests/test_deployment_config.py memory_bench_platform/tests/test_deployment_run.py memory_bench_platform/tests/test_flywheel_compare.py memory_bench_platform/tests/test_flywheel_cli.py -q`。
+- [ ] **Step 3: 实现循环。** 启动任何candidate前加载registry/discovery冻结policy并校验声明，写组合×轮次计划。每轮由现有suite发现机制定位唯一suite，立即归档路径与attempts；普通非零run记故障并继续预定轮次，中断/结构异常保留未完成项并走原owned cleanup。每run仍analyze。结束对整个experiment比较，比较异常与运行status分开写，避免通用record(failed)污染workload状态。是否reset由任务2协议执行，不再复用“preparation自动清理”的假设。
+- [ ] **Step 4: 验证 green。** 运行同一命令；已有fresh/existing deployment/owned cleanup/分析次数不回退。确认事件顺序及预声明时间早于每个candidate workload，confirm_of仅在自动基线比较模式有效。
+- [ ] **Step 5: 提交。** 建议 `feat: preserve complete repeat attempts and predeclared comparison policies`。
+
+### Task 10：闭环反例、隐私与真实验收
+
+**Files:** 创建 `memory_bench_platform/tests/test_flywheel_e2e.py`、`docs/optimization-flywheel-phase1.md`；更新 docs/deployment-yaml.md 与 README.md 的相关使用说明。不提交runs；团队baseline按其共享范围单独提交。
+
+**Interfaces:** 无新公共接口，使用任务2–9 CLI与不可变归档完成验收。
+
+- [ ] **Step 1: 写失败集成验收。** 固定三批完整受控run：E0参考、E1发现、E2新候选确认；只有完整链可promote。分别注入四题新增错、连续质量大幅下降、缺recall、九次系统失败、状态digest变化、judge/资源漂移、candidate重用和事后改policy，断言拒绝并有对应gate原因。晋升后删除原run和registry，仅inputs可重算；夹带唯一业务文本/凭据/URL/文本ID，五类JSON及新增HTML中均不出现，git user.name例外受控。
+- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_e2e.py -q`。
+- [ ] **Step 3: 补齐衔接与指南。** 文档提供显式state_policy/reset/probe、模型控制、required/primary策略、E0初始化→E1 discovery→E2 confirmation→promote示例，解释单侧质量界、固定题集范围、carry_over/未知控制仅探索、force限制与共享baseline噪声。不添加自动调参/确认/晋升。
+- [ ] **Step 4: 验证 green。** 先运行下节聚焦与一次平台回归，再做真实验收；缺真实improved/第二台机器时记录待验收，不能把fixture成功等同实测成功。
+- [ ] **Step 5: 提交。** 建议 `test: validate controlled discovery confirmation and offline reproducibility`。只提交本任务测试与文档。
+
+## 4. 验证命令与放行标准
+
+### 自动化回归
+
+从仓库根目录执行，先做聚焦检查：
+
+```bash
+PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_*.py memory_bench_platform/tests/test_deployment_context.py memory_bench_platform/tests/test_deployment_config.py memory_bench_platform/tests/test_deployment_run.py memory_bench_platform/tests/test_profiling_experiment.py memory_bench_platform/tests/test_result_analysis.py memory_bench_platform/tests/test_beam_benchmark.py -q
+```
+
+聚焦检查通过后，再运行一次平台回归：
+
+```bash
+cd memory_bench_platform
+PYTHONPATH=. python3 -m pytest tests -q
+```
+
+放行标准：所有新契约与新增测试通过；既有分析、部署路由和生命周期测试通过。环境依赖导致的 skip 必须列明，失败必须区分既有基线问题和本次引入的问题；无新改动时不重复跑完整套件。
+
+### 真实单机与跨机验收
+
+1. 机器A声明hardware_profile、模型/评分/资源/测量固定条件、required/primary和阈值；选reset_each_run或有证据的read_only_seeded，准备命令必须有成功结果/state digest。carry_over不能用于晋升验收。
+2. 原配置执行E0 `experiment --config <yaml> --repeat 3`。核对每组合三次完整attempt、coverage=1、相同题集与单一variant、零系统/未知故障；`baseline promote --experiment <E0> --force --reason <初始参考>` 初始化参考，不宣称优化成功。
+3. 仅改变允许的记忆配置，E1 `experiment --config <yaml> --repeat 3 --compare-baseline`。workload/protocol/key/policy不变，variant按预期改变；检查全部quality/reliability/required guardrail及CI。若非improved，保留真实结论并停止常规晋升路径。
+4. E1若improved，保持配置与策略，另行启动E2 `experiment --config <yaml> --repeat 3 --compare-baseline --confirm-of <E1-compare>`；三次candidate均在discovery结束后启动、ID与E1不重叠。基线快照被复用的限制写明。
+5. 仅E2也improved且所有契约满足时，`baseline promote --compare <E2-compare> --combination <ID> --reason <说明>`。若质量未决/回退或性能未通过，必须拒绝；真实提升晋升仍标待验收，成功功能路径由确定性fixture覆盖。
+6. 更新registry并裁剪history后，复制旧comparison目录到另一根路径、删除原run/部署状态，使用归档inputs重算同一method/policy，核对gates、CI和verdict一致。
+7. 机器B获取共享baseline，以同规格/事实/协议执行，检查可比性、适用范围和重复波动；不同facts却复用同标签必须incomparable。真实跨机未执行时明确保留待验收。
+8. 检查新run/compare报告完整呈现质量界、可靠性分母、必需指标、状态准备、discovery/confirmation角色及限制，全部共享产物通过schema与敏感内容检查。
+
+## 5. 完成定义与范围边界
+
+- M1：planned→frozen协议、实际reset/probe、固定/可变条件、五份schema和确定性统计均有测试。
+- M2：quality主指标可复核，完整来源哈希与facts留存；提取故障不破坏既有analyze-run报告。
+- M3：七种verdict、四种quality gate、三档strength、可靠性故障分母、必需指标缺失、策略预声明均有反例；immutable inputs可独立重算。
+- M4：常规晋升须新的candidate confirmation，force保留硬门槛；锁内SHA复核及history不破坏旧比较，所有拒绝路径有测试。
+- M5：/1兼容但不冒充证据齐全，/2记录全部attempt；no_baseline与compare故障不覆盖workload状态，真实结果按实际通过/未决/待验收记录。
+- 首阶段只验证已测固定题集和已声明条件，不证明未测业务的普遍效果；经验bootstrap受重复数和噪声限制，不用significant标签承诺精度。
+
+本计划已对照修订设计 §5.1–5.8、§6、§7：四项核心修订及其依赖的离线输入、并发与隐私都有任务和验收。第二、三阶段功能不纳入本次实现。
+
+## 6. Task 1 实施与验证记录（2026-12-02）
+
+- 起始提交：`5413b65a74c0acfac046c69e177329425192d16d`；分支：`codex/optimization-flywheel-task1`。只实现 Task 1 的归档格式、校验、规范化与包注册，未实现统计/比较/晋升行为。
+- 契约单元测试：95 项通过；最初 64 项因新接口缺失而失败，再实现并验证。补充的 UTC 日期回归也经历失败→通过，不依赖 jsonschema 的可选 date-time extra。
+- 根项目和平台子项目均成功构建 wheel、分别安装到临时目标；从安装目标导入 flywheel 并验证五类归档，跨文件引用全部离线解析（审查修复后重新构建验证）。
+- 全量平台回归（平台子目录运行）：1650 项通过、11 项失败。以下 11 项均在未修改的起始提交单独复现；8 项涉及 macOS 缺少 Linux /proc，3 项为既有 CLI argv 未定义。未为 Task 1 修改无关实现。
+
+```text
+tests/test_e2e_stub_run.py::test_stub_run_creates_run_json_and_summary
+tests/test_external_entrypoints.py::test_external_runner_missing_output_becomes_failed_summary
+tests/test_external_entrypoints.py::test_cli_run_openclaw_import_entrypoint_copy_mode_builds_platform_report
+tests/test_external_entrypoints.py::test_external_runner_receives_version_override_env
+tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected
+tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes
+tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user
+tests/test_resource_monitor.py::test_resource_monitor_prepares_clusterbench_style_csv_files
+tests/test_resource_monitor.py::test_resource_monitor_background_sampling_writes_multiple_rows
+tests/test_resource_monitor.py::test_resource_monitor_cpu_sampling_uses_delta_between_snapshots
+tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_use_deltas
+```
+
+独立审查后的同一修复批次补齐了父目录引用拒绝、纯性能正确性声明/结果、多组合独立策略与注册表引用、模型绝对路径拒绝，以及成功率范围约束。相关问题先复现再修复；比较与晋升的跨文档语义仍属于后续任务。
+
+### PR #34 检视修复（2026-12-03）
+
+- history 条目新增必填 comparison_policy/policy_sha256，保留策略重置前的门槛；current/history 的 confirmed_improvement 均仅允许 compare.verdict=improved。
+- 两项分别测试复现后修复：历史策略路径先出现 5 项失败；确认晋升的两个位置、六种非 improved 判定共 12 项失败。修复后全部 113 项契约测试通过。
+- 两种 wheel 分别安装后均通过 113 项测试；全量平台回归为 1668 通过、11 项既有失败，与上列失败集合一致，无新增失败。
+
+追加检视修复（2026-12-03）：current/history 的 confirmed_improvement 记录进一步要求 compare.strength=replicated。两处 indicative/moderate 共 4 个负例先复现失败后修复，replicated 正例保持通过；契约测试和两种 wheel 安装后测试均为 119 项通过。全量回归 1674 通过、11 项既有失败，与前述集合一致。

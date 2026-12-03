@@ -1,0 +1,820 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:memory-bench:flywheel:metric-snapshot:1",
+  "title": "metric-snapshot/1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "metric-snapshot/1"
+    },
+    "run_id": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+    },
+    "created_from": {
+      "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/created_from"
+    },
+    "fingerprint": {
+      "type": "object",
+      "properties": {
+        "workload": {
+          "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/workload"
+        },
+        "variant": {
+          "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/variant"
+        }
+      },
+      "required": [
+        "workload",
+        "variant"
+      ],
+      "additionalProperties": false
+    },
+    "protocol": {
+      "anyOf": [
+        {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/protocol"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "hardware": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/hardware"
+    },
+    "execution": {
+      "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/execution"
+    },
+    "validity": {
+      "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/validity"
+    },
+    "quality": {
+      "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/quality"
+    },
+    "performance": {
+      "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/performance"
+    },
+    "resources": {
+      "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/resources"
+    },
+    "extractors": {
+      "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/extractors"
+    }
+  },
+  "required": [
+    "schema",
+    "run_id",
+    "created_from",
+    "fingerprint",
+    "protocol",
+    "hardware",
+    "execution",
+    "validity",
+    "quality",
+    "performance",
+    "resources",
+    "extractors"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "variant": {
+      "type": "object",
+      "properties": {
+        "versions": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+          },
+          "patternProperties": {
+            ".+": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
+            }
+          },
+          "additionalProperties": false
+        },
+        "image_ids": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/image_ids"
+        },
+        "deployment_config_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "config_hashes": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/config_hashes"
+        }
+      },
+      "required": [
+        "versions",
+        "image_ids",
+        "deployment_config_sha256",
+        "config_hashes"
+      ],
+      "additionalProperties": false
+    },
+    "workload": {
+      "type": "object",
+      "properties": {
+        "benchmark_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+        },
+        "benchmark_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
+        },
+        "dataset_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "hardware_profile": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+        },
+        "model_mode": {
+          "enum": [
+            "real-model",
+            "replay-zero-delay",
+            "replay-with-delay",
+            "mock-fixed",
+            null
+          ]
+        },
+        "memory_integration": {
+          "enum": [
+            "backend_direct",
+            "agent_plugin",
+            null
+          ]
+        },
+        "execution": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/execution_limits"
+        },
+        "topology": {
+          "anyOf": [
+            {
+              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/topology"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "profiling_phases": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "ingest",
+              "drain",
+              "recall"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "protocol_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "benchmark_id",
+        "benchmark_version",
+        "dataset_sha256",
+        "hardware_profile",
+        "model_mode",
+        "memory_integration",
+        "execution",
+        "topology",
+        "profiling_phases",
+        "protocol_sha256"
+      ],
+      "additionalProperties": false
+    },
+    "metric": {
+      "type": "object",
+      "properties": {
+        "count": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/count"
+        },
+        "success_rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "qps": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "p50_ms": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "p95_ms": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "p99_ms": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "samples_ms": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/nonnegative"
+          },
+          "maxItems": 10000
+        },
+        "samples_truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "count",
+        "success_rate",
+        "qps",
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "samples_ms",
+        "samples_truncated"
+      ],
+      "additionalProperties": false
+    },
+    "performance": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "enum": [
+            "profiling",
+            "step_timing",
+            "unavailable"
+          ]
+        },
+        "metrics": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^(?:ingest|drain|recall|step:[a-z_]+:[a-zA-Z0-9_.-]+)$"
+          },
+          "patternProperties": {
+            ".+": {
+              "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/metric"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "source",
+        "metrics"
+      ],
+      "additionalProperties": false
+    },
+    "history_metric": {
+      "type": "object",
+      "properties": {
+        "count": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/count"
+        },
+        "success_rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "qps": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "p50_ms": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "p95_ms": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "p99_ms": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "samples_truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "count",
+        "success_rate",
+        "qps",
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "samples_truncated"
+      ],
+      "additionalProperties": false
+    },
+    "history_performance": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "enum": [
+            "profiling",
+            "step_timing",
+            "unavailable"
+          ]
+        },
+        "metrics": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^(?:ingest|drain|recall|step:[a-z_]+:[a-zA-Z0-9_.-]+)$"
+          },
+          "patternProperties": {
+            ".+": {
+              "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/history_metric"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "source",
+        "metrics"
+      ],
+      "additionalProperties": false
+    },
+    "history_snapshot": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "metric-snapshot/1"
+        },
+        "run_id": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+        },
+        "created_from": {
+          "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/created_from"
+        },
+        "fingerprint": {
+          "type": "object",
+          "properties": {
+            "workload": {
+              "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/workload"
+            },
+            "variant": {
+              "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/variant"
+            }
+          },
+          "required": [
+            "workload",
+            "variant"
+          ],
+          "additionalProperties": false
+        },
+        "protocol": {
+          "anyOf": [
+            {
+              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/protocol"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hardware": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/hardware"
+        },
+        "execution": {
+          "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/execution"
+        },
+        "validity": {
+          "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/validity"
+        },
+        "quality": {
+          "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/quality"
+        },
+        "performance": {
+          "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/history_performance"
+        },
+        "resources": {
+          "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/resources"
+        },
+        "extractors": {
+          "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/extractors"
+        }
+      },
+      "required": [
+        "schema",
+        "run_id",
+        "created_from",
+        "fingerprint",
+        "protocol",
+        "hardware",
+        "execution",
+        "validity",
+        "quality",
+        "performance",
+        "resources",
+        "extractors"
+      ],
+      "additionalProperties": false
+    },
+    "created_from": {
+      "type": "object",
+      "properties": {
+        "extractor_version": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/label"
+        },
+        "files": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/archive_path"
+          },
+          "patternProperties": {
+            ".+": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "extractor_version",
+        "files"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "type": "object",
+      "properties": {
+        "started_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|\\+00:00)$"
+        },
+        "ended_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|\\+00:00)$"
+        },
+        "failure_kind": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/failure_kind"
+        },
+        "state_verified": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "declared_policy_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "started_at",
+        "ended_at",
+        "failure_kind",
+        "state_verified",
+        "declared_policy_sha256"
+      ],
+      "additionalProperties": false
+    },
+    "validity": {
+      "type": "object",
+      "properties": {
+        "valid": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "excluded_reason": {
+          "anyOf": [
+            {
+              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/reason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "valid",
+        "excluded_reason"
+      ],
+      "additionalProperties": false
+    },
+    "quality": {
+      "type": "object",
+      "properties": {
+        "capability": {
+          "enum": [
+            "scored",
+            "performance_only",
+            "unknown"
+          ]
+        },
+        "primary_metric": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+        },
+        "score_kind": {
+          "enum": [
+            "binary",
+            "continuous",
+            null
+          ]
+        },
+        "primary_score": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "case_total": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "case_graded": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "evaluation_coverage": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "expected_case_set_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "aggregation": {
+          "anyOf": [
+            {
+              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/aggregation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "correctness_checks": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/check_result"
+          }
+        },
+        "cases": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+          },
+          "patternProperties": {
+            ".+": {
+              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/ratio"
+            }
+          },
+          "additionalProperties": false
+        },
+        "groups": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+          },
+          "patternProperties": {
+            ".+": {
+              "type": "object",
+              "properties": {
+                "sample": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+                },
+                "category": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+                }
+              },
+              "required": [
+                "sample",
+                "category"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "capability",
+        "primary_metric",
+        "score_kind",
+        "primary_score",
+        "case_total",
+        "case_graded",
+        "evaluation_coverage",
+        "expected_case_set_sha256",
+        "aggregation",
+        "correctness_checks",
+        "cases",
+        "groups"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "score_kind": {
+                "const": "binary"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "cases": {
+                "type": "object",
+                "propertyNames": {
+                  "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+                },
+                "patternProperties": {
+                  ".+": {
+                    "enum": [
+                      0,
+                      1
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "capability": {
+                "const": "performance_only"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "correctness_checks": {
+                "minItems": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "resources": {
+      "type": "object",
+      "properties": {
+        "cpu_mean_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "mem_used_peak_mb": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "cpu_mean_pct",
+        "mem_used_peak_mb"
+      ],
+      "additionalProperties": false
+    },
+    "extractors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+          },
+          "state": {
+            "enum": [
+              "completed",
+              "failed",
+              "unavailable"
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/reason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "reason"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}
