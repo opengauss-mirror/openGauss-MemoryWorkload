@@ -368,7 +368,7 @@ memory-bench baseline list
 - `current.snapshots` 只保存 confirmation 候选快照，不混入 discovery 候选；current.attempts 保存对应完整清单，包括被排除的测量故障，后续对比不得从成功快照数量推断原始分母。记录 discovery/confirmation IDs、判定策略、来源 run IDs 和晋升原因。
 - 所有晋升（包括 force）都要求冻结部署上下文、硬件标签及必要 facts、可验证固定条件、受控 state_policy、同一 variant、完整题集评分（或声明的 performance_only 正确性检查）、至少 min_runs 个完整 run 和零 system/unknown failure。无法分类的失败和缺失条件不能由 force 静默绕过；mock 不能晋升。这些晋升硬条件不随探索性策略的放宽而取消。
 - `--force` 仅跳过“已证明提升及新候选确认”，用于首次初始化或显式重置；必须 reason，记录 forced=true 与 `promotion_kind: initialization|reset`，不写成优化成功。初始化也须声明策略、每个 required 指标有完整样本与成功率且满足绝对成功率下限，不能用缺指标的基线缩小后续保护范围。策略变化亦属于 reset，保留旧策略摘要。
-- 晋升把旧 current 移入 history，去掉 samples_ms 控制体积，并把替换前的顶层 comparison_policy/policy_sha256 一并固化到该历史条目（两字段必填），不得用重置后的当前策略替代。current 和 history 的 confirmed_improvement 记录均要求 compare.verdict=improved；旧 compare 的不可变 inputs 不变，仍可离线重算。原子替换负责防半写，文件锁和锁内哈希复核负责防丢失更新。
+- 晋升把旧 current 移入 history，去掉 samples_ms 控制体积，并把替换前的顶层 comparison_policy/policy_sha256 一并固化到该历史条目（两字段必填），不得用重置后的当前策略替代。current 和 history 的 confirmed_improvement 记录均要求 compare.verdict=improved 且 compare.strength=replicated；旧 compare 的不可变 inputs 不变，仍可离线重算。原子替换负责防半写，文件锁和锁内哈希复核负责防丢失更新。
 - 平台从不自动晋升；`experiment` 只做对比。
 - `promoted_by` 取 `git config user.name`，取不到时用 `unknown`；不写邮箱。
 

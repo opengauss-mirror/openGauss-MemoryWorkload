@@ -176,7 +176,7 @@
 
 **Interfaces:** `resolve_baseline_dir(cwd: Path, explicit: Path | None = None) -> Path`；`load_baseline(directory: Path, key: str) -> dict | None`；`list_baselines(directory: Path) -> list[dict]`；`promote_compare(compare_dir: Path, *, directory: Path, combination: str | None, reason: str) -> Path`；`force_promote(paths: Sequence[Path], *, cwd: Path, directory: Path, reason: str) -> list[Path]`。统一复用 workload_key 和 CompareOptions；current 保存 confirmation 候选，baseline 顶层固定 comparison_policy/policy_sha256，current.attempts保留候选完整清单及排除项。
 
-- [ ] **Step 1: 写失败测试。** discovery 即使 improved 仍拒绝晋升；至少三次完整的新候选 confirmation 两次gates均通过才成功。force 初建/重置必须reason，仍拒绝单run、无context/profile/facts、carry_over、mock、质量不完整、模型控制unverified、系统/未知失败。已有key要求against-baseline和当前SHA一致；空key直接discovery+confirmation可初建，但锁内出现key则拒绝。候选/输入篡改、同key不同variant/policy、双进程同时更新均拒绝过期写；history删samples并保留替换前comparison_policy/policy_sha256；策略重置后缺任一历史策略字段须拒绝，current/history的confirmed_improvement遇任何非improved verdict均拒绝。原比较仍可重算。路径优先级、重复--run参数、show/list、用户名unknown且无邮箱保持。
+- [ ] **Step 1: 写失败测试。** discovery 即使 improved 仍拒绝晋升；至少三次完整的新候选 confirmation 两次gates均通过才成功。force 初建/重置必须reason，仍拒绝单run、无context/profile/facts、carry_over、mock、质量不完整、模型控制unverified、系统/未知失败。已有key要求against-baseline和当前SHA一致；空key直接discovery+confirmation可初建，但锁内出现key则拒绝。候选/输入篡改、同key不同variant/policy、双进程同时更新均拒绝过期写；history删samples并保留替换前comparison_policy/policy_sha256；策略重置后缺任一历史策略字段须拒绝，current/history的confirmed_improvement遇任何非improved verdict或非replicated strength均拒绝。原比较仍可重算。路径优先级、重复--run参数、show/list、用户名unknown且无邮箱保持。
 - [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_baseline.py memory_bench_platform/tests/test_flywheel_cli.py -q`。
 - [ ] **Step 3: 实现注册表。** 初次force写 promotion_kind=initialization，重置为reset，不能伪称proved improvement；两者仍核对完整性/状态/min_runs/可靠性，所有required有样本与成功率且满足绝对成功率下限。常规晋升锁内验证 discovery/confirmation 不可变输入、选中组合全部 gates、候选新鲜度及 policy 预声明，再核对registry SHA，以唯一临时文件+os.replace 写入。已有key的policy变化必须force reset。确认使用同一baseline快照；current仅取确认候选，保留完整attempts，不从成功快照数推断原始分母；记双方compare IDs。缺profile的against-baseline报声明错误，有profile但无key才lookup_status=no_baseline。注册表不加入gitignore，不把本地锁称为跨clone事务。
 - [ ] **Step 4: 验证 green。** 运行同一命令；完整执行“force参考基线→discovery→fresh confirmation→promote→history”，复制baseline目录后仍可无原run参与比较。检查旧比较inputs不受晋升影响。
@@ -275,3 +275,5 @@ tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_
 - history 条目新增必填 comparison_policy/policy_sha256，保留策略重置前的门槛；current/history 的 confirmed_improvement 均仅允许 compare.verdict=improved。
 - 两项分别测试复现后修复：历史策略路径先出现 5 项失败；确认晋升的两个位置、六种非 improved 判定共 12 项失败。修复后全部 113 项契约测试通过。
 - 两种 wheel 分别安装后均通过 113 项测试；全量平台回归为 1668 通过、11 项既有失败，与上列失败集合一致，无新增失败。
+
+追加检视修复（2026-12-03）：current/history 的 confirmed_improvement 记录进一步要求 compare.strength=replicated。两处 indicative/moderate 共 4 个负例先复现失败后修复，replicated 正例保持通过；契约测试和两种 wheel 安装后测试均为 119 项通过。全量回归 1674 通过、11 项既有失败，与前述集合一致。

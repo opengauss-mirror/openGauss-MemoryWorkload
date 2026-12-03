@@ -150,11 +150,7 @@
                     "const": "improved"
                   },
                   "strength": {
-                    "enum": [
-                      "indicative",
-                      "moderate",
-                      "replicated"
-                    ]
+                    "const": "replicated"
                   }
                 },
                 "required": [
@@ -320,11 +316,7 @@
                       "const": "improved"
                     },
                     "strength": {
-                      "enum": [
-                        "indicative",
-                        "moderate",
-                        "replicated"
-                      ]
+                      "const": "replicated"
                     }
                   },
                   "required": [

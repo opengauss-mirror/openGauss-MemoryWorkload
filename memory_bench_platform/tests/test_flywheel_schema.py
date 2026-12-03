@@ -404,6 +404,28 @@ def test_confirmed_promotion_requires_improved_verdict(location, verdict):
             api.validate_document(payload, "baseline.schema.json")
 
 
+@pytest.mark.parametrize("location", ["current", "history"])
+@pytest.mark.parametrize("strength", ["indicative", "moderate", "replicated"])
+def test_confirmed_promotion_requires_replicated_evidence(location, strength):
+    api = _api()
+    payload = _documents()["baseline"]
+    if location == "current":
+        entry = payload["current"]
+    else:
+        entry = _history_entry(payload)
+        payload["history"] = [entry]
+    entry.update(promotion_kind="confirmed_improvement", forced=False,
+                 compare={"compare_id": "confirmation-1", "discovery_compare_id": "discovery-1",
+                          "verdict": "improved", "strength": "replicated"})
+    api.validate_document(payload, "baseline.schema.json")
+    entry["compare"]["strength"] = strength
+    if strength == "replicated":
+        api.validate_document(payload, "baseline.schema.json")
+    else:
+        with pytest.raises(ValueError, match="^invalid_document$"):
+            api.validate_document(payload, "baseline.schema.json")
+
+
 @pytest.mark.parametrize("field,value", [("min_runs", 1), ("quality_margin", -.01), ("alpha", .5),
                                         ("min_request_success", 1.1), ("required_metrics", ["agent.p95_ms"])])
 def test_invalid_policy_values_rejected(field, value):
