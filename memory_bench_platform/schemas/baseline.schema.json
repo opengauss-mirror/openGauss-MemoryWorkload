@@ -1,0 +1,373 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:memory-bench:flywheel:baseline:1",
+  "title": "baseline/1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "baseline/1"
+    },
+    "key": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_.-]*-[a-f0-9]{16}$"
+    },
+    "workload": {
+      "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/workload"
+    },
+    "comparison_policy": {
+      "$ref": "urn:memory-bench:flywheel:compare-result:1#/$defs/policy"
+    },
+    "policy_sha256": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+    },
+    "current": {
+      "type": "object",
+      "properties": {
+        "snapshots": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:memory-bench:flywheel:metric-snapshot:1"
+          },
+          "minItems": 3
+        },
+        "attempts": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/attempt"
+          },
+          "minItems": 3
+        },
+        "variant": {
+          "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/variant"
+        },
+        "promoted_by": {
+          "type": "string",
+          "pattern": "^[^@\\r\\n]{1,128}$"
+        },
+        "promoted_at": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/timestamp"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "promotion_kind": {
+          "enum": [
+            "confirmed_improvement",
+            "initialization",
+            "reset"
+          ]
+        },
+        "forced": {
+          "type": "boolean"
+        },
+        "compare": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "compare_id": {
+              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+            },
+            "discovery_compare_id": {
+              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+            },
+            "verdict": {
+              "enum": [
+                "improved",
+                "regressed",
+                "mixed",
+                "inconclusive",
+                "quality_regression",
+                "incomparable",
+                "invalid"
+              ]
+            },
+            "strength": {
+              "enum": [
+                "indicative",
+                "moderate",
+                "replicated"
+              ]
+            }
+          },
+          "required": [
+            "compare_id",
+            "discovery_compare_id",
+            "verdict",
+            "strength"
+          ],
+          "additionalProperties": false
+        },
+        "source_run_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+          },
+          "minItems": 3,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "snapshots",
+        "attempts",
+        "variant",
+        "promoted_by",
+        "promoted_at",
+        "reason",
+        "promotion_kind",
+        "forced",
+        "compare",
+        "source_run_ids"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "promotion_kind": {
+                "const": "confirmed_improvement"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "forced": {
+                "const": false
+              },
+              "compare": {
+                "type": "object",
+                "properties": {
+                  "compare_id": {
+                    "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+                  },
+                  "discovery_compare_id": {
+                    "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+                  },
+                  "verdict": {
+                    "enum": [
+                      "improved",
+                      "regressed",
+                      "mixed",
+                      "inconclusive",
+                      "quality_regression",
+                      "incomparable",
+                      "invalid"
+                    ]
+                  },
+                  "strength": {
+                    "enum": [
+                      "indicative",
+                      "moderate",
+                      "replicated"
+                    ]
+                  }
+                },
+                "required": [
+                  "compare_id",
+                  "discovery_compare_id",
+                  "verdict",
+                  "strength"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "forced": {
+                "const": true
+              },
+              "compare": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "snapshots": {
+            "type": "array",
+            "items": {
+              "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/history_snapshot"
+            },
+            "minItems": 3
+          },
+          "attempts": {
+            "type": "array",
+            "items": {
+              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/attempt"
+            },
+            "minItems": 3
+          },
+          "variant": {
+            "$ref": "urn:memory-bench:flywheel:metric-snapshot:1#/$defs/variant"
+          },
+          "promoted_by": {
+            "type": "string",
+            "pattern": "^[^@\\r\\n]{1,128}$"
+          },
+          "promoted_at": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/timestamp"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "promotion_kind": {
+            "enum": [
+              "confirmed_improvement",
+              "initialization",
+              "reset"
+            ]
+          },
+          "forced": {
+            "type": "boolean"
+          },
+          "compare": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "compare_id": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+              },
+              "discovery_compare_id": {
+                "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+              },
+              "verdict": {
+                "enum": [
+                  "improved",
+                  "regressed",
+                  "mixed",
+                  "inconclusive",
+                  "quality_regression",
+                  "incomparable",
+                  "invalid"
+                ]
+              },
+              "strength": {
+                "enum": [
+                  "indicative",
+                  "moderate",
+                  "replicated"
+                ]
+              }
+            },
+            "required": [
+              "compare_id",
+              "discovery_compare_id",
+              "verdict",
+              "strength"
+            ],
+            "additionalProperties": false
+          },
+          "source_run_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+            },
+            "minItems": 3,
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "snapshots",
+          "attempts",
+          "variant",
+          "promoted_by",
+          "promoted_at",
+          "reason",
+          "promotion_kind",
+          "forced",
+          "compare",
+          "source_run_ids"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "promotion_kind": {
+                  "const": "confirmed_improvement"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "forced": {
+                  "const": false
+                },
+                "compare": {
+                  "type": "object",
+                  "properties": {
+                    "compare_id": {
+                      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+                    },
+                    "discovery_compare_id": {
+                      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+                    },
+                    "verdict": {
+                      "enum": [
+                        "improved",
+                        "regressed",
+                        "mixed",
+                        "inconclusive",
+                        "quality_regression",
+                        "incomparable",
+                        "invalid"
+                      ]
+                    },
+                    "strength": {
+                      "enum": [
+                        "indicative",
+                        "moderate",
+                        "replicated"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "compare_id",
+                    "discovery_compare_id",
+                    "verdict",
+                    "strength"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "forced": {
+                  "const": true
+                },
+                "compare": {
+                  "type": "null"
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "key",
+    "workload",
+    "comparison_policy",
+    "policy_sha256",
+    "current",
+    "history"
+  ],
+  "additionalProperties": false
+}

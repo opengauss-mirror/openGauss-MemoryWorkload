@@ -1,0 +1,850 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:memory-bench:flywheel:deployment-context:1",
+  "title": "deployment-context/1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "deployment-context/1"
+    },
+    "deployment": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+    },
+    "combination": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+    },
+    "memory_instance": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+    },
+    "deployment_config_sha256": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+    },
+    "config_hashes": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/config_hashes"
+    },
+    "image_ids": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/image_ids"
+    },
+    "topology": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/topology"
+    },
+    "execution": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/execution_limits"
+    },
+    "dataset_sha256": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+    },
+    "model_mode": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/model_mode"
+    },
+    "protocol_status": {
+      "enum": [
+        "planned",
+        "frozen"
+      ]
+    },
+    "protocol": {
+      "anyOf": [
+        {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/protocol"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "preparation_result": {
+      "type": "object",
+      "properties": {
+        "state_verified": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "state_digest": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "state_verified",
+        "state_digest",
+        "round"
+      ],
+      "additionalProperties": false
+    },
+    "hardware": {
+      "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/hardware"
+    },
+    "declared_policy_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-f0-9]{64}$"
+    }
+  },
+  "required": [
+    "schema",
+    "deployment",
+    "combination",
+    "memory_instance",
+    "deployment_config_sha256",
+    "config_hashes",
+    "image_ids",
+    "topology",
+    "execution",
+    "dataset_sha256",
+    "model_mode",
+    "protocol_status",
+    "protocol",
+    "preparation_result",
+    "hardware",
+    "declared_policy_sha256"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "protocol_status": {
+            "const": "frozen"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "protocol": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/protocol"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|\\+00:00)$"
+    },
+    "archive_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^(?!/)(?!.*[:\\\\\\s\\x00-\\x1f]).+$"
+    },
+    "reason": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,127}$"
+    },
+    "execution_limits": {
+      "type": "object",
+      "properties": {
+        "qa_concurrency": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "judge_concurrency": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "sample_concurrency": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        }
+      },
+      "required": [
+        "qa_concurrency",
+        "judge_concurrency",
+        "sample_concurrency"
+      ],
+      "additionalProperties": false
+    },
+    "hardware": {
+      "type": "object",
+      "properties": {
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+        },
+        "facts": {
+          "type": "object",
+          "properties": {
+            "cpu_model": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?!.*://)[^\\r\\n]+$"
+            },
+            "logical_cpus": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1
+            },
+            "memory_gib": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "arch": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+            },
+            "os": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+            }
+          },
+          "required": [
+            "cpu_model",
+            "logical_cpus",
+            "memory_gib",
+            "arch",
+            "os"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "profile",
+        "facts"
+      ],
+      "additionalProperties": false
+    },
+    "topology": {
+      "type": "object",
+      "properties": {
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+        },
+        "memory": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+        },
+        "agent_replicas": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "gateway_pool": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+        },
+        "vector": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+        },
+        "graph": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+        },
+        "mock": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+        }
+      },
+      "required": [
+        "agent",
+        "memory",
+        "agent_replicas",
+        "gateway_pool",
+        "vector",
+        "graph",
+        "mock"
+      ],
+      "additionalProperties": false
+    },
+    "config_hashes": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]{0,255}$"
+      },
+      "patternProperties": {
+        ".+": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+        }
+      },
+      "additionalProperties": false
+    },
+    "image_ids": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+      },
+      "patternProperties": {
+        ".+": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "aggregation": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+        },
+        "version": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/label"
+        },
+        "implementation_sha256": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/sha256"
+        },
+        "reductions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "group_by": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "sample",
+                    "category"
+                  ]
+                },
+                "uniqueItems": true
+              },
+              "operation": {
+                "const": "mean"
+              }
+            },
+            "required": [
+              "group_by",
+              "operation"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "implementation_sha256",
+        "reductions"
+      ],
+      "additionalProperties": false
+    },
+    "model": {
+      "type": "object",
+      "properties": {
+        "provider_class": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+        },
+        "model_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^(?!.*://)[^\\r\\n]+$"
+        },
+        "revision": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^(?!.*://)[^\\r\\n]+$"
+        },
+        "settings_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "status": {
+          "enum": [
+            "verified",
+            "unverified",
+            "unavailable"
+          ]
+        }
+      },
+      "required": [
+        "provider_class",
+        "model_id",
+        "revision",
+        "settings_sha256",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "preparation": {
+      "type": "object",
+      "properties": {
+        "state_verified": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "state_digest": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "state_verified",
+        "state_digest"
+      ],
+      "additionalProperties": false
+    },
+    "protocol": {
+      "type": "object",
+      "properties": {
+        "entrypoint": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+        },
+        "expected_case_set_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "benchmark_implementation_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "execution": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/execution_limits"
+        },
+        "quality": {
+          "type": "object",
+          "properties": {
+            "capability": {
+              "enum": [
+                "scored",
+                "performance_only",
+                "unknown"
+              ]
+            },
+            "primary_metric": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+            },
+            "aggregation": {
+              "anyOf": [
+                {
+                  "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/aggregation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "judge": {
+              "anyOf": [
+                {
+                  "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/model"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "prompt_sha256": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "settings_sha256": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          },
+          "required": [
+            "capability",
+            "primary_metric",
+            "aggregation",
+            "judge",
+            "prompt_sha256",
+            "settings_sha256"
+          ],
+          "additionalProperties": false
+        },
+        "models": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+          },
+          "patternProperties": {
+            ".+": {
+              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/model"
+            }
+          },
+          "additionalProperties": false
+        },
+        "resource_limits": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+          },
+          "patternProperties": {
+            ".+": {
+              "type": "object",
+              "properties": {
+                "cpus": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "exclusiveMinimum": 0
+                },
+                "memory_mb": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 1
+                },
+                "numa_node": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "cpus",
+                "memory_mb",
+                "numa_node"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "measurement": {
+          "type": "object",
+          "properties": {
+            "source_policy": {
+              "enum": [
+                "auto",
+                "profiling",
+                "step_timing"
+              ]
+            },
+            "configuration_sha256": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "timing_contract_version": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?!.*://)[^\\r\\n]+$"
+            },
+            "extractor_version": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?!.*://)[^\\r\\n]+$"
+            },
+            "warmup_sha256": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "retry_sha256": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "timeout_sha256": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          },
+          "required": [
+            "source_policy",
+            "configuration_sha256",
+            "timing_contract_version",
+            "extractor_version",
+            "warmup_sha256",
+            "retry_sha256",
+            "timeout_sha256"
+          ],
+          "additionalProperties": false
+        },
+        "state": {
+          "type": "object",
+          "properties": {
+            "policy": {
+              "enum": [
+                "reset_each_run",
+                "read_only_seeded",
+                "carry_over"
+              ]
+            },
+            "preparation_sha256": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "expected_digest": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          },
+          "required": [
+            "policy",
+            "preparation_sha256",
+            "expected_digest"
+          ],
+          "additionalProperties": false
+        },
+        "optimization_target": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "controls_status": {
+          "enum": [
+            "verified",
+            "unverified",
+            "unavailable"
+          ]
+        }
+      },
+      "required": [
+        "entrypoint",
+        "expected_case_set_sha256",
+        "benchmark_implementation_sha256",
+        "execution",
+        "quality",
+        "models",
+        "resource_limits",
+        "measurement",
+        "state",
+        "optimization_target",
+        "controls_status"
+      ],
+      "additionalProperties": false
+    },
+    "attempt": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "combination": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+        },
+        "status": {
+          "enum": [
+            "planned",
+            "running",
+            "completed",
+            "passed",
+            "failed",
+            "cancelled",
+            "not_started"
+          ]
+        },
+        "failure_kind": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/failure_kind"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/reason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "started_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|\\+00:00)$"
+        },
+        "ended_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|\\+00:00)$"
+        },
+        "preparation": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/preparation"
+        }
+      },
+      "required": [
+        "run_id",
+        "round",
+        "combination",
+        "status",
+        "failure_kind",
+        "reason",
+        "started_at",
+        "ended_at",
+        "preparation"
+      ],
+      "additionalProperties": false
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^(?!.*://)[^\\r\\n]+$"
+    },
+    "ratio": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "nonnegative": {
+      "type": "number",
+      "minimum": 0
+    },
+    "number": {
+      "type": "number"
+    },
+    "failure_kind": {
+      "enum": [
+        "harness_failure",
+        "system_failure",
+        "unknown_failure",
+        null
+      ]
+    },
+    "model_mode": {
+      "enum": [
+        "real-model",
+        "replay-zero-delay",
+        "replay-with-delay",
+        "mock-fixed"
+      ]
+    }
+  }
+}

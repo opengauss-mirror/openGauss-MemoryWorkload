@@ -10,7 +10,7 @@
 
 **Spec:** [2026-12-01-optimization-flywheel-phase1-design.md](../specs/2026-12-01-optimization-flywheel-phase1-design.md)，以 2026-12-02 修订后的 §5–7 为准。
 
-**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。本文仅规划实施，不表示已完成功能或真实测量。
+**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1 的实现与验证记录见 §6；其余任务尚未实现，未进行真实性能测量。
 
 ## Global Constraints
 
@@ -92,11 +92,11 @@
 
 **Interfaces:** `canonical_json(value: object) -> str`，固定 `sort_keys=True`、紧凑分隔符、UTF-8、禁止 NaN/Infinity；`sha256_json(value: object) -> str`；`validate_document(payload: dict, schema_name: str) -> None`；`write_document(path: Path, payload: dict, schema_name: str) -> None`。schema_name 为上表文件名，schema 通过现有 `schemas` 安装包寻址。
 
-- [ ] **Step 1: 写失败测试。** `test_all_five_minimal_documents_validate`；`test_nested_business_field_rejected`；`test_nan_and_inf_rejected`；`test_field_order_does_not_change_hash`，断言 `sha256_json({"a":1,"b":2}) == sha256_json({"b":2,"a":1})`。fixture 固定 protocol/declared_policy_sha256、匿名质量分组、四种质量 gate、故障分类、七种 verdict、三档 strength、确认角色和 inputs 清单；no_baseline 为 lookup_status，verdict=inconclusive。统计计算使用 JSON 数值，禁止字符串形式的 NaN。
-- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_schema.py -q`；预期缺少新接口而失败。
-- [ ] **Step 3: 实现契约与工具。** 公用定义用 schema `$defs`；动态映射如 cases、metrics、config_hashes 使用受约束的值类型。findings subject 不接受任意原始字段。输出错误采用稳定原因码，不复制异常原文。两份 package 列表均加入 `memory_bench_platform.flywheel`。
-- [ ] **Step 4: 验证 green。** 运行同一测试命令；预期全部通过，并使用临时安装目标分别验证两份项目定义能导入 `flywheel`、找到五份 schema，不修改当前环境。
-- [ ] **Step 5: 提交。** 仅提交本任务文件，建议 `feat: define flywheel archive contracts`。
+- [x] **Step 1: 写失败测试。** `test_all_five_minimal_documents_validate`；`test_nested_business_field_rejected`；`test_nan_and_inf_rejected`；`test_field_order_does_not_change_hash`，断言 `sha256_json({"a":1,"b":2}) == sha256_json({"b":2,"a":1})`。fixture 固定 protocol/declared_policy_sha256、匿名质量分组、四种质量 gate、故障分类、七种 verdict、三档 strength、确认角色和 inputs 清单；no_baseline 为 lookup_status，verdict=inconclusive。统计计算使用 JSON 数值，禁止字符串形式的 NaN。
+- [x] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_schema.py -q`；预期缺少新接口而失败。
+- [x] **Step 3: 实现契约与工具。** 公用定义用 schema `$defs`；动态映射如 cases、metrics、config_hashes 使用受约束的值类型。findings subject 不接受任意原始字段。输出错误采用稳定原因码，不复制异常原文。两份 package 列表均加入 `memory_bench_platform.flywheel`。
+- [x] **Step 4: 验证 green。** 运行同一测试命令；预期全部通过，并使用临时安装目标分别验证两份项目定义能导入 `flywheel`、找到五份 schema，不修改当前环境。
+- [x] **Step 5: 提交。** 仅提交本任务文件，建议 `feat: define flywheel archive contracts`。
 
 ### Task 2：归档固定协议并实现逐轮状态准备
 
@@ -219,7 +219,8 @@ PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/t
 聚焦检查通过后，再运行一次平台回归：
 
 ```bash
-PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests -q
+cd memory_bench_platform
+PYTHONPATH=. python3 -m pytest tests -q
 ```
 
 放行标准：所有新契约与新增测试通过；既有分析、部署路由和生命周期测试通过。环境依赖导致的 skip 必须列明，失败必须区分既有基线问题和本次引入的问题；无新改动时不重复跑完整套件。
@@ -245,3 +246,24 @@ PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests -
 - 首阶段只验证已测固定题集和已声明条件，不证明未测业务的普遍效果；经验bootstrap受重复数和噪声限制，不用significant标签承诺精度。
 
 本计划已对照修订设计 §5.1–5.8、§6、§7：四项核心修订及其依赖的离线输入、并发与隐私都有任务和验收。第二、三阶段功能不纳入本次实现。
+
+## 6. Task 1 实施与验证记录（2026-12-02）
+
+- 起始提交：`5413b65a74c0acfac046c69e177329425192d16d`；分支：`codex/optimization-flywheel-task1`。只实现 Task 1 的归档格式、校验、规范化与包注册，未实现统计/比较/晋升行为。
+- 契约单元测试：76 项通过；最初 64 项因新接口缺失而失败，再实现并验证。补充的 UTC 日期回归也经历失败→通过，不依赖 jsonschema 的可选 date-time extra。
+- 根项目和平台子项目均成功构建 wheel、分别安装到临时目标；从安装目标导入 flywheel 并验证五类归档，跨文件引用全部离线解析。
+- 全量平台回归（平台子目录运行）：1624 项通过、11 项失败。以下 11 项均在未修改的起始提交单独复现；8 项涉及 macOS 缺少 Linux /proc，3 项为既有 CLI argv 未定义。未为 Task 1 修改无关实现。
+
+```text
+tests/test_e2e_stub_run.py::test_stub_run_creates_run_json_and_summary
+tests/test_external_entrypoints.py::test_external_runner_missing_output_becomes_failed_summary
+tests/test_external_entrypoints.py::test_cli_run_openclaw_import_entrypoint_copy_mode_builds_platform_report
+tests/test_external_entrypoints.py::test_external_runner_receives_version_override_env
+tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected
+tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes
+tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user
+tests/test_resource_monitor.py::test_resource_monitor_prepares_clusterbench_style_csv_files
+tests/test_resource_monitor.py::test_resource_monitor_background_sampling_writes_multiple_rows
+tests/test_resource_monitor.py::test_resource_monitor_cpu_sampling_uses_delta_between_snapshots
+tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_use_deltas
+```

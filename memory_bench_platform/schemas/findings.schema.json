@@ -1,0 +1,229 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:memory-bench:flywheel:findings:1",
+  "title": "findings/1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "findings/1"
+    },
+    "scope": {
+      "enum": [
+        "run",
+        "compare"
+      ]
+    },
+    "role": {
+      "enum": [
+        "discovery",
+        "confirmation",
+        null
+      ]
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "run_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/identifier"
+          },
+          "uniqueItems": true
+        },
+        "compare_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+        }
+      },
+      "required": [
+        "run_ids",
+        "compare_id"
+      ],
+      "additionalProperties": false
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{16}$"
+          },
+          "kind": {
+            "enum": [
+              "bottleneck_candidate",
+              "regression",
+              "improvement",
+              "quality_regression",
+              "data_gap"
+            ]
+          },
+          "subject": {
+            "type": "object",
+            "properties": {
+              "combination": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+              },
+              "phase": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+              },
+              "stage": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+              },
+              "metric": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+              }
+            },
+            "required": [
+              "combination",
+              "target",
+              "phase",
+              "stage",
+              "metric"
+            ],
+            "additionalProperties": false
+          },
+          "observation": {
+            "type": "object",
+            "properties": {
+              "baseline": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "candidate": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "delta_rel": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "ci95": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "prefixItems": [
+                  {
+                    "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/number"
+                  },
+                  {
+                    "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/number"
+                  }
+                ],
+                "items": false,
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "unit": {
+                "enum": [
+                  "ms",
+                  "ratio",
+                  "count",
+                  "requests_per_second",
+                  null
+                ]
+              }
+            },
+            "required": [
+              "baseline",
+              "candidate",
+              "delta_rel",
+              "ci95",
+              "unit"
+            ],
+            "additionalProperties": false
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/archive_path"
+                },
+                "pointer": {
+                  "type": "string",
+                  "pattern": "^(?:/(?:[^~/]|~[01])*)*$"
+                }
+              },
+              "required": [
+                "path",
+                "pointer"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1
+          },
+          "confidence": {
+            "enum": [
+              "supported",
+              "hypothesis",
+              "inconclusive"
+            ]
+          },
+          "next_experiment": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "suggested_change": {
+            "type": "null"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "subject",
+          "observation",
+          "evidence",
+          "confidence",
+          "next_experiment",
+          "suggested_change"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "scope",
+    "role",
+    "source",
+    "findings"
+  ],
+  "additionalProperties": false
+}
