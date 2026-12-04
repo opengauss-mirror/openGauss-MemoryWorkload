@@ -1823,6 +1823,15 @@ def _main(args, parser) -> None:
         steps.append(lifecycle_step)
     if lifecycle_result is not None:
         workflow_output["step_results"].append(lifecycle_result)
+        attempt = StepResultRecord(**{
+            key: getattr(lifecycle_result, key) for key in
+            ("step_result_id", "step_id", "attempt", "status", "exit_code",
+             "started_at", "ended_at", "duration_ms")})
+        for key in ("started_at", "ended_at"):
+            stamp = getattr(attempt, key)
+            if stamp is not None:
+                setattr(attempt, key, stamp.astimezone(timezone.utc))
+        workflow_output.setdefault("step_attempts", []).append(attempt)
     workflow_output["traces"].extend(lifecycle_traces)
     if lifecycle_metric is not None:
         workflow_output["metrics"].append(lifecycle_metric)

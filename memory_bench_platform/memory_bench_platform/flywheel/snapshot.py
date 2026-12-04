@@ -20,7 +20,7 @@ from ..profiling_archive import load_client_events, load_profile_archive
 from .schema import canonical_json, sha256_json, validate_document, validate_definition
 from .stats import percentile, sample_durations
 
-EXTRACTOR_VERSION = "snapshot/1"
+EXTRACTOR_VERSION = "snapshot/1.1"
 CONTEXT = "records/deployment_context.json"
 
 
@@ -179,6 +179,53 @@ def _empty_quality():
     )
 
 
+def _summary_conflicts(summary, record, quality, counts):
+    summaries = [summary]
+    resources = summary.get("resource_summary", {})
+    evaluation = resources.get("evaluation") if isinstance(resources, dict) else None
+    if isinstance(evaluation, dict):
+        summaries.append(evaluation)
+    for archived in summaries:
+        if (
+            archived.get("run_id", record.get("run_id")) != record.get("run_id")
+            or archived.get("primary_metric", quality["primary_metric"])
+            != quality["primary_metric"]
+            or any(
+                key in archived
+                and (type(archived[key]) is not int or archived[key] != count)
+                for key, count in counts.items()
+            )
+        ):
+            return True
+        if (
+            "evaluation_coverage" in archived
+            and quality["evaluation_coverage"] is not None
+        ):
+            coverage = _ratio(archived["evaluation_coverage"])
+            if coverage is None or round(coverage, 4) != round(
+                quality["evaluation_coverage"], 4
+            ):
+                return True
+        for key in ("raw_benchmark_score", "benchmark_score", "full_score_pass_rate"):
+            if archived.get(key) is None:
+                continue  # Invalid runs deliberately suppress benchmark_score.
+            actual = _ratio(archived[key])
+            if key == "full_score_pass_rate":
+                graded = counts["case_passed"] + counts["case_failed"]
+                expected = counts["case_passed"] / graded if graded else None
+            else:
+                expected = quality["primary_score"]
+            if actual is None or expected is None:
+                return True
+            # The native binary summary rounds accuracy to four places; handler
+            # aggregates (e.g. continuous BEAM) retain the full primary score.
+            if key == "full_score_pass_rate" or quality["score_kind"] == "binary":
+                actual, expected = round(actual, 4), round(expected, 4)
+            if actual != expected:
+                return True
+    return False
+
+
 def _quality(inputs, record, protocol, contract, summary):
     quality = _empty_quality()
     if protocol and protocol["quality"]["capability"] == "performance_only":
@@ -285,6 +332,7 @@ def _quality(inputs, record, protocol, contract, summary):
         results
     ):
         raise ValueError("duplicate_quality_case")
+    passed = failed = 0
     for result in results:
         case = by_case.get(result["case_id"])
         if case is None:
@@ -295,6 +343,8 @@ def _quality(inputs, record, protocol, contract, summary):
             ):
                 continue
             raise ValueError("unexpected_quality_case")
+        passed += result.get("passed") is True
+        failed += result.get("passed") is False
         score = (
             (int(result["passed"]) if type(result.get("passed")) is bool else None)
             if quality["score_kind"] == "binary"
@@ -335,24 +385,10 @@ def _quality(inputs, record, protocol, contract, summary):
         "case_total": len(expected),
         "case_graded": graded,
         "case_ungraded": len(expected) - graded,
+        "case_passed": passed,
+        "case_failed": failed,
     }
-    conflict = (
-        summary.get("run_id", record.get("run_id")) != record.get("run_id")
-        or summary.get("primary_metric", quality["primary_metric"])
-        != quality["primary_metric"]
-        or any(
-            key in summary and summary[key] != count
-            for key, count in declared_counts.items()
-        )
-    )
-    if "evaluation_coverage" in summary and quality["evaluation_coverage"] is not None:
-        coverage = _ratio(summary["evaluation_coverage"])
-        conflict = (
-            conflict
-            or coverage is None
-            or round(coverage, 4) != round(quality["evaluation_coverage"], 4)
-        )
-    if conflict:
+    if _summary_conflicts(summary, record, quality, declared_counts):
         quality["capability"] = "unknown"
         return dict(
             state="unavailable", reason="quality_summary_mismatch", payload=quality

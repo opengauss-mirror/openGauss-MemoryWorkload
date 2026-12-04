@@ -14,6 +14,167 @@ from memory_bench_platform.flywheel.snapshot import (
 )
 
 
+@pytest.mark.parametrize("status", ["ok", "failed"])
+def test_native_plugin_finalize_preserves_attempt_timing(tmp_path, monkeypatch, status):
+    from datetime import datetime, timezone
+    from memory_bench_platform.cli import main
+    from memory_bench_platform.protocol import (
+        JudgeResult,
+        MemoryPluginTaskOutput,
+        StepResultRecord,
+    )
+    from test_run_failure_archiving import _patch_common, _scenario, _run_args
+
+    monkeypatch.chdir(tmp_path)
+    _patch_common(monkeypatch, _scenario())
+
+    def execute(**kwargs):
+        stamp = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        results = [
+            StepResultRecord(
+                step_result_id=step.step_id + "-attempt-1",
+                step_id=step.step_id,
+                attempt=1,
+                status="passed",
+                duration_ms=1,
+                started_at=stamp,
+                ended_at=stamp,
+                gate_passed=True,
+                structured_output={"agent_answer": "tea"},
+            )
+            for step in kwargs["steps"]
+        ]
+        question = next(case for case in kwargs["cases"] if case.judge_mode != "none")
+        attempts = [r.model_copy(update={"structured_output": {}}) for r in results]
+        return dict(
+            step_results=results,
+            step_attempts=attempts,
+            traces=[],
+            metrics=[],
+            artifacts=[],
+            judge_results=[
+                JudgeResult(
+                    judge_id="q1",
+                    run_id=kwargs["run_id"],
+                    case_id=question.case_id,
+                    score=1.0,
+                    passed=True,
+                )
+            ],
+        )
+
+    monkeypatch.setattr("memory_bench_platform.cli.execute_cases", execute)
+    monkeypatch.setattr(
+        "memory_bench_platform.cli.run_memory_plugin_task",
+        lambda *args, **kwargs: MemoryPluginTaskOutput(
+            status=status,
+            state="completed" if status == "ok" else "failed",
+            output={"private_note": "private finalize content"},
+        ),
+    )
+    main(_run_args("finalize-attempt-" + status, integration="agent_plugin"))
+    run = tmp_path / "runs" / ("finalize-attempt-" + status)
+    snapshot = build_snapshot(run)
+    assert snapshot["performance"]["source"] == "step_timing"
+    metric = snapshot["performance"]["metrics"]["step:memory_plugin:finalize"]
+    assert metric["count"] == 1 and metric["success_rate"] == (
+        1 if status == "ok" else 0
+    )
+    attempts = json.loads((run / "records/step_attempts.json").read_text())
+    finalize = next(
+        row for row in attempts if row["step_id"] == "run-memory-plugin-finalize"
+    )
+    assert finalize["started_at"].endswith(("Z", "+00:00"))
+    assert "private finalize content" not in json.dumps(finalize)
+
+
+@pytest.mark.parametrize("benchmark", ["locomo", "beam"])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("raw_benchmark_score", 1.0),
+        ("benchmark_score", 1.0),
+        ("full_score_pass_rate", 1.0),
+        ("case_passed", 2),
+        ("case_failed", 0),
+    ],
+)
+def test_summary_scores_and_outcome_counts_must_match_cases(
+    tmp_path, benchmark, field, value
+):
+    run = native_run(tmp_path, benchmark)
+    summary = json.loads((run / "reports/summary.json").read_text())
+    summary[field] = value
+    put(run, "reports/summary.json", summary)
+    snapshot = build_snapshot(run)
+    assert snapshot["validity"]["valid"] is False
+    assert snapshot["quality"]["capability"] == "unknown"
+    assert (
+        next(e for e in snapshot["extractors"] if e["id"] == "quality")["reason"]
+        == "quality_summary_mismatch"
+    )
+
+
+def test_binary_summary_accepts_native_four_decimal_rounding(tmp_path):
+    run = native_run(tmp_path, rows=[("a", "x", 1), ("a", "x", 0), ("a", "x", 0)])
+    summary = json.loads((run / "reports/summary.json").read_text())
+    summary.update(raw_benchmark_score=0.3333, benchmark_score=0.3333)
+    put(run, "reports/summary.json", summary)
+    snapshot = build_snapshot(run)
+    assert snapshot["validity"]["valid"] is True
+    assert snapshot["quality"]["primary_score"] == 1 / 3
+
+
+def test_continuous_summary_uses_primary_score_and_separate_pass_counts(tmp_path):
+    run = native_run(
+        tmp_path, "beam", [("a", "x", 1)] * 3 + [("b", "x", 0), ("a", "y", 0.5)]
+    )
+    summary = json.loads((run / "reports/summary.json").read_text())
+    summary.update(
+        raw_benchmark_score=0.5, benchmark_score=0.5, full_score_pass_rate=0.6
+    )
+    put(run, "reports/summary.json", summary)
+    snapshot = build_snapshot(run)
+    assert snapshot["validity"]["valid"] is True
+    assert snapshot["quality"]["primary_score"] == 0.5
+
+
+def test_invalid_run_keeps_uncensored_observed_score(tmp_path):
+    run = native_run(tmp_path)
+    record = json.loads((run / "run.json").read_text())
+    record["status"] = "invalid"
+    put(run, "run.json", record)
+    summary = json.loads((run / "reports/summary.json").read_text())
+    summary.update(
+        status="invalid",
+        raw_benchmark_score=0.5,
+        benchmark_score=None,
+        run_validity={"valid": False},
+    )
+    put(run, "reports/summary.json", summary)
+    snapshot = build_snapshot(run)
+    assert snapshot["quality"]["primary_score"] == 0.5
+    assert (
+        next(e for e in snapshot["extractors"] if e["id"] == "quality")["state"]
+        == "completed"
+    )
+
+
+@pytest.mark.parametrize(
+    "field", ["raw_benchmark_score", "benchmark_score", "case_passed", "case_failed"]
+)
+def test_nested_native_evaluation_cannot_contradict_case_evidence(tmp_path, field):
+    run = native_run(tmp_path)
+    summary = json.loads((run / "reports/summary.json").read_text())
+    summary["resource_summary"]["evaluation"] = {
+        field: 0 if field == "case_failed" else 1
+    }
+    if field == "case_passed":
+        summary["resource_summary"]["evaluation"][field] = 2
+    put(run, "reports/summary.json", summary)
+    assert build_snapshot(run)["quality"]["capability"] == "unknown"
+
+
 def test_binary_quality_is_auditable_and_private(tmp_path):
     run = native_run(tmp_path)
     snapshot = build_snapshot(run)

@@ -344,3 +344,7 @@ PR #36 追加检视修复（207044012、207044150）：两项意见均已复现�
 - Task 5 的自动报告接入、Task 6–10 的比较/晋升/重复实验仍未实现。
 
 Task 4 验证：本地扩展测试 411 通过、1 项 Docker 环境跳过；两种 wheel 安装后分别通过 345 项契约、统计、快照、BEAM 与真实重试执行测试，并加载校验全部 5 份 Schema。Mac Python 3.11 与 openGauss237 ARM Python 3.13 的快照验证向量 SHA-256 一致；远端 423 个相关源码和数据文件与本地一致。openGauss237 全量回归 1967 通过、3 项既有 CLI argv NameError 失败；失败集合与修复前 90e3cb1/00dca2c 的 1890 通过、3 项失败一致，无新增失败。实际 Docker reset/probe 测试也在该环境执行。远端日志：/home/fangt/flywheel-task4-90e3cb1/platform-final.log。
+
+PR #37 追加检视修复（207086433、207086537）：两项代码问题均成立。插件 finalize 的终结计时元数据现同时写入 step_attempts，成功/失败均沿正常 CLI 路径验证；既有最终结果、执行判定及业务输出归档不变。质量核对新增 case_passed/case_failed、raw_benchmark_score、benchmark_score 及 full_score_pass_rate，并检查原生 resource_summary.evaluation 副本。二元主分按原生摘要四位小数精度核对，连续主分保留原聚合精度；通过率独立按通过/失败题数核对，不与 BEAM 连续主分混同。无效运行被置 null 的 benchmark_score 不补成 0，保留可复核的原始观察分。提取器版本更新为 snapshot/1.1。
+
+本轮本地专项 161 通过；两种 wheel 安装后各 364 通过并校验全部 5 份 Schema。Mac/ARM 快照验证向量 SHA-256 一致，423 个相关源码和数据文件一致。openGauss237 全量回归 1986 通过、3 项既有 CLI argv NameError 失败，失败集合与 c757e88 的 1967 通过、3 项失败完全一致，无新增失败。远端日志：/home/fangt/flywheel-pr37-review/platform-final.log。
