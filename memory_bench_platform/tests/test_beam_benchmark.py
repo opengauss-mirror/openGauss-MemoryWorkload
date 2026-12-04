@@ -7,6 +7,18 @@ import pytest
 from memory_bench_platform.benchmark_scenario import BenchmarkScenario
 
 
+def test_archived_snapshot_matches_official_unequal_group_aggregation(tmp_path):
+    from flywheel_fixtures import native_run
+    from memory_bench_platform.flywheel.snapshot import build_snapshot
+    rows=[("a","x",1)]*3+[("b","x",0),("a","y",.5)]
+    script=Path(__file__).resolve().parents[1]/"skills/benchmarks/beam/evaluation/official.py"
+    namespace=runpy.run_path(str(script))
+    official=namespace["aggregate"]({"protocol_version":namespace["PROTOCOL_VERSION"],
+        "rows":[dict(sample_id=s,category=c,score=v) for s,c,v in rows]})
+    snapshot=build_snapshot(native_run(tmp_path,"beam",rows))
+    assert snapshot["quality"]["primary_score"]==official["value"]==.5
+
+
 def test_beam_preserves_turns_and_separates_rubric(tmp_path):
     script = Path(__file__).resolve().parents[1] / "skills/benchmarks/beam/scripts/build_scenario.py"
     build = runpy.run_path(str(script))["build_scenario"]

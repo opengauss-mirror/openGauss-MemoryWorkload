@@ -566,7 +566,12 @@ def native_execution_protocol(
     quality["prompt_sha256"] = (
         hashlib.sha256(prompt.encode()).hexdigest() if isinstance(prompt, str) else None
     )
-    # Task 4 supplies benchmark-specific scoring/aggregation contracts. Unknown is explicit.
+    # Freeze the trusted declarative aggregation selected before measurement.
+    from .flywheel.snapshot import quality_declaration
+
+    declaration = quality_declaration(benchmark, run_contract.get("evaluation", {}))
+    if declaration:
+        quality.update(declaration)
     quality["primary_metric"] = run_contract.get("evaluation", {}).get(
         "primary_metric"
     ) or judge_runtime.get("primary_metric")

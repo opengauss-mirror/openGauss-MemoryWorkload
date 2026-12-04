@@ -67,6 +67,13 @@ requirements:
   memory:
     actions: [ingest, recall]
 evaluation:
+  capability: scored
+  score_kind: binary
+  aggregation:
+    id: accuracy
+    version: "1"
+    reductions:
+      - {group_by: [], operation: mean}
   target: qa_answer
   profile: llm_judge@1
   primary_metric: accuracy

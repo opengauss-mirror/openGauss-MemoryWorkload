@@ -44,6 +44,15 @@ requirements:
   memory:
     actions: [ingest, recall]
 evaluation:
+  capability: scored
+  score_kind: continuous
+  aggregation:
+    id: mean_category_score
+    version: "1"
+    reductions:
+      - {group_by: [sample, category], operation: mean}
+      - {group_by: [category], operation: mean}
+      - {group_by: [], operation: mean}
   target: qa_answer
   profile: llm_judge@1
   primary_metric: mean_category_score

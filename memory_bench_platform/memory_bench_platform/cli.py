@@ -1278,6 +1278,7 @@ def _main(args, parser) -> None:
                     "memory_plugin_id": run_contract["selection"].get("memory_plugin_id"),
                     "version_overrides": version_overrides or None,
                     "profiling": ({"mode": profiling_config.mode,
+                                   "phases": list(profiling_config.phases),
                                    "hardware": profiling_config.hardware.model_dump(),
                                    "quality_gates": profiling_config.quality_gates.model_dump()}
                                   if profiling_config is not None else None),
@@ -1867,6 +1868,11 @@ def _main(args, parser) -> None:
         run_dir,
         "records/step_results.json",
         [item.model_dump(mode="json") for item in workflow_output["step_results"]],
+    )
+    storage.write_json_record(
+        run_dir,
+        "records/step_attempts.json",
+        [item.model_dump(mode="json") for item in workflow_output.get("step_attempts", [])],
     )
     storage.write_json_record(
         run_dir,
