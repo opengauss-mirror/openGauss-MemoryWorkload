@@ -1,6 +1,7 @@
 """Behavioral checks for the fixed-run and run/request statistical estimands."""
 
 import json
+import math
 import os
 import random
 import subprocess
@@ -65,6 +66,34 @@ def test_quality_uses_magnitude_and_strict_noninferiority_boundary(
 
 def test_exact_boundary_does_not_pass_or_regress():
     assert quality([0.5] * 3, [0.375] * 3, margin=0.125)["gate"] == "inconclusive"
+
+
+@pytest.mark.parametrize(
+    "baseline,candidate,margin,runs",
+    [(0.95, 0.94, 0.01, 3), (0.96, 0.95, 0.01, 3), (0.9, 0.8999, 0.0001, 4)],
+)
+def test_decimal_quality_boundaries_are_inconclusive(baseline, candidate, margin, runs):
+    result = quality([baseline] * runs, [candidate] * runs, margin=margin)
+    assert result["gate"] == "inconclusive"
+    assert result["delta_quality"] == -margin
+    assert result["lower_bound"] == result["upper_bound"] == -margin
+    assert result["method"] == "run-mean-bootstrap-one-sided/v2"
+
+
+@pytest.mark.parametrize("direction,want", [(0, "regressed"), (math.inf, "passed")])
+def test_decimal_boundary_distinguishes_adjacent_margins(direction, want):
+    margin = math.nextafter(0.01, direction)
+    assert quality([0.95] * 3, [0.94] * 3, margin=margin)["gate"] == want
+
+
+@pytest.mark.parametrize("direction,want", [(0, "regressed"), (math.inf, "passed")])
+def test_decimal_boundary_distinguishes_adjacent_scores(direction, want):
+    candidate = math.nextafter(0.94, direction)
+    assert quality([0.95] * 3, [candidate] * 3)["gate"] == want
+
+
+def test_quality_delta_subtracts_exact_decimal_run_means():
+    assert quality([0.03, 0, 1], [0, 0, 1])["delta_quality"] == -0.01
 
 
 @pytest.mark.parametrize("nb,nc", [(0, 3), (3, 0), (1, 3), (3, 2), (2, 2)])
@@ -314,8 +343,6 @@ def test_percentile_of_constant_samples_is_exactly_constant(value, q):
 
 
 def test_percentile_stays_between_neighboring_finite_endpoints():
-    import math
-
     lo = 0.007
     hi = math.nextafter(lo, math.inf)
     assert lo <= percentile([lo, hi], 0.05) <= hi

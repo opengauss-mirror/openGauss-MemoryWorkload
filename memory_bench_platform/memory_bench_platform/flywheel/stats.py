@@ -8,13 +8,13 @@ quantile with a two-stage (run, then request) percentile bootstrap.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 import hashlib
 import json
 import math
 import random
-from statistics import fmean
 
-QUALITY_METHOD = "run-mean-bootstrap-one-sided/v1"
+QUALITY_METHOD = "run-mean-bootstrap-one-sided/v2"
 LATENCY_METHOD = "run-request-percentile-bootstrap/v1"
 MCNEMAR_METHOD = "exact-mcnemar-worse/v1"
 
@@ -57,7 +57,9 @@ def _rng(*parts) -> random.Random:
     return random.Random(int.from_bytes(hashlib.sha256(encoded).digest(), "big"))
 
 
-def _quantile_sorted(values: Sequence[float], q: float) -> float | None:
+def _quantile_sorted(
+    values: Sequence[float | Fraction], q: float | Fraction
+) -> float | Fraction | None:
     if not values:
         return None
     position = (len(values) - 1) * q
@@ -160,7 +162,9 @@ def bootstrap_quality(
     Fewer than min_runs scores on either side yields only an observed delta.
     Empirical degeneracy is reported; small cohorts still limit inference.
     Positive custom iteration counts are supported, while production policy
-    fixes 2000. The method ID must change if the sampling algorithm changes.
+    fixes 2000. Scores and parameters use their archived decimal representations
+    for exact means, quantiles and gate comparisons; only output is rounded.
+    The method ID must change if the sampling or arithmetic algorithm changes.
     """
     margin = _number(margin, low=0, high=1)
     alpha = _number(alpha)
@@ -172,12 +176,24 @@ def bootstrap_quality(
     a = sorted(_numbers(baseline, low=0, high=1))
     b = sorted(_numbers(candidate, low=0, high=1))
     result = dict(
-        delta_quality=fmean(b) - fmean(a) if a and b else None,
+        delta_quality=None,
         lower_bound=None,
         upper_bound=None,
         method=QUALITY_METHOD,
         degenerate=None,
         gate="inconclusive",
+    )
+    if not a or not b:
+        return result
+    # Common integer units retain exact decimal scores without performing
+    # rational arithmetic for every sampled run. All deltas share a denominator.
+    scores = [Fraction(str(value)) for value in a + b]
+    scale = math.lcm(*(score.denominator for score in scores))
+    units = [score.numerator * (scale // score.denominator) for score in scores]
+    a_units, b_units = units[: len(a)], units[len(a) :]
+    denominator = scale * len(a) * len(b)
+    result["delta_quality"] = float(
+        Fraction(sum(b_units) * len(a) - sum(a_units) * len(b), denominator)
     )
     if len(a) < min_runs or len(b) < min_runs:
         return result
@@ -185,24 +201,22 @@ def bootstrap_quality(
         QUALITY_METHOD, seed, "candidate"
     )
     distribution = sorted(
-        fmean(rng_b.choices(b, k=len(b))) - fmean(rng_a.choices(a, k=len(a)))
+        sum(rng_b.choices(b_units, k=len(b))) * len(a)
+        - sum(rng_a.choices(a_units, k=len(a))) * len(b)
         for _ in range(iterations)
     )
-    lower = _quantile_sorted(distribution, alpha)
-    upper = _quantile_sorted(distribution, 1 - alpha)
+    alpha = Fraction(str(alpha))
+    lower = Fraction(_quantile_sorted(distribution, alpha), denominator)
+    upper = Fraction(_quantile_sorted(distribution, 1 - alpha), denominator)
     result.update(
-        lower_bound=lower,
-        upper_bound=upper,
+        lower_bound=float(lower),
+        upper_bound=float(upper),
         degenerate=distribution[0] == distribution[-1],
     )
-    # A relative roundoff band preserves decimal boundary equality (.89-.90
-    # versus -.01) without swallowing valid tiny scores or a positive margin.
-    boundary = lambda bound: math.isclose(
-        bound, -margin, rel_tol=8 * math.ulp(1.0), abs_tol=0
-    )
-    if lower > -margin and not boundary(lower):
+    margin = Fraction(str(margin))
+    if lower > -margin:
         result["gate"] = "passed"
-    elif upper < -margin and not boundary(upper):
+    elif upper < -margin:
         result["gate"] = "regressed"
     return result
 

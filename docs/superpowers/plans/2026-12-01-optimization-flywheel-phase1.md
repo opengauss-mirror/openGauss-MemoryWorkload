@@ -308,7 +308,7 @@ tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_
 - 仅增加 flywheel.stats 及统计测试；质量以完整 run 的主分数为重抽单位，alpha/(1-alpha) 为两个单侧界；性能点值使用合并请求分位数，CI 按 run→请求两级重抽。McNemar 为共同 case ID 上的单侧精确二项诊断，不产生质量通过路径。
 - 原语接收匿名 run，按数值内容规范化顺序并保留重复和分组；比较层仍须用两侧 run ID、metric、方法版本与 policy 哈希派生 seed。原语用 SHA-256 分离局部 RNG，确定性保留最多 10000 个耗时，保留选中事件的原始顺序，不能用留存样本数替代完整请求计数。
 - 默认 2000 次重抽；原语允许正整数 iterations 供独立小样本复算，生产比较策略仍固定 2000。空或不足 min_runs 的质量输入仅展示 observed delta、无置信界；空性能 run、任一零分母或不可表示的相对差均使 CI 不可用，不丢弃这些重抽结果。
-- 对常量分位数直接返回原值，同号端点用差值插值、异号用加权插值，避免倒置区间与溢出。质量阈值只在相对机器舍入范围内保守判为 inconclusive，不使用会吞掉合法极小 margin 的绝对误差下限。方法版本与退化标志显式返回/提供；不宣称小重复数等于普遍业务质量保证。
+- 对常量分位数直接返回原值，同号端点用差值插值、异号用加权插值，避免倒置区间与溢出。质量方法 v2 按输入浮点数的最短十进制表示（与 JSON 归档一致）计算精确有理数：用共同整数单位重抽、精确计算均值差和分位数，再与十进制 margin 严格比较，仅在输出数值时转为浮点数。阈值相等为 inconclusive，无模糊容差，不吞掉合法极小 margin 或相邻可表示值的差异。方法版本与退化标志显式返回/提供；不宣称小重复数等于普遍业务质量保证。
 
 
 Task 3 验证：84 项统计测试在本地及 openGauss237 均通过；两种 wheel 安装后各通过 204 项统计/契约测试。Mac Python 3.11 与 ARM Linux Python 3.13 的确定性统计测试向量 SHA-256 相同，远端 288 个 Python 文件与本地一致。另检查 19985 组有限浮点端点的分位数范围；在 openGauss237 以每侧 3 个 run、每 run 10000 个耗时、2000 次重抽计算一次 p95 CI，实际约 28.147 秒（仅为统计计算开销，不是被测系统性能收益）。
@@ -322,3 +322,9 @@ tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi
 ```
 
 以上均为既有 CLI argv NameError；本轮不扩大范围修改。Task 4–10 仍待实现，完整性/coverage/可比性和晋升门槛不由这些纯统计函数判定。相对差在严格性能阈值附近也会有浮点舍入，任务 6 的 gate 比较须对此单独处理。
+
+PR #36 追加检视修复（207044012、207044150）：两项意见均已复现，原 v1 的相对容差无法覆盖均值相减的舍入误差。默认 margin=0.01 下 0.95→0.94 误判 passed、0.96→0.95 误判 regressed；margin=0.0001 下 0.9→0.8999 也误判 passed。现改用上述十进制精确算术，质量方法标识升级为 run-mean-bootstrap-one-sided/v2，替代 v1 的容差判定；方法版本参与 RNG 派生，因此重算须使用对应版本。
+
+新增 8 项回归用例，覆盖三组等值边界、相邻可表示分数与 margin 的双向判定、非恒定 run 均值差；保留已有极小分数和 margin 用例。本地 92 项统计测试通过，两种 wheel 安装后分别通过 212 项统计/契约测试，并能加载校验全部 5 份 Schema。Mac Python 3.11 与 openGauss237 ARM Python 3.13 的统计验证向量 SHA-256 一致，远端全部 318 个受版本控制的 Python 文件与本地一致。
+
+本次 openGauss237 全量回归 1890 通过、3 项失败，失败集合与修复前 769b077 的 1882 通过、3 项失败完全一致，仍为上述 CLI argv NameError，无新增失败。远端日志：/home/fangt/flywheel-pr36-quality-boundary/platform.log。
