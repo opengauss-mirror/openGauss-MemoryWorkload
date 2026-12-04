@@ -17,6 +17,10 @@ from .deployment_docker import DockerClient
 from . import deployment_lifecycle
 from .deployment_lifecycle import status
 from .deployment_store import DeploymentStore
+from .deployment_context import (CONTEXT, build_deployment_context, prepare_run_state,
+                                 probe_run_state, record_execution_evidence, write_declared_policy,
+                                 resolve_model_mode)
+from .flywheel.schema import write_document
 
 
 def _child_url(group_ports: dict[str, dict[str, int]], service_name: str, template) -> str:
@@ -146,8 +150,10 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                         "--memory-backend", memory.skill, "--memory-integration", combo.memory_integration,
                         "--data-path", str((group.source_root / combo.data_path).resolve()),
                         "--run-id", f"{suite_id}-{combo.id}"]
+                if config.hardware_profile:
+                    argv += ["--hardware-profile", config.hardware_profile]
                 sample_limit = (combo.execution.sample_concurrency if combo.memory_integration == "backend_direct"
-                                else len(bindings))
+                                else max(1, len(bindings)))
                 if sample_limit > 1:
                     if profiling_config:
                         raise ValueError("Phase profiling requires sample_concurrency=1")
@@ -172,7 +178,24 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                 record = {"combination": combo.id, "memory_instance": group.memory_instance_id,
                           "run_id": f"{suite_id}-{combo.id}", "status": "pending"}
                 summary["combinations"].append(record)
+                run_dir = cwd / "runs" / record["run_id"]
+                evidence = dict(state_verified=False, state_digest=None, post_state_digest=None,
+                                failure_kind=None, reason=None)
+                record["experiment_evidence"] = evidence
                 try:
+                    execution = dict(sample_concurrency=sample_limit,
+                                     qa_concurrency=int(argv[argv.index("--qa-concurrency") + 1])
+                                     if "--qa-concurrency" in argv else None,
+                                     judge_concurrency=combo.execution.judge_concurrency)
+                    policy = config.experiment.comparison_policy
+                    context = build_deployment_context(state, config, group, combo, execution=execution,
+                        model_mode=resolve_model_mode(group, combo, config.experiment.model_mode), declared_policy=policy)
+                    write_document(run_dir / CONTEXT, context, "deployment-context.schema.json")
+                    if policy is not None:
+                        write_declared_policy(run_dir, policy)
+                    prepared = prepare_run_state(group, combo, state_policy=config.experiment.state_policy,
+                                                 docker=docker, containers=state.containers[group.project_key])
+                    evidence.update(state_digest=prepared["state_digest"])
                     warmup = combo.preparation.warmup
                     if warmup.enabled:
                         results = {}
@@ -180,8 +203,18 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                             target_id = state.containers[group.project_key].get(service_name)
                             if not target_id:
                                 raise ValueError(f"unknown warmup target: {service_name}")
-                            results[service_name] = docker.exec_json(target_id, warmup.command)
-                        record["warmup"] = next(iter(results.values())) if len(results) == 1 else results
+                            docker.exec_json(target_id, warmup.command, timeout_seconds=warmup.timeout_seconds)
+                            results[service_name] = {"completed": True}
+                        record["warmup"] = results
+                    if config.experiment.state_policy != "carry_over":
+                        initial = probe_run_state(group, combo, docker=docker,
+                                                  containers=state.containers[group.project_key])
+                        if initial["state_digest"] != prepared["state_digest"]:
+                            raise ValueError("pre_run_state_changed")
+                        prepared.update(initial)
+                    context["preparation_result"] = prepared
+                    context["protocol"]["state"]["expected_digest"] = prepared["state_digest"]
+                    write_document(run_dir / CONTEXT, context, "deployment-context.schema.json")
                     try:
                         rc = invoke(argv, env=env, cwd=cwd)
                     finally:
@@ -207,6 +240,13 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                             state.restart_counts[cid] = int(inspect.get("RestartCount", 0))
                             state.start_times[cid] = inspect.get("State", {}).get("StartedAt", "")
                             store.write_atomic(state)
+                        if config.experiment.state_policy != "carry_over":
+                            post = probe_run_state(group, combo, docker=docker,
+                                                   containers=state.containers[group.project_key])
+                            evidence["post_state_digest"] = post["state_digest"]
+                            if (config.experiment.state_policy == "read_only_seeded"
+                                    and post["state_digest"] != prepared["state_digest"]):
+                                raise ValueError("read_only_state_changed")
                     if combo.gateway_pool:
                         names = [f"agent_{combo.id.replace('-', '_')}_{n}"
                                  for n in range(1, combo.agent_replicas + 1)]
@@ -231,16 +271,38 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                         }
                     record["status"] = "passed" if rc == 0 else "failed"
                     record["return_code"] = rc
+                    evidence["state_verified"] = config.experiment.state_policy != "carry_over" and rc == 0
+                    if rc:
+                        evidence.update(failure_kind="unknown_failure", reason="native_run_failed")
                     if rc:
                         result_code = 1
                 except KeyboardInterrupt:
                     record["status"] = "interrupted"
                     result_code = 130
+                    evidence.update(state_verified=False, failure_kind="unknown_failure", reason="interrupted")
                     break
                 except Exception as exc:
                     record["status"] = "failed"
                     record["error_type"] = type(exc).__name__
+                    reason = str(exc) if str(exc) in {"state_preparation_failed", "pre_run_state_changed", "read_only_state_changed"} else "deployment_run_failed"
+                    evidence.update(state_verified=False, failure_kind="system_failure", reason=reason)
                     result_code = 1
+                finally:
+                    try:
+                        record_execution_evidence(run_dir, evidence=evidence)
+                        if (run_dir / "reports" / "summary.json").exists():
+                            from .result_analysis import analyze_run
+                            analyze_run(run_dir)
+                    except Exception as exc:
+                        evidence.update(state_verified=False, failure_kind="harness_failure", reason="archive_analysis_failed")
+                        if record["status"] != "interrupted":
+                            record["status"] = "failed"
+                            result_code = 1
+                        record["error_type"] = type(exc).__name__
+                        try:
+                            record_execution_evidence(run_dir, evidence=evidence)
+                        except Exception:
+                            pass  # The suite still preserves this archive failure.
         finally:
             (suite_dir / "suite_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         return result_code

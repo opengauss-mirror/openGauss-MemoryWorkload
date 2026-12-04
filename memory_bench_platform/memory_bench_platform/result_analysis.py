@@ -114,6 +114,11 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
         "analysis_notes": _build_notes(summary, external_result, buckets, _read_ingest_summary(run_dir)),
     }
     evaluation = summary.get("resource_summary", {}).get("evaluation") or {}
+    if (run_dir / "records" / "deployment_context.json").exists():
+        analysis["experiment_evidence"] = run_record.get("environment", {}).get("experiment_evidence") or {
+            "state_verified": None, "state_digest": None, "post_state_digest": None,
+            "failure_kind": None, "reason": "post_run_evidence_pending",
+        }
     degraded = evaluation.get("degraded_qa")
     validity = summary.get("run_validity") or {}
     compact_timed_out = "memory_compact_timeout" in validity.get("reasons", [])

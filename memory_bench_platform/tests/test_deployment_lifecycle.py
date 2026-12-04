@@ -28,10 +28,10 @@ class RecordingDocker:
         return {"NCPU": 8, "MemTotal": 8 * 1024**3}
 
     def inspect_image(self, name):
-        return {"Id": "sha256:" + name}
+        return {"Id": "sha256:" + hashlib.sha256(name.encode()).hexdigest()}
 
     def load_image(self, archive, name):
-        return "sha256:" + name
+        return self.inspect_image(name)["Id"]
 
     def compose_up(self, project, file, env=None):
         compose = yaml.safe_load(Path(file).read_text())
@@ -41,7 +41,7 @@ class RecordingDocker:
             ports = {str(p["target"]) + "/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(20000 + p["target"])}]
                      for p in spec.get("ports", [])}
             self.containers[container_id] = {
-                "Id": container_id, "Image": "sha256:" + spec["image"],
+                "Id": container_id, "Image": self.inspect_image(spec["image"])["Id"],
                 "State": {"Running": True, "Health": {"Status": "healthy"},
                           "StartedAt": "2026-10-10T00:00:00Z"},
                 "NetworkSettings": {"Ports": ports},
@@ -249,7 +249,7 @@ def test_golden_build_pulls_uncached_vector_image_during_compose(tmp_path):
     state = deploy(path, tmp_path, docker)
 
     assert state.ready
-    assert docker.volumes["milvus_locomo_golden"][".memory-bench-golden.json"]["image_id"] == "sha256:example/milvus:1"
+    assert docker.volumes["milvus_locomo_golden"][".memory-bench-golden.json"]["image_id"] == docker.inspect_image("example/milvus:1")["Id"]
 
 
 def test_concurrent_deployments_cannot_publish_same_golden_volume(tmp_path):

@@ -148,7 +148,7 @@ class PreparationStep(StrictModel):
     enabled: bool = False
     target: str | None = None
     command: list[str] | None = None
-    timeout_seconds: int = 300
+    timeout_seconds: int = Field(default=300, gt=0)
     consecutive_successes: int = Field(default=1, ge=1)
 
     @model_validator(mode="after")
@@ -187,6 +187,8 @@ class Preparation(StrictModel):
     seed: PreparationStep = Field(default_factory=PreparationStep)
     readiness: PreparationStep = Field(default_factory=PreparationStep)
     warmup: PreparationStep = Field(default_factory=PreparationStep)
+    reset_before_run: PreparationStep = Field(default_factory=PreparationStep)
+    state_probe: PreparationStep = Field(default_factory=PreparationStep)
     seed_resource_boost: Resources | None = None
     golden_volume: GoldenVolume | None = None
 
@@ -275,13 +277,48 @@ class Combination(StrictModel):
         return self
 
 
+class ModelControl(StrictModel):
+    """JSON pointers into an already rendered service config, never claimed values."""
+    service: Literal["agent", "memory"]
+    config: str
+    provider_class: str
+    model_id: str
+    revision: str
+    settings: str
+
+
 class ExperimentOptions(StrictModel):
     fresh: bool = False
     cleanup_owned_deployment: bool = False
+    state_policy: Literal["reset_each_run", "read_only_seeded", "carry_over"] = "carry_over"
+    optimization_target: list[str] = Field(default_factory=lambda: ["memory"], min_length=1)
+    required_metrics: list[str] = Field(default_factory=list)
+    primary_metrics: list[str] = Field(default_factory=list)
+    comparison_policy: dict | None = None
+    model_mode: Literal["real-model", "replay-zero-delay", "replay-with-delay", "mock-fixed"] | None = None
+    model_controls: dict[str, ModelControl] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def consistent_policy(self):
+        if self.required_metrics or self.primary_metrics:
+            if self.comparison_policy is None:
+                raise ValueError("metric declarations require comparison_policy")
+            self.comparison_policy = self.comparison_policy.copy()
+            for key in ("required_metrics", "primary_metrics"):
+                declared = getattr(self, key)
+                if declared:
+                    if key in self.comparison_policy and self.comparison_policy[key] != declared:
+                        raise ValueError("conflicting metric declarations")
+                    self.comparison_policy[key] = declared
+        if self.comparison_policy is not None:
+            from .flywheel.schema import validate_definition
+            validate_definition(self.comparison_policy, "compare-result.schema.json", "policy")
+        return self
 
 
 class DeploymentConfig(StrictModel):
     experiment: ExperimentOptions = Field(default_factory=ExperimentOptions)
+    hardware_profile: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{0,47}$")
     env_file: Path | None = None
     local_images_only: bool = False
     schema_: Literal["deployment/1"] = Field(alias="schema")
@@ -505,7 +542,8 @@ def _load_deployment(path: Path) -> DeploymentConfig:
             if agent.environment.get("OPENCLAW_TRANSPORT") == "cli":
                 raise ValueError("gateway_pool conflicts with CLI transport")
             if any(step.enabled and step.target == "agent" for step in
-                   (combo.preparation.seed, combo.preparation.readiness, combo.preparation.warmup)):
+                   (combo.preparation.seed, combo.preparation.readiness, combo.preparation.warmup,
+                    combo.preparation.reset_before_run, combo.preparation.state_probe)):
                 raise ValueError("agent preparation bypasses gateway_pool")
         entry = resolve_benchmark_entrypoint(combo.benchmark, combo.entrypoint)
         if entry.entrypoint_kind not in ("case_builder", "scenario_builder"):
@@ -621,7 +659,8 @@ def _load_deployment(path: Path) -> DeploymentConfig:
                 mounts = config.vectors[vector].state_mounts if vector else []
                 if len(mounts) != 1 or mounts[0].host_visible:
                     raise ValueError("Golden volume requires one named vector state mount")
-            steps = (preparation.seed, preparation.readiness, preparation.warmup)
+            steps = (preparation.seed, preparation.readiness, preparation.warmup,
+                     preparation.reset_before_run, preparation.state_probe)
             if preparation.golden_volume:
                 steps += (preparation.golden_volume.finalize,)
             for step in steps:

@@ -10,7 +10,7 @@
 
 **Spec:** [2026-12-01-optimization-flywheel-phase1-design.md](../specs/2026-12-01-optimization-flywheel-phase1-design.md)，以 2026-12-02 修订后的 §5–7 为准。
 
-**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1 的实现与验证记录见 §6；其余任务尚未实现，未进行真实性能测量。
+**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1、Task 2 的实现与验证记录见 §6；Task 3–10 尚未实现，未进行真实性能测量。
 
 ## Global Constraints
 
@@ -28,7 +28,7 @@
 - 五份 schema 对嵌套对象及动态映射值做明确约束，写前校验；不复制业务内容、日志、凭据、endpoint、主机身份或绝对路径，baseline 的 git user.name 为明确例外，不含邮箱。
 - compare.inputs 包含完整不可变快照及原注册表文件；基线更新/原 run 删除后仍可重算。注册表锁内复核 SHA，以唯一临时文件 + os.replace 写入。
 - 保留原模块布局、两份 package 注册和旧 experiment/1 读取兼容；不新增调参、tunables、外部 timing 提取器、多用户提取器、自动确认、自动晋升、CI 或告警。
-- 本次仅修订设计与计划；实施时不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
+- 当前实现范围为 Task 1、Task 2；不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
 
 ## Review Focus
 
@@ -104,11 +104,11 @@
 
 **Interfaces:** `collect_hardware_facts() -> dict`；`hash_dataset(path: Path) -> str`；`build_deployment_context(state: DeploymentState, config: DeploymentConfig, group: DeploymentGroup, combination: Combination, *, execution: dict[str, int], model_mode: str, declared_policy: dict | None) -> dict`；`prepare_run_state(group: DeploymentGroup, combination: Combination, *, state_policy: str, docker: DockerClient, containers: dict[str, str]) -> dict`；`finalize_deployment_context(run_dir: Path, *, execution_protocol: dict) -> dict`。另提供 `record_execution_evidence(run_dir: Path, *, evidence: dict) -> None`，将完成后的状态摘要写入既有 run.json.environment.experiment_evidence。context 写入复用任务 1 write_document。Preparation 增加 reset_before_run/state_probe（PreparationStep）；ExperimentOptions 增加 state_policy（默认 carry_over）、optimization_target（默认 memory）、required_metrics/primary_metrics/comparison_policy、固定模型控制声明；DeploymentConfig 增加 hardware_profile。
 
-- [ ] **Step 1: 写失败测试。** invoke 内 context 已存在且 planned；workflow 前 finalize 为 frozen，题集/评分/模型/资源/采集配置哈希来自实际解析结果，再分析不改写。mock reset/probe 断言 reset → probe → warmup → run → post-probe 顺序；只读模式必须无写操作且两次 digest 一致，reset 失败记录 system_failure，carry_over 不能 state_verified。固定条件改变影响 protocol，允许的 memory 配置变化只改 variant；未知模型控制项不能伪造 verified。覆盖 override 渲染哈希、稳定服务键、硬件缺值、文件/目录数据集哈希、实际有效并发和 --hardware-profile 传递。
-- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_deployment_context.py memory_bench_platform/tests/test_deployment_config.py memory_bench_platform/tests/test_deployment_run.py -q`。
-- [ ] **Step 3: 实现接口。** 父进程预建 records、执行本轮准备并写 declared policy 和状态结果；原生 CLI 在评分 Cases/Steps 和 run_contract 就绪、执行前补齐实际协议，再原子冻结；新run用含时区UTC起止时间，旧naive时间保持未知，不靠当前时区猜测。协议只含固定条件，round/run_id/执行时间放准备结果。probe/reset 仅保存白名单摘要；实际命令输出不入共享文件。运行后 probe 结果写 run.json.environment.experiment_evidence 与 suite，再刷新分析/快照；不改已冻结context。子进程首次分析的最终状态证据缺失时保持未决，不能将其提前标成可晋升。state digest 表示逻辑seed身份，不把可变索引布局当固定数据。现有 preparation 的 seed/readiness 生命周期保持原样。
-- [ ] **Step 4: 验证 green。** 运行同一命令；确认旧 YAML 仍能运行，只降为 carry_over 探索；原有路由、并发、gateway/profiling 和存储预建用例仍通过。
-- [ ] **Step 5: 提交。** 建议 `feat: archive controlled experiment protocols and state preparation`。
+- [x] **Step 1: 写失败测试。** invoke 内 context 已存在且 planned；workflow 前 finalize 为 frozen，题集/评分/模型/资源/采集配置哈希来自实际解析结果，再分析不改写。mock reset/probe 断言 reset → probe → warmup → pre-run probe → run → post-probe 顺序；只读模式必须无写操作且两次 digest 一致，reset 失败记录 system_failure，carry_over 不能 state_verified。固定条件改变影响 protocol，允许的 memory 配置变化只改 variant；未知模型控制项不能伪造 verified。覆盖 override 渲染哈希、稳定服务键、硬件缺值、文件/目录数据集哈希、实际有效并发和 --hardware-profile 传递。
+- [x] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_deployment_context.py memory_bench_platform/tests/test_deployment_config.py memory_bench_platform/tests/test_deployment_run.py -q`。
+- [x] **Step 3: 实现接口。** 父进程预建 records、执行本轮准备并写 declared policy 和状态结果；原生 CLI 在评分 Cases/Steps 和 run_contract 就绪、执行前补齐实际协议，再原子冻结；新run用含时区UTC起止时间，旧naive时间保持未知，不靠当前时区猜测。协议只含固定条件，round/run_id/执行时间放准备结果。probe/reset 仅保存白名单摘要；实际命令输出不入共享文件。运行后 probe 结果写 run.json.environment.experiment_evidence 与 suite，再刷新分析/快照；不改已冻结context。子进程首次分析的最终状态证据缺失时保持未决，不能将其提前标成可晋升。state digest 表示逻辑seed身份，不把可变索引布局当固定数据。现有 preparation 的 seed/readiness 生命周期保持原样。
+- [x] **Step 4: 验证 green。** 运行同一命令；确认旧 YAML 仍能运行，只降为 carry_over 探索；原有路由、并发、gateway/profiling 和存储预建用例仍通过。
+- [x] **Step 5: 提交。** 建议 `feat: archive controlled experiment protocols and state preparation`。
 
 ### Task 3：实现非劣效与性能统计原语
 
@@ -277,3 +277,28 @@ tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_
 - 两种 wheel 分别安装后均通过 113 项测试；全量平台回归为 1668 通过、11 项既有失败，与上列失败集合一致，无新增失败。
 
 追加检视修复（2026-12-03）：current/history 的 confirmed_improvement 记录进一步要求 compare.strength=replicated。两处 indicative/moderate 共 4 个负例先复现失败后修复，replicated 正例保持通过；契约测试和两种 wheel 安装后测试均为 119 项通过。全量回归 1674 通过、11 项既有失败，与前述集合一致。
+
+
+### Task 2 实现与验证（2026-12-03）
+
+已接入逐轮 reset/probe、planned → frozen 的原生协议归档、父进程最终状态证据及离线分析刷新；使用含时区的 UTC 起止时间。硬件、当前组合的镜像、实际渲染配置、题集、评分模型/模板、有效并发和测量设置均可追溯。使用方法见 [部署配置说明](../../deployment-yaml.md#逐轮状态准备与协议归档)。
+
+- 模型控制声明为渲染配置中的 JSON pointer；私密或未知标识、缺少 revision/settings 时不伪造 verified。未实现的 benchmark 聚合契约保持 unknown/null，总 controls_status 为 unverified；指标快照、统计、对比和晋升继续留在后续任务。
+- 旧 YAML 保持 carry_over；Mock 模式从实际拓扑确定，声明不一致时拒绝。只读模式拒绝可能写入的 workflow，并要求前后逻辑 seed digest 相同。准备失败或不完整归档不会中断后续组合；experiment 对 planned-only 子归档记录 analyze unavailable。
+- 独立审查的八项回归用例先失败后修复，覆盖模型隐私/缺值、共享 Mock 路由、Mock 模式、插件随机 token 与 memory 渲染配置摘要、评分题集、空归档和 suite 继续执行；另补充存储拓扑与固定 Agent 镜像约束。OpenClaw token 从固定摘要移除，memory 插件配置归入 memory 变体，模型设置仍作为固定控制归档。
+- openGauss237 使用 `/home/fangt/flywheel-task2-20261203/` 隔离目录及 venv；未修改版本 b8efda9 的全量基线为 1682 通过、3 项既有 multi-user CLI argv NameError 失败。测试使用临时无网络 ARM64 Docker 容器验证真实 reset/probe，结束后清理，不修改现有部署。
+
+- 最终版本在 openGauss237 的全量回归为 **1721 通过、3 项既有失败**；三项失败与 b8efda9 基线一致，均为 `tests/test_multi_user_replay.py` 中已存在的 CLI `argv` NameError，没有新增失败。日志：`/home/fangt/flywheel-task2-20261203/task2-platform-final.log`。本地与远端 280 个 Python 文件的 SHA-256 一致。
+- 最终本地针对性测试 **203 通过、1 项 Docker 环境跳过**；该 Docker 用例已在 openGauss237 的专项及全量回归中实际通过。两种安装入口重建 wheel 后均可导入 deployment_context，并分别通过 **120 项**离线契约测试。
+
+
+### PR #35 检视修复
+
+针对 aea958a 的三项意见均经复现确认需要处理：补入模型代理的实际服务与镜像，并防止其被 memory 优化目标过滤；预热后启动子运行前再校验逻辑 seed，失败时保持 planned 且不启动 workflow；固定协议摘要加入运行器解析后的 HTTP/CLI 传输方式，包含 trace 注入、样本和 Gateway 覆盖，避免复制端点或凭据。
+
+新增回归用例先复现后修复。最终本地专项测试 325 通过、1 项 Docker 环境跳过；openGauss237 全量回归 1796 通过、3 项既有 CLI argv NameError 失败，失败集合与基线一致，无新增失败。远端 286 个 Python 文件与本地校验一致，包含真实 Docker reset/probe 用例。两种安装入口构建的 wheel 均通过 120 项契约测试，并验证了安装包中的传输解析与 trace 覆盖。
+
+
+追加检视修复：针对 202730e 的意见 206887406，已复现只变更 LLM/Embedding 上游时固定协议摘要相同的问题。将实际代理服务构造出的 PROXY_CONFIG 解析为规范化 JSON 后仅归档 SHA-256，逻辑键为 memory_token_proxy/upstream.json；该摘要与代理镜像一样不受 memory 优化目标过滤。回归用例分别切换两类上游，核对摘要与部署容器环境中的有效配置一致，并断言归档不含地址原文。
+
+本轮验证：本地相关测试 289 通过、1 项 Docker 环境跳过；openGauss237 全量回归 1798 通过、3 项既有 CLI argv NameError 失败，失败集合与 202730e 一致，无新增失败。两种 wheel 安装后分别通过 120 项契约测试及新增的 2 项上游配置回归；远端 286 个 Python 文件校验与本地一致。

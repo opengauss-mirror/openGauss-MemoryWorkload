@@ -93,11 +93,14 @@ def run_experiment(config_path: Path, profiling_path: Path | None, cwd: Path, do
             raise RuntimeError("suite has no combinations")
         for combination in combinations:
             child = cwd / "runs" / combination["run_id"]
-            if child.is_dir():
+            if all((child / name).is_file() for name in
+                   ("run.json", "reports/summary.json", "reports/case_results.json")):
                 analyze_run(child)
                 record("analyze", "completed", run_id=combination["run_id"])
             elif combination.get("status") == "passed":
                 raise RuntimeError("completed combination has no run archive")
+            else:
+                record("analyze", "unavailable", run_id=combination["run_id"], reason="incomplete_run_archive")
         payload["status"] = ("completed" if rc == 0 and all(
             item.get("status") == "passed" for item in combinations) else "failed")
     except BaseException as exc:

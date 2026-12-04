@@ -13,6 +13,55 @@ experiment:
   cleanup_owned_deployment: true  # 成功/失败均清理本命令创建的部署，保留报告
 ```
 
+## 逐轮状态准备与协议归档
+
+`run --deployment` 和 `experiment` 会在每个原生子运行的 `records/deployment_context.json` 中先归档 planned 上下文。原生 CLI 解析实际 Cases、Steps、评分配置和并发后，在执行前原子冻结为 frozen；之后的分析不会改写它。完成后的状态证据写入 `run.json.environment.experiment_evidence`、suite 摘要和分析 JSON。父进程尚未完成检查时，分析中的 `state_verified` 为 null。
+
+旧 YAML 默认 `experiment.state_policy: carry_over`，可继续探索，但不作为状态已验证的受控实验。需要逐轮重置时，在组合或共享记忆实例的 `preparation` 中声明命令：
+
+```yaml
+hardware_profile: arm-server-a
+experiment:
+  state_policy: reset_each_run
+  optimization_target: [memory]
+shared_memory_instances:
+  memory-common:
+    memory: your-memory
+    preparation:
+      reset_before_run:
+        enabled: true
+        target: memory
+        command: [python3, /app/reset_logical_seed.py]
+      state_probe:
+        enabled: true
+        target: memory
+        command: [python3, /app/probe_logical_seed.py]
+```
+
+两个命令都必须成功退出并输出 `{"ok": true, "state_digest": "<64位小写SHA-256>"}`；reset 的 digest 必须与随后 probe 一致。digest 表示逻辑 seed 身份，不能使用随写入变化的索引或缓存目录摘要。平台依次执行 reset、probe、原有 warmup、运行前 probe、workflow、post-probe；运行前 probe 必须证明 warmup 未改变逻辑 seed，否则以 pre_run_state_changed 拒绝启动子运行。通过后才发布待冻结的初始状态摘要。归档中只保留白名单摘要，不保存命令输出。`read_only_seeded` 跳过 reset，要求 workflow 只含显式只读 memory 操作或 wait，且前后 digest 相同；Agent、bash、插件及写操作不能证明只读，会在执行前拒绝。准备、probe 或状态校验失败记为 system_failure；部署时原有 seed/readiness 生命周期不变。组合声明了一组逐轮命令时使用该组，否则继承共享实例的命令；共享命令的 mock 目标始终是共享 Mock。
+
+`model_mode` 根据实际 Mock 拓扑确定：存在组合或共享 Mock 时为 `mock-fixed`，否则为 `real-model`。可选的 `experiment.model_mode` 只用于核对声明；当前部署入口不能通过它启用 replay。实际 trace 模式与归档声明不一致时拒绝冻结。
+
+`experiment.comparison_policy` 使用飞轮 policy 契约，包含完整门槛及 required_metrics/primary_metrics。也可在 experiment 同级声明这两个指标列表，平台合入 policy；重复声明有冲突时拒绝加载。policy 归档在 `records/declared_policy.json`，其哈希进入上下文。
+
+固定模型信息可通过 `experiment.model_controls` 指向已经渲染部署的配置，不接受直接填写的 verified 结论。例如配置 `runtime.json` 的字段为 `llm.provider/model/revision`：
+
+```yaml
+experiment:
+  model_controls:
+    llm:
+      service: agent
+      config: runtime
+      provider_class: /llm/provider
+      model_id: /llm/model
+      revision: /llm/revision
+      settings: /llm
+```
+
+模型标识只接受安全的逻辑名称和已知语义字段；缺少配置、非空 settings 或 revision 时保持 unverified。service 可为 agent/memory，config 为渲染配置的逻辑名称（无扩展名），支持 `memos/config`。OpenClaw 的生成 token 不进入固定配置摘要，所选 memory 插件配置及其渲染的 memory 配置单独记在 memory 键下；模型控制摘要仍属于固定协议。硬件缺值保留 null；配置、模型 settings、数据集和评分内容仅保存哈希，不复制凭据、endpoint 或主机身份。当前组合使用的模型代理镜像及其有效 PROXY_CONFIG 的规范化 JSON 摘要也进入归档，并始终作为固定采集条件；切换代理镜像或 LLM/Embedding 上游会改变固定协议摘要。代理配置仅保存摘要，不保存上游地址原文。OpenClaw 的实际 HTTP/CLI 传输方式复用运行器解析规则，包含 trace 注入及样本/Gateway 环境覆盖，同样进入固定摘要；不归档端点地址或环境原文。
+
+本阶段尚未提供 benchmark 聚合适配及晋升判定，quality capability/aggregation 和总 controls_status 保持 unknown/null/unverified。归档完成不代表已满足晋升条件，也不代表完成真实性能测量。
+
 ## 配置 QA 和 Judge 并发
 
 在 `deployment.yaml` 中找到要运行的 `combinations` 条目，在 `memory_integration` 同级添加 `execution`。例如：
