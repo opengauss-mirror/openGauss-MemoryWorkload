@@ -104,7 +104,7 @@
 
 **Interfaces:** `collect_hardware_facts() -> dict`；`hash_dataset(path: Path) -> str`；`build_deployment_context(state: DeploymentState, config: DeploymentConfig, group: DeploymentGroup, combination: Combination, *, execution: dict[str, int], model_mode: str, declared_policy: dict | None) -> dict`；`prepare_run_state(group: DeploymentGroup, combination: Combination, *, state_policy: str, docker: DockerClient, containers: dict[str, str]) -> dict`；`finalize_deployment_context(run_dir: Path, *, execution_protocol: dict) -> dict`。另提供 `record_execution_evidence(run_dir: Path, *, evidence: dict) -> None`，将完成后的状态摘要写入既有 run.json.environment.experiment_evidence。context 写入复用任务 1 write_document。Preparation 增加 reset_before_run/state_probe（PreparationStep）；ExperimentOptions 增加 state_policy（默认 carry_over）、optimization_target（默认 memory）、required_metrics/primary_metrics/comparison_policy、固定模型控制声明；DeploymentConfig 增加 hardware_profile。
 
-- [x] **Step 1: 写失败测试。** invoke 内 context 已存在且 planned；workflow 前 finalize 为 frozen，题集/评分/模型/资源/采集配置哈希来自实际解析结果，再分析不改写。mock reset/probe 断言 reset → probe → warmup → run → post-probe 顺序；只读模式必须无写操作且两次 digest 一致，reset 失败记录 system_failure，carry_over 不能 state_verified。固定条件改变影响 protocol，允许的 memory 配置变化只改 variant；未知模型控制项不能伪造 verified。覆盖 override 渲染哈希、稳定服务键、硬件缺值、文件/目录数据集哈希、实际有效并发和 --hardware-profile 传递。
+- [x] **Step 1: 写失败测试。** invoke 内 context 已存在且 planned；workflow 前 finalize 为 frozen，题集/评分/模型/资源/采集配置哈希来自实际解析结果，再分析不改写。mock reset/probe 断言 reset → probe → warmup → pre-run probe → run → post-probe 顺序；只读模式必须无写操作且两次 digest 一致，reset 失败记录 system_failure，carry_over 不能 state_verified。固定条件改变影响 protocol，允许的 memory 配置变化只改 variant；未知模型控制项不能伪造 verified。覆盖 override 渲染哈希、稳定服务键、硬件缺值、文件/目录数据集哈希、实际有效并发和 --hardware-profile 传递。
 - [x] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_deployment_context.py memory_bench_platform/tests/test_deployment_config.py memory_bench_platform/tests/test_deployment_run.py -q`。
 - [x] **Step 3: 实现接口。** 父进程预建 records、执行本轮准备并写 declared policy 和状态结果；原生 CLI 在评分 Cases/Steps 和 run_contract 就绪、执行前补齐实际协议，再原子冻结；新run用含时区UTC起止时间，旧naive时间保持未知，不靠当前时区猜测。协议只含固定条件，round/run_id/执行时间放准备结果。probe/reset 仅保存白名单摘要；实际命令输出不入共享文件。运行后 probe 结果写 run.json.environment.experiment_evidence 与 suite，再刷新分析/快照；不改已冻结context。子进程首次分析的最终状态证据缺失时保持未决，不能将其提前标成可晋升。state digest 表示逻辑seed身份，不把可变索引布局当固定数据。现有 preparation 的 seed/readiness 生命周期保持原样。
 - [x] **Step 4: 验证 green。** 运行同一命令；确认旧 YAML 仍能运行，只降为 carry_over 探索；原有路由、并发、gateway/profiling 和存储预建用例仍通过。
@@ -290,3 +290,10 @@ tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_
 
 - 最终版本在 openGauss237 的全量回归为 **1721 通过、3 项既有失败**；三项失败与 b8efda9 基线一致，均为 `tests/test_multi_user_replay.py` 中已存在的 CLI `argv` NameError，没有新增失败。日志：`/home/fangt/flywheel-task2-20261203/task2-platform-final.log`。本地与远端 280 个 Python 文件的 SHA-256 一致。
 - 最终本地针对性测试 **203 通过、1 项 Docker 环境跳过**；该 Docker 用例已在 openGauss237 的专项及全量回归中实际通过。两种安装入口重建 wheel 后均可导入 deployment_context，并分别通过 **120 项**离线契约测试。
+
+
+### PR #35 检视修复
+
+针对 aea958a 的三项意见均经复现确认需要处理：补入模型代理的实际服务与镜像，并防止其被 memory 优化目标过滤；预热后启动子运行前再校验逻辑 seed，失败时保持 planned 且不启动 workflow；固定协议摘要加入运行器解析后的 HTTP/CLI 传输方式，包含 trace 注入、样本和 Gateway 覆盖，避免复制端点或凭据。
+
+新增回归用例先复现后修复。最终本地专项测试 325 通过、1 项 Docker 环境跳过；openGauss237 全量回归 1796 通过、3 项既有 CLI argv NameError 失败，失败集合与基线一致，无新增失败。远端 286 个 Python 文件与本地校验一致，包含真实 Docker reset/probe 用例。两种安装入口构建的 wheel 均通过 120 项契约测试，并验证了安装包中的传输解析与 trace 覆盖。

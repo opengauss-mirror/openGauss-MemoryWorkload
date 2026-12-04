@@ -38,7 +38,7 @@ shared_memory_instances:
         command: [python3, /app/probe_logical_seed.py]
 ```
 
-两个命令都必须成功退出并输出 `{"ok": true, "state_digest": "<64位小写SHA-256>"}`；reset 的 digest 必须与随后 probe 一致。digest 表示逻辑 seed 身份，不能使用随写入变化的索引或缓存目录摘要。平台依次执行 reset、probe、原有 warmup、workflow、post-probe，归档中只保留白名单摘要，不保存命令输出。`read_only_seeded` 跳过 reset，要求 workflow 只含显式只读 memory 操作或 wait，且前后 digest 相同；Agent、bash、插件及写操作不能证明只读，会在执行前拒绝。准备、probe 或状态校验失败记为 system_failure；部署时原有 seed/readiness 生命周期不变。组合声明了一组逐轮命令时使用该组，否则继承共享实例的命令；共享命令的 mock 目标始终是共享 Mock。
+两个命令都必须成功退出并输出 `{"ok": true, "state_digest": "<64位小写SHA-256>"}`；reset 的 digest 必须与随后 probe 一致。digest 表示逻辑 seed 身份，不能使用随写入变化的索引或缓存目录摘要。平台依次执行 reset、probe、原有 warmup、运行前 probe、workflow、post-probe；运行前 probe 必须证明 warmup 未改变逻辑 seed，否则以 pre_run_state_changed 拒绝启动子运行。通过后才发布待冻结的初始状态摘要。归档中只保留白名单摘要，不保存命令输出。`read_only_seeded` 跳过 reset，要求 workflow 只含显式只读 memory 操作或 wait，且前后 digest 相同；Agent、bash、插件及写操作不能证明只读，会在执行前拒绝。准备、probe 或状态校验失败记为 system_failure；部署时原有 seed/readiness 生命周期不变。组合声明了一组逐轮命令时使用该组，否则继承共享实例的命令；共享命令的 mock 目标始终是共享 Mock。
 
 `model_mode` 根据实际 Mock 拓扑确定：存在组合或共享 Mock 时为 `mock-fixed`，否则为 `real-model`。可选的 `experiment.model_mode` 只用于核对声明；当前部署入口不能通过它启用 replay。实际 trace 模式与归档声明不一致时拒绝冻结。
 
@@ -58,7 +58,7 @@ experiment:
       settings: /llm
 ```
 
-模型标识只接受安全的逻辑名称和已知语义字段；缺少配置、非空 settings 或 revision 时保持 unverified。service 可为 agent/memory，config 为渲染配置的逻辑名称（无扩展名），支持 `memos/config`。OpenClaw 的生成 token 不进入固定配置摘要，所选 memory 插件配置及其渲染的 memory 配置单独记在 memory 键下；模型控制摘要仍属于固定协议。硬件缺值保留 null；配置、模型 settings、数据集和评分内容仅保存哈希，不复制凭据、endpoint 或主机身份。
+模型标识只接受安全的逻辑名称和已知语义字段；缺少配置、非空 settings 或 revision 时保持 unverified。service 可为 agent/memory，config 为渲染配置的逻辑名称（无扩展名），支持 `memos/config`。OpenClaw 的生成 token 不进入固定配置摘要，所选 memory 插件配置及其渲染的 memory 配置单独记在 memory 键下；模型控制摘要仍属于固定协议。硬件缺值保留 null；配置、模型 settings、数据集和评分内容仅保存哈希，不复制凭据、endpoint 或主机身份。当前组合使用的模型代理镜像也进入归档，并始终作为固定采集条件；切换代理镜像会改变固定协议摘要。OpenClaw 的实际 HTTP/CLI 传输方式复用运行器解析规则，包含 trace 注入及样本/Gateway 环境覆盖，同样进入固定摘要；不归档端点地址或环境原文。
 
 本阶段尚未提供 benchmark 聚合适配及晋升判定，quality capability/aggregation 和总 controls_status 保持 unknown/null/unverified。归档完成不代表已满足晋升条件，也不代表完成真实性能测量。
 

@@ -1607,13 +1607,22 @@ def _main(args, parser) -> None:
         storage.write_run_record(run_dir, run_record)
         storage.write_json_record(run_dir, "records/execution_spec.json", cases_payload["execution_spec"])
         storage.write_json_record(run_dir, "records/composed_run_plan.json", cases_payload)
+        sample_environments = (json.loads(args.sample_runtime_config.read_text())
+                               if args.sample_runtime_config else {})
+        gateways = json.loads(os.environ.get("MEMORY_BENCH_DEPLOYED_SAMPLE_GATEWAYS", "[]"))
+        client_environments = gateways or None
+        if sample_environments:
+            client_environments = [sample_environments.get(
+                case.source_metadata.get("sample_id") or case.reference.get("sample_id"), {}
+            ) for case in cases]
         from .deployment_context import CONTEXT, finalize_deployment_context, native_execution_protocol
         if (run_dir / CONTEXT).exists():
             context = json.loads((run_dir / CONTEXT).read_text())
             protocol = native_execution_protocol(context, cases=cases, steps=steps,
                 execution=execution_spec, run_contract=run_contract, entrypoint=entrypoint.entrypoint_id,
                 profiling=profiling_config.model_dump(mode="json") if profiling_config else None,
-                trace=trace_config.model_dump(mode="json") if trace_config else None)
+                trace=trace_config.model_dump(mode="json") if trace_config else None,
+                client_environments=client_environments)
             finalize_deployment_context(run_dir, execution_protocol=protocol)
             run_record.config["model_mode"] = context["model_mode"]
             storage.write_run_record(run_dir, run_record)
@@ -1639,11 +1648,9 @@ def _main(args, parser) -> None:
         memory_plugin_id=str(run_contract["selection"].get("memory_plugin_id") or "") or None,
         run_contract=run_contract,
         version_selection=run_record.version_selection,
-        sample_environments=(json.loads(args.sample_runtime_config.read_text())
-                             if args.sample_runtime_config else {}),
+        sample_environments=sample_environments,
     )
 
-    gateways = json.loads(os.environ.get("MEMORY_BENCH_DEPLOYED_SAMPLE_GATEWAYS", "[]"))
     if gateways and (runtime_context.sample_environments or execution_spec.sample_concurrency < 2
                      or runtime_context.memory_plugin_id not in MANAGED_GATEWAYS):
         raise ValueError("Managed sample Gateways require a supported parallel plugin run")

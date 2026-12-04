@@ -195,10 +195,7 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                         write_declared_policy(run_dir, policy)
                     prepared = prepare_run_state(group, combo, state_policy=config.experiment.state_policy,
                                                  docker=docker, containers=state.containers[group.project_key])
-                    context["preparation_result"] = prepared
-                    context["protocol"]["state"]["expected_digest"] = prepared["state_digest"]
                     evidence.update(state_digest=prepared["state_digest"])
-                    write_document(run_dir / CONTEXT, context, "deployment-context.schema.json")
                     warmup = combo.preparation.warmup
                     if warmup.enabled:
                         results = {}
@@ -209,6 +206,15 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                             docker.exec_json(target_id, warmup.command, timeout_seconds=warmup.timeout_seconds)
                             results[service_name] = {"completed": True}
                         record["warmup"] = results
+                    if config.experiment.state_policy != "carry_over":
+                        initial = probe_run_state(group, combo, docker=docker,
+                                                  containers=state.containers[group.project_key])
+                        if initial["state_digest"] != prepared["state_digest"]:
+                            raise ValueError("pre_run_state_changed")
+                        prepared.update(initial)
+                    context["preparation_result"] = prepared
+                    context["protocol"]["state"]["expected_digest"] = prepared["state_digest"]
+                    write_document(run_dir / CONTEXT, context, "deployment-context.schema.json")
                     try:
                         rc = invoke(argv, env=env, cwd=cwd)
                     finally:
@@ -278,7 +284,7 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                 except Exception as exc:
                     record["status"] = "failed"
                     record["error_type"] = type(exc).__name__
-                    reason = str(exc) if str(exc) in {"state_preparation_failed", "read_only_state_changed"} else "deployment_run_failed"
+                    reason = str(exc) if str(exc) in {"state_preparation_failed", "pre_run_state_changed", "read_only_state_changed"} else "deployment_run_failed"
                     evidence.update(state_verified=False, failure_kind="system_failure", reason=reason)
                     result_code = 1
                 finally:

@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import re
+import runpy
 import subprocess
 import tempfile
 import time
@@ -16,6 +17,7 @@ from pathlib import Path
 import yaml
 
 from .deployment_config import _pointer_value
+from .deployment_compose import TOKEN_PROXY_SERVICE, model_proxy_service
 from .flywheel.schema import (
     canonical_json,
     sha256_json,
@@ -117,6 +119,8 @@ def _services(group, combo):
         result["gateway_pool_" + combo.id.replace("-", "_")] = group.gateway_pools[
             combo.id
         ]
+    if proxy := model_proxy_service(group):
+        result[TOKEN_PROXY_SERVICE] = proxy
     return result
 
 
@@ -484,8 +488,25 @@ def _measurement_controls(profiling, trace):
     return {"profiling": profiling, "trace": trace}
 
 
+def _agent_transports(run_contract, environments, trace=None):
+    if run_contract["selection"].get("agent_id") != "openclaw":
+        return None
+    resolve_transport = runpy.run_path(
+        str(SKILLS_ROOT / "agents" / "openclaw" / "scripts" / "run_task.py")
+    )["resolve_transport"]
+    environment = dict(os.environ)
+    # Trace activation supplies these endpoints before sample bindings are applied.
+    for channel in (trace or {}).get("channels", {}):
+        dependency = run_contract.get("model_dependencies", {}).get(channel, {})
+        name = dependency.get("base_url_env")
+        if name in {"OPENCLAW_GATEWAY_URL", "OPENCLAW_GATEWAY_BASE_URL"}:
+            environment[name] = "trace-binding"
+    return [resolve_transport({**environment, **env}) for env in environments or [{}]]
+
+
 def native_execution_protocol(
-    context, *, cases, steps, execution, run_contract, entrypoint, profiling, trace
+    context, *, cases, steps, execution, run_contract, entrypoint, profiling, trace,
+    client_environments=None,
 ):
     if trace and trace.get("mode") in (
         "mock-fixed",
@@ -589,7 +610,8 @@ def native_execution_protocol(
     fixed_images = {
         key: digest
         for key, digest in context["image_ids"].items()
-        if not any(key == target or key.startswith(target + "_") for target in targets)
+        if key == TOKEN_PROXY_SERVICE
+        or not any(key == target or key.startswith(target + "_") for target in targets)
     }
     measurement["configuration_sha256"] = sha256_json(
         _measurement_controls(profiling, trace)
@@ -597,6 +619,7 @@ def native_execution_protocol(
             "fixed_configs": fixed_configs,
             "fixed_images": fixed_images,
             "execution": execution.model_dump(mode="json"),
+            "agent_transports": _agent_transports(run_contract, client_environments, trace),
         }
     )
     measurement["retry_sha256"] = sha256_json(

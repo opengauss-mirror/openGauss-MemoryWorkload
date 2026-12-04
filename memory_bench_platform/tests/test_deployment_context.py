@@ -747,3 +747,91 @@ def test_declared_storage_topology_and_fixed_agent_image_are_retained(tmp_path):
     changed = copy.deepcopy(context)
     changed["image_ids"]["memory"] = "sha256:" + "f" * 64
     assert native_protocol(changed) == protocol
+
+
+def test_model_proxy_image_is_archived_and_remains_fixed(tmp_path, monkeypatch):
+    from memory_bench_platform.deployment_compose import TOKEN_PROXY_SERVICE
+
+    path, raw = fixture_config(tmp_path)
+    raw['memories']['mem0']['model_proxy'] = {
+        'image': {'name': 'example/proxy:1'},
+        'llm_base_url': 'http://model.invalid/v1',
+        'llm_environment': 'LLM_BASE_URL',
+    }
+    raw['memories']['mem0']['environment_from'] = {'LLM_BASE_URL': 'TEST_LLM_BASE_URL'}
+    monkeypatch.setenv('TEST_LLM_BASE_URL', 'http://model.invalid/v1')
+    path.write_text(yaml.safe_dump(raw))
+    docker = RecordingDocker()
+    state = deploy(path, tmp_path, docker)
+    config = load_deployment(path)
+    group = resolve_groups(config)[0]
+    context = build_deployment_context(state, config, group, group.combinations[0],
+        execution={'sample_concurrency': 1, 'qa_concurrency': 1, 'judge_concurrency': 1},
+        model_mode='real-model', declared_policy=None)
+    proxy_id = state.containers[group.project_key][TOKEN_PROXY_SERVICE]
+    assert context['image_ids'][TOKEN_PROXY_SERVICE] == state.image_ids[proxy_id]
+    assert set(context['image_ids']) == {'agent_claw_common', 'memory', TOKEN_PROXY_SERVICE}
+    protocol = native_protocol(context)
+    changed = copy.deepcopy(context)
+    changed['image_ids'][TOKEN_PROXY_SERVICE] = 'sha256:' + 'f' * 64
+    assert native_protocol(changed) != protocol
+
+
+def test_fixed_protocol_uses_resolved_openclaw_transport(tmp_path, monkeypatch):
+    context, *_ = context_fixture(tmp_path)
+    contract = {'selection': {'benchmark_id': 'locomo', 'agent_id': 'openclaw'}}
+    monkeypatch.delenv('OPENCLAW_GATEWAY_BASE_URL', raising=False)
+    monkeypatch.setenv('OPENCLAW_GATEWAY_URL', 'http://private.invalid:1234')
+    monkeypatch.setenv('OPENCLAW_TRANSPORT', 'http')
+    http = native_protocol(context, run_contract=contract)
+    monkeypatch.setenv('OPENCLAW_TRANSPORT', 'cli')
+    cli = native_protocol(context, run_contract=contract)
+    assert http['measurement']['configuration_sha256'] != cli['measurement']['configuration_sha256']
+    monkeypatch.setenv('OPENCLAW_TRANSPORT', ' HTTP ')
+    monkeypatch.setenv('OPENCLAW_GATEWAY_URL', 'http://another.invalid:5678')
+    assert native_protocol(context, run_contract=contract) == http
+    monkeypatch.delenv('OPENCLAW_TRANSPORT')
+    assert native_protocol(context, run_contract=contract) == http
+    monkeypatch.delenv('OPENCLAW_GATEWAY_URL')
+    assert native_protocol(context, run_contract=contract) == cli
+    assert 'private.invalid' not in json.dumps(http)
+
+
+def test_transport_fingerprint_uses_sample_overrides_without_exporting_them(tmp_path, monkeypatch):
+    context, *_ = context_fixture(tmp_path)
+    contract = {'selection': {'benchmark_id': 'locomo', 'agent_id': 'openclaw'}}
+    monkeypatch.setenv('OPENCLAW_TRANSPORT', 'cli')
+    cli = native_protocol(context, run_contract=contract)
+    http = native_protocol(context, run_contract=contract, client_environments=[
+        {'OPENCLAW_TRANSPORT': 'http', 'OPENCLAW_GATEWAY_URL': 'http://private.invalid', 'API_KEY': 'never-export'}])
+    assert http != cli
+    assert native_protocol(context, run_contract=contract, client_environments=[
+        {'OPENCLAW_TRANSPORT': ' HTTP '}]) == http
+    assert 'never-export' not in json.dumps(http)
+    assert __import__('os').environ['OPENCLAW_TRANSPORT'] == 'cli'
+
+
+def test_transport_fingerprint_preserves_execution_binding_order(tmp_path, monkeypatch):
+    context, *_ = context_fixture(tmp_path)
+    contract = {'selection': {'benchmark_id': 'locomo', 'agent_id': 'openclaw'}}
+    first = native_protocol(context, run_contract=contract, client_environments=[
+        {'OPENCLAW_TRANSPORT': 'http'}, {'OPENCLAW_TRANSPORT': 'cli'}])
+    swapped = native_protocol(context, run_contract=contract, client_environments=[
+        {'OPENCLAW_TRANSPORT': 'cli'}, {'OPENCLAW_TRANSPORT': 'http'}])
+    assert first != swapped
+
+
+def test_transport_fingerprint_resolves_trace_gateway_before_sample_overrides(tmp_path, monkeypatch):
+    context, *_ = context_fixture(tmp_path)
+    contract = {'selection': {'benchmark_id': 'locomo', 'agent_id': 'openclaw'},
+        'model_dependencies': {'agent_chat': {'base_url_env': 'OPENCLAW_GATEWAY_URL'}}}
+    trace = {'mode': 'capture', 'channels': {'agent_chat': {'protocol': 'openai-responses'}}}
+    for key in ('OPENCLAW_TRANSPORT', 'OPENCLAW_GATEWAY_URL', 'OPENCLAW_GATEWAY_BASE_URL'):
+        monkeypatch.delenv(key, raising=False)
+    http = native_protocol(context, run_contract=contract, trace=trace)
+    monkeypatch.setenv('OPENCLAW_TRANSPORT', 'cli')
+    cli = native_protocol(context, run_contract=contract, trace=trace)
+    assert http != cli
+    monkeypatch.delenv('OPENCLAW_TRANSPORT')
+    assert native_protocol(context, run_contract=contract, trace=trace,
+        client_environments=[{'OPENCLAW_TRANSPORT': 'cli'}]) == cli

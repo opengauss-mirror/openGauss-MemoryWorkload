@@ -232,9 +232,9 @@ def test_experiment_state_order_and_final_evidence(tmp_path, monkeypatch, policy
     if failed:
         assert evidence['failure_kind']=='system_failure'; assert 'run' not in events
     elif policy=='reset_each_run':
-        assert events==['reset_before_run','state_probe','warmup','run','state_probe']
+        assert events==['reset_before_run','state_probe','warmup','state_probe','run','state_probe']
     elif policy=='read_only_seeded':
-        assert events==['state_probe','warmup','run','state_probe']
+        assert events==['state_probe','warmup','state_probe','run','state_probe']
     else:
         assert events==['warmup','run']
     if not failed: assert len(analyzed)==1
@@ -278,3 +278,47 @@ def test_owned_proxy_audit_uses_memory_mount_and_respects_explicit_source(tmp_pa
         options = explicit.copy()
         _configure_memory_usage(options, memory, None, group, tmp_path)
         assert options == explicit
+
+
+@pytest.mark.parametrize('policy', ['reset_each_run', 'read_only_seeded'])
+@pytest.mark.parametrize('probe_failure', [False, True])
+def test_state_is_checked_after_warmup_before_invoking_child(tmp_path, policy, probe_failure):
+    path, raw = fixture_config(tmp_path)
+    raw['experiment'] = {'state_policy': policy}
+    raw['shared_memory_instances']['mem0-common']['preparation'] = {
+        name: {'enabled': True, 'target': 'memory', 'command': [name]}
+        for name in ('reset_before_run', 'state_probe')
+    }
+    raw['combinations'][0]['preparation'] = {
+        'warmup': {'enabled': True, 'target': 'memory', 'command': ['warmup']}}
+    path.write_text(yaml.safe_dump(raw))
+    events = []
+
+    class Docker(RecordingDocker):
+        def exec_json(self, container, command, **kwargs):
+            if command[0] in ('reset_before_run', 'state_probe', 'warmup'):
+                events.append(command[0])
+                if command == ['state_probe'] and 'warmup' in events:
+                    if probe_failure:
+                        return {'ok': False, 'secret': 'private'}
+                    return {'ok': True, 'state_digest': 'b' * 64}
+                return {'ok': True, 'state_digest': 'a' * 64}
+            return super().exec_json(container, command, **kwargs)
+
+    docker = Docker()
+    deploy(path, tmp_path, docker)
+    invoked = []
+    assert run_deployment('suite', tmp_path, 'claw-common', docker,
+        lambda *args, **kwargs: invoked.append(True) or 0) == 1
+    assert invoked == []
+    summary = json.loads(next((tmp_path / 'runs').glob('*/suite_summary.json')).read_text())
+    record = summary['combinations'][0]
+    evidence = record['experiment_evidence']
+    assert evidence['failure_kind'] == 'system_failure'
+    assert evidence['state_verified'] is False
+    assert evidence['reason'] == ('state_preparation_failed' if probe_failure else 'pre_run_state_changed')
+    assert evidence['state_digest'] == 'a' * 64
+    context = json.loads((tmp_path / 'runs' / record['run_id'] / 'records' / 'deployment_context.json').read_text())
+    assert context['protocol_status'] == 'planned'
+    assert context['preparation_result']['state_verified'] is False
+    assert 'private' not in json.dumps(summary)

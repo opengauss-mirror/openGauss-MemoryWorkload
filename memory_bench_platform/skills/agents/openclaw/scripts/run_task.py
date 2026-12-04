@@ -102,13 +102,14 @@ def build_openclaw_command(request: dict) -> list[str]:
     return cmd
 
 
-def resolve_transport() -> str:
-    configured = os.environ.get("OPENCLAW_TRANSPORT", "").strip().lower()
+def resolve_transport(environment: dict[str, str] | None = None) -> str:
+    environment = os.environ if environment is None else environment
+    configured = environment.get("OPENCLAW_TRANSPORT", "").strip().lower()
     if configured:
         if configured not in {"cli", "http"}:
             raise ValueError("OPENCLAW_TRANSPORT must be 'cli' or 'http'")
         return configured
-    if os.environ.get("OPENCLAW_GATEWAY_URL") or os.environ.get("OPENCLAW_GATEWAY_BASE_URL"):
+    if environment.get("OPENCLAW_GATEWAY_URL") or environment.get("OPENCLAW_GATEWAY_BASE_URL"):
         return "http"
     return "cli"
 
