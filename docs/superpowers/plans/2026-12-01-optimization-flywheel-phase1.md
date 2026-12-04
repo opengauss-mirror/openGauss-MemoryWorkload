@@ -10,7 +10,7 @@
 
 **Spec:** [2026-12-01-optimization-flywheel-phase1-design.md](../specs/2026-12-01-optimization-flywheel-phase1-design.md)，以 2026-12-02 修订后的 §5–7 为准。
 
-**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1、Task 2 的实现与验证记录见 §6；Task 3–10 尚未实现，未进行真实性能测量。
+**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1–3 的实现与验证记录见 §6；Task 4–10 尚未实现，未进行真实性能测量。
 
 ## Global Constraints
 
@@ -28,7 +28,7 @@
 - 五份 schema 对嵌套对象及动态映射值做明确约束，写前校验；不复制业务内容、日志、凭据、endpoint、主机身份或绝对路径，baseline 的 git user.name 为明确例外，不含邮箱。
 - compare.inputs 包含完整不可变快照及原注册表文件；基线更新/原 run 删除后仍可重算。注册表锁内复核 SHA，以唯一临时文件 + os.replace 写入。
 - 保留原模块布局、两份 package 注册和旧 experiment/1 读取兼容；不新增调参、tunables、外部 timing 提取器、多用户提取器、自动确认、自动晋升、CI 或告警。
-- 当前实现范围为 Task 1、Task 2；不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
+- 当前实现范围为 Task 1–3；不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
 
 ## Review Focus
 
@@ -116,11 +116,11 @@
 
 **Interfaces:** `percentile(values: Sequence[float], q: float) -> float | None`；`sample_durations(values: Sequence[float], *, run_id: str, metric: str, limit: int = 10000) -> tuple[list[float], bool]`；`exact_mcnemar_worse(baseline: Mapping[str, int], candidate: Mapping[str, int]) -> dict`（仅诊断）；`bootstrap_quality(baseline: Sequence[float], candidate: Sequence[float], *, margin: float, alpha: float, min_runs: int, seed: int, iterations: int = 2000) -> dict`；`bootstrap_delta(baseline: Sequence[Sequence[float]], candidate: Sequence[Sequence[float]], *, q: float, seed: int, iterations: int = 2000) -> dict`。quality 返回 delta_quality/lower_bound/upper_bound/method/degenerate/gate，latency 返回 baseline/candidate/delta_rel/ci95。有效性、coverage 与协议由任务 6 检查，不塞进统计函数。
 
-- [ ] **Step 1: 写失败测试。** 断言 `percentile([0,10],.95)==9.5`、空值为 None。固定每侧三次 `[.90]*3` 和 `[.86]*3`、margin=.01，quality gate=regressed；同值/容忍度内提升为 passed 并记录退化分布。下界恰好 -margin 为 inconclusive；任侧少于三次为 inconclusive。McNemar 四失零得为 .0625，不能影响 quality gate。九题升 .01、一题降 .5 的主指标 run 值 .5→.459 必须 regressed。使用非退化 run 分数验证 seed、run 排序不影响结果；质量只重抽完整 run，性能保留两级重抽。10001 样本截断为10000、零分母不产生 NaN。
-- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_stats.py -q`。
-- [ ] **Step 3: 实现接口。** quality 以 run primary_score 为单位，差值分布 alpha/(1-alpha) 分位数是两个单侧界，不标双侧95%。lower > -margin 才 passed，upper < -margin 为 regressed，其余 inconclusive；没有多数票或符号检验通过路径。性能按设计 run→请求重抽。使用局部 RNG，种子 SHA-256 派生，禁止 hash()；方法版本、退化标志交由 compare 归档。有限性与取值范围按契约校验。
-- [ ] **Step 4: 验证 green。** 运行同一命令；核对手算诊断值、四种质量边界、run 层级与样本计数，确认统计结果不等于普遍业务质量保证。
-- [ ] **Step 5: 提交。** 建议 `feat: add run-level quality noninferiority and deterministic latency statistics`。
+- [x] **Step 1: 写失败测试。** 断言 `percentile([0,10],.95)==9.5`、空值为 None。固定每侧三次 `[.90]*3` 和 `[.86]*3`、margin=.01，quality gate=regressed；同值/容忍度内提升为 passed 并记录退化分布。下界恰好 -margin 为 inconclusive；任侧少于三次为 inconclusive。McNemar 四失零得为 .0625，不能影响 quality gate。九题升 .01、一题降 .5 的主指标 run 值 .5→.459 必须 regressed。使用非退化 run 分数验证 seed、run 排序不影响结果；质量只重抽完整 run，性能保留两级重抽。10001 样本截断为10000、零分母不产生 NaN。
+- [x] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_stats.py -q`。
+- [x] **Step 3: 实现接口。** quality 以 run primary_score 为单位，差值分布 alpha/(1-alpha) 分位数是两个单侧界，不标双侧95%。lower > -margin 才 passed，upper < -margin 为 regressed，其余 inconclusive；没有多数票或符号检验通过路径。性能按设计 run→请求重抽。使用局部 RNG，种子 SHA-256 派生，禁止 hash()；方法版本、退化标志交由 compare 归档。有限性与取值范围按契约校验。
+- [x] **Step 4: 验证 green。** 运行同一命令；核对手算诊断值、四种质量边界、run 层级与样本计数，确认统计结果不等于普遍业务质量保证。
+- [x] **Step 5: 提交。** 建议 `feat: add run-level quality noninferiority and deterministic latency statistics`。
 
 ### Task 4：实现可复核质量快照与性能来源
 
@@ -302,3 +302,29 @@ tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_
 追加检视修复：针对 202730e 的意见 206887406，已复现只变更 LLM/Embedding 上游时固定协议摘要相同的问题。将实际代理服务构造出的 PROXY_CONFIG 解析为规范化 JSON 后仅归档 SHA-256，逻辑键为 memory_token_proxy/upstream.json；该摘要与代理镜像一样不受 memory 优化目标过滤。回归用例分别切换两类上游，核对摘要与部署容器环境中的有效配置一致，并断言归档不含地址原文。
 
 本轮验证：本地相关测试 289 通过、1 项 Docker 环境跳过；openGauss237 全量回归 1798 通过、3 项既有 CLI argv NameError 失败，失败集合与 202730e 一致，无新增失败。两种 wheel 安装后分别通过 120 项契约测试及新增的 2 项上游配置回归；远端 286 个 Python 文件校验与本地一致。
+
+### Task 3 实现口径
+
+- 仅增加 flywheel.stats 及统计测试；质量以完整 run 的主分数为重抽单位，alpha/(1-alpha) 为两个单侧界；性能点值使用合并请求分位数，CI 按 run→请求两级重抽。McNemar 为共同 case ID 上的单侧精确二项诊断，不产生质量通过路径。
+- 原语接收匿名 run，按数值内容规范化顺序并保留重复和分组；比较层仍须用两侧 run ID、metric、方法版本与 policy 哈希派生 seed。原语用 SHA-256 分离局部 RNG，确定性保留最多 10000 个耗时，保留选中事件的原始顺序，不能用留存样本数替代完整请求计数。
+- 默认 2000 次重抽；原语允许正整数 iterations 供独立小样本复算，生产比较策略仍固定 2000。空或不足 min_runs 的质量输入仅展示 observed delta、无置信界；空性能 run、任一零分母或不可表示的相对差均使 CI 不可用，不丢弃这些重抽结果。
+- 对常量分位数直接返回原值，同号端点用差值插值、异号用加权插值，避免倒置区间与溢出。质量方法 v2 按输入浮点数的最短十进制表示（与 JSON 归档一致）计算精确有理数：用共同整数单位重抽、精确计算均值差和分位数，再与十进制 margin 严格比较，仅在输出数值时转为浮点数。阈值相等为 inconclusive，无模糊容差，不吞掉合法极小 margin 或相邻可表示值的差异。方法版本与退化标志显式返回/提供；不宣称小重复数等于普遍业务质量保证。
+
+
+Task 3 验证：84 项统计测试在本地及 openGauss237 均通过；两种 wheel 安装后各通过 204 项统计/契约测试。Mac Python 3.11 与 ARM Linux Python 3.13 的确定性统计测试向量 SHA-256 相同，远端 288 个 Python 文件与本地一致。另检查 19985 组有限浮点端点的分位数范围；在 openGauss237 以每侧 3 个 run、每 run 10000 个耗时、2000 次重抽计算一次 p95 CI，实际约 28.147 秒（仅为统计计算开销，不是被测系统性能收益）。
+
+全量平台回归在 openGauss237 为 1882 通过、3 项既有失败；失败集合与 2e4af9d 一致，无新增失败：
+
+```text
+tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected
+tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes
+tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user
+```
+
+以上均为既有 CLI argv NameError；本轮不扩大范围修改。Task 4–10 仍待实现，完整性/coverage/可比性和晋升门槛不由这些纯统计函数判定。相对差在严格性能阈值附近也会有浮点舍入，任务 6 的 gate 比较须对此单独处理。
+
+PR #36 追加检视修复（207044012、207044150）：两项意见均已复现，原 v1 的相对容差无法覆盖均值相减的舍入误差。默认 margin=0.01 下 0.95→0.94 误判 passed、0.96→0.95 误判 regressed；margin=0.0001 下 0.9→0.8999 也误判 passed。现改用上述十进制精确算术，质量方法标识升级为 run-mean-bootstrap-one-sided/v2，替代 v1 的容差判定；方法版本参与 RNG 派生，因此重算须使用对应版本。
+
+新增 8 项回归用例，覆盖三组等值边界、相邻可表示分数与 margin 的双向判定、非恒定 run 均值差；保留已有极小分数和 margin 用例。本地 92 项统计测试通过，两种 wheel 安装后分别通过 212 项统计/契约测试，并能加载校验全部 5 份 Schema。Mac Python 3.11 与 openGauss237 ARM Python 3.13 的统计验证向量 SHA-256 一致，远端全部 318 个受版本控制的 Python 文件与本地一致。
+
+本次 openGauss237 全量回归 1890 通过、3 项失败，失败集合与修复前 769b077 的 1882 通过、3 项失败完全一致，仍为上述 CLI argv NameError，无新增失败。远端日志：/home/fangt/flywheel-pr36-quality-boundary/platform.log。
