@@ -297,3 +297,8 @@ tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_
 针对 aea958a 的三项意见均经复现确认需要处理：补入模型代理的实际服务与镜像，并防止其被 memory 优化目标过滤；预热后启动子运行前再校验逻辑 seed，失败时保持 planned 且不启动 workflow；固定协议摘要加入运行器解析后的 HTTP/CLI 传输方式，包含 trace 注入、样本和 Gateway 覆盖，避免复制端点或凭据。
 
 新增回归用例先复现后修复。最终本地专项测试 325 通过、1 项 Docker 环境跳过；openGauss237 全量回归 1796 通过、3 项既有 CLI argv NameError 失败，失败集合与基线一致，无新增失败。远端 286 个 Python 文件与本地校验一致，包含真实 Docker reset/probe 用例。两种安装入口构建的 wheel 均通过 120 项契约测试，并验证了安装包中的传输解析与 trace 覆盖。
+
+
+追加检视修复：针对 202730e 的意见 206887406，已复现只变更 LLM/Embedding 上游时固定协议摘要相同的问题。将实际代理服务构造出的 PROXY_CONFIG 解析为规范化 JSON 后仅归档 SHA-256，逻辑键为 memory_token_proxy/upstream.json；该摘要与代理镜像一样不受 memory 优化目标过滤。回归用例分别切换两类上游，核对摘要与部署容器环境中的有效配置一致，并断言归档不含地址原文。
+
+本轮验证：本地相关测试 289 通过、1 项 Docker 环境跳过；openGauss237 全量回归 1798 通过、3 项既有 CLI argv NameError 失败，失败集合与 202730e 一致，无新增失败。两种 wheel 安装后分别通过 120 项契约测试及新增的 2 项上游配置回归；远端 286 个 Python 文件校验与本地一致。

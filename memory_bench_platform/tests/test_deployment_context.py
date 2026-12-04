@@ -835,3 +835,41 @@ def test_transport_fingerprint_resolves_trace_gateway_before_sample_overrides(tm
     monkeypatch.delenv('OPENCLAW_TRANSPORT')
     assert native_protocol(context, run_contract=contract, trace=trace,
         client_environments=[{'OPENCLAW_TRANSPORT': 'cli'}]) == cli
+
+
+@pytest.mark.parametrize('changed_field', ['llm_base_url', 'embedding_base_url'])
+def test_model_proxy_effective_upstream_configuration_is_fixed(tmp_path, monkeypatch, changed_field):
+    from memory_bench_platform.deployment_compose import TOKEN_PROXY_SERVICE
+
+    monkeypatch.setenv('TEST_PROXY_UPSTREAM', 'http://model-a.invalid/v1')
+    contexts, effective_configs = [], []
+    for index in range(2):
+        root = tmp_path / str(index)
+        root.mkdir()
+        path, raw = fixture_config(root)
+        proxy = {'image': {'name': 'example/proxy:1'},
+            'llm_base_url': 'http://model-a.invalid/v1',
+            'embedding_base_url': 'http://embedding-a.invalid/v1',
+            'llm_environment': 'LLM_BASE_URL'}
+        if index:
+            proxy[changed_field] = 'http://changed-upstream.invalid/v1'
+        raw['memories']['mem0']['model_proxy'] = proxy
+        raw['memories']['mem0']['environment_from'] = {'LLM_BASE_URL': 'TEST_PROXY_UPSTREAM'}
+        path.write_text(yaml.safe_dump(raw))
+        docker = RecordingDocker()
+        state = deploy(path, root, docker)
+        config = load_deployment(path)
+        group = resolve_groups(config)[0]
+        contexts.append(build_deployment_context(state, config, group, group.combinations[0],
+            execution={'sample_concurrency': 1, 'qa_concurrency': 1, 'judge_concurrency': 1},
+            model_mode='real-model', declared_policy=None))
+        proxy_id = state.containers[group.project_key][TOKEN_PROXY_SERVICE]
+        environment = dict(item.split('=', 1) for item in docker.inspect(proxy_id)['Config']['Env'])
+        effective_configs.append(json.loads(environment['PROXY_CONFIG']))
+    before, after = [native_protocol(context) for context in contexts]
+    assert before['measurement']['configuration_sha256'] != after['measurement']['configuration_sha256']
+    key = TOKEN_PROXY_SERVICE + '/upstream.json'
+    for context, effective in zip(contexts, effective_configs):
+        assert context['config_hashes'][key] == sha256_json(effective)
+        for field in ('llm_base_url', 'embedding_base_url'):
+            assert effective[field] not in json.dumps(context)

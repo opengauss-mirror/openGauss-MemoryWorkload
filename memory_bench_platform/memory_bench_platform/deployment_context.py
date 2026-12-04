@@ -257,6 +257,11 @@ def build_deployment_context(
         validate_definition(declared_policy, "compare-result.schema.json", "policy")
     services = _services(group, combination)
     rendered = _rendered_configs(state, group, services)
+    config_hashes = {key: digest for key, (_, digest) in rendered.items()}
+    if proxy := services.get(TOKEN_PROXY_SERVICE):
+        config_hashes[TOKEN_PROXY_SERVICE + "/upstream.json"] = sha256_json(
+            json.loads(proxy.environment["PROXY_CONFIG"])
+        )
     prep = _preparation(group, combination)
     experiment = config.experiment
     shared = config.shared_memory_instances.get(combination.memory_instance)
@@ -313,7 +318,7 @@ def build_deployment_context(
         combination=combination.id,
         memory_instance=group.memory_instance_id,
         deployment_config_sha256=state.config_sha256,
-        config_hashes={key: digest for key, (_, digest) in rendered.items()},
+        config_hashes=config_hashes,
         image_ids={
             name: state.image_ids[cid]
             for name, cid in state.containers[group.project_key].items()
@@ -602,7 +607,7 @@ def native_execution_protocol(
     fixed_configs = {
         key: digest
         for key, digest in context["config_hashes"].items()
-        if not any(
+        if key.split("/")[0] == TOKEN_PROXY_SERVICE or not any(
             key.split("/")[0] == target or key.split("/")[0].startswith(target + "_")
             for target in targets
         )
