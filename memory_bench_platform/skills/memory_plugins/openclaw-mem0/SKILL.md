@@ -1,6 +1,6 @@
 # OpenClaw + 官方 Mem0 插件（`agent_plugin`）
 
-加载未经修改的 npm 包 `@mem0/openclaw-mem0@1.2.0`（依赖 `mem0ai@3.0.7`）。
+加载未经修改的 npm 包 `@mem0/openclaw-mem0@1.2.1`（依赖 `mem0ai@3.0.7`）。
 使用官方 `open-source` 模式和 TypeScript SDK，直接连接向量库、LLM 和 Embedding 服务。
 这条路径不调用 `backend_direct` 的 Python OSS HTTP 服务，也不使用云端 V3。
 
@@ -21,7 +21,7 @@
 
 ## 原生完成证据的限制
 
-官方 1.2.0 的捕获是异步的，返回 Agent 回答不代表写入完成。控制器等待
+官方 1.2.1 的捕获是异步的，返回 Agent 回答不代表写入完成。控制器等待
 `auto-captured N memories`；QA 必须出现 `injecting N memories into context`。
 检查窗口仅覆盖本次串行请求，同时核对实际 Gateway session handle，并记录 scope、phase、版本和日志来源。
 这些原生日志没有 session ID，因此它不是插件提供的逐请求回执，不能用于共享或并发 Gateway。
@@ -30,7 +30,7 @@
 不会把故障计成答错，也不会把合法空结果伪称为后端故障。需要空结果也能正常完成的通用评测时，
 应先由上游提供明确完成事件；当前适配不能覆盖这类情况。
 
-官方 1.2.0 还会在成功召回后输出未取消计时器的超时警告。控制器区分“先成功、后警告”和
+官方 1.2.1 还会在成功召回后输出未取消计时器的超时警告。控制器区分“先成功、后警告”和
 “先超时、后成功”，并在 QA 调用间等待 9 秒排空该计时器，避免上一请求的警告污染下一请求。
 hook 错误、超时前未完成召回、缺少标记及同窗口多次完成均使运行失败。
 
@@ -40,9 +40,9 @@ hook 错误、超时前未完成召回、缺少标记及同窗口多次完成均
 以及为本次测试准备的空向量库。先在独立目录安装并保留 `package-lock.json`：
 
 ```bash
-export MEM0_OFFICIAL_DIR=/absolute/path/to/mem0-official-1.2.0
+export MEM0_OFFICIAL_DIR=/absolute/path/to/mem0-official-1.2.1
 mkdir -p "$MEM0_OFFICIAL_DIR"
-npm install --prefix "$MEM0_OFFICIAL_DIR" --omit=dev --save-exact @mem0/openclaw-mem0@1.2.0
+npm install --prefix "$MEM0_OFFICIAL_DIR" --omit=dev --save-exact @mem0/openclaw-mem0@1.2.1
 ```
 
 安装时 Node 主版本、系统平台须与 Gateway 一致，特别是 `better-sqlite3` 原生依赖。

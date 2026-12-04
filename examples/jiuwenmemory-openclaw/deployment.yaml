@@ -12,6 +12,7 @@ agents:
     - gateway
     - run
     container_port: 18789
+    healthcheck_interval_seconds: 5
     healthcheck:
     - CMD
     - node
@@ -21,8 +22,26 @@ agents:
       command:
       - node
       - -e
-      - (async()=>{if(!(await
-        fetch(process.env.MEMORY_URL+'/health')).ok)throw Error('memory not ready');console.log(JSON.stringify({version:require('/app/package.json').version,endpoints:{MEMORY_URL:process.env.MEMORY_URL},reachable:{memory:true},effective_parameters:{}}))})().catch(e=>{console.error(e.message);process.exit(1)})
+      - "(async()=>{\nconst res=await fetch(process.env.MEMORY_URL+'/mcp',{method:'POST',signal:AbortSignal.timeout(15000),\n\
+        headers:{'Content-Type':'application/json','Accept':'application/json, text/event-stream'},\n\
+        body:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26',\n\
+        capabilities:{},clientInfo:{name:'workload',version:'1'}}})});\nif(!res.ok)throw\
+        \ Error('MCP initialize HTTP '+res.status);\nconst valid=x=>x.id===1&&typeof\
+        \ x.result?.protocolVersion==='string';\nlet initialized=false;\nif((res.headers.get('content-type')||'').includes('text/event-stream')){\n\
+        \ const reader=res.body.getReader(),decoder=new TextDecoder();let buffer='',size=0;\n\
+        \ try{\n  while(!initialized){\n   const part=await reader.read();if(part.done)break;\n\
+        \   size+=part.value.length;if(size>65536)throw Error('MCP initialize response\
+        \ too large');\n   buffer+=decoder.decode(part.value,{stream:true});buffer=buffer.replace(/\\\
+        r\\n/g,'\\n');\n   let at;while((at=buffer.indexOf('\\n\\n'))>=0){\n    const\
+        \ block=buffer.slice(0,at);buffer=buffer.slice(at+2);\n    const data=block.split('\\\
+        n').filter(x=>x.startsWith('data:')).map(x=>x.slice(5).trimStart()).join('\\\
+        n');\n    if(data){const message=JSON.parse(data);if(message.id===1&&message.error)throw\
+        \ Error('MCP initialize rejected');initialized=valid(message);if(initialized)break;}\n\
+        \   }\n  }\n }finally{await reader.cancel().catch(()=>{});}\n}else{initialized=valid(await\
+        \ res.json());}\nif(!initialized)throw Error('MCP initialize did not return\
+        \ matching result');\nconsole.log(JSON.stringify({version:require('/app/package.json').version,\n\
+        endpoints:{MEMORY_URL:process.env.MEMORY_URL},reachable:{memory:true},effective_parameters:{}}))\n\
+        })().catch(e=>{console.error(e.message);process.exit(1)})"
       expected_version: 2026.6.9
     client:
       endpoint_env: OPENCLAW_GATEWAY_URL
@@ -38,31 +57,67 @@ memories:
     container_port: ${MEMORY_PORT:int}
     healthcheck:
     - CMD
-    - python3
+    - python
     - -c
-    - import os,urllib.request;urllib.request.urlopen('http://127.0.0.1:'+os.environ['BENCH_PORT']+os.environ['BENCH_HEALTH_PATH'],timeout=5)
+    - "import asyncio, json, os, socket\nfrom mcp import ClientSession\nfrom mcp.client.streamable_http\
+      \ import streamable_http_client\nasync def check():\n    async with streamable_http_client(\"\
+      http://127.0.0.1:\"+os.environ[\"MCP_PORT\"]+\"/mcp\") as (rx,tx,_):\n     \
+      \   async with ClientSession(rx,tx) as client:\n            await client.initialize()\n\
+      \            assert {\"memory_add\",\"memory_search\"} <= {tool.name for tool\
+      \ in (await client.list_tools()).tools}\nasyncio.run(check())\nsocket.create_connection((\"\
+      127.0.0.1\",8799), timeout=3).close()\nprint(json.dumps({\"version\":\"mcp-tools/1\"\
+      ,\"endpoints\":{},\"reachable\":{},\"effective_parameters\":{}}))\n"
     environment:
-      BENCH_PORT: ${MEMORY_PORT}
-      BENCH_HEALTH_PATH: /health
+      MCP_TRANSPORT: http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: ${MEMORY_PORT}
+      MEMORY_CONFIG_TARGET: ${MEMORY_CONFIG_TARGET}
     verify:
       command:
-      - python3
+      - python
       - -c
-      - import json;print(json.dumps({'version':'http-health/1','endpoints':{},'reachable':{},'effective_parameters':{}}))
-      expected_version: http-health/1
-    config_mounts:
-    - source: ${MEMORY_CONFIG_PATH}
-      target: ${MEMORY_CONFIG_TARGET}
+      - "import asyncio, json, os, socket\nfrom mcp import ClientSession\nfrom mcp.client.streamable_http\
+        \ import streamable_http_client\nasync def check():\n    async with streamable_http_client(\"\
+        http://127.0.0.1:\"+os.environ[\"MCP_PORT\"]+\"/mcp\") as (rx,tx,_):\n   \
+        \     async with ClientSession(rx,tx) as client:\n            await client.initialize()\n\
+        \            assert {\"memory_add\",\"memory_search\"} <= {tool.name for tool\
+        \ in (await client.list_tools()).tools}\nasyncio.run(check())\nsocket.create_connection((\"\
+        127.0.0.1\",8799), timeout=3).close()\nprint(json.dumps({\"version\":\"mcp-tools/1\"\
+        ,\"endpoints\":{},\"reachable\":{},\"effective_parameters\":{}}))\n"
+      expected_version: mcp-tools/1
     state_mounts:
     - target: ${MEMORY_DATA_TARGET}
+    - target: /tmp/workload-usage
+      host_visible: true
+      token_proxy_audit: true
+    config_files:
+      runtime:
+        source: ${MEMORY_CONFIG_PATH}
+        target: ${MEMORY_CONFIG_TARGET}
+        format: json
+        expand_env: true
+      proxy:
+        source: configs/proxy.json
+        target: /config/proxy.json
+        format: json
+        expand_env: true
+    config_mounts:
+    - builtin: token_proxy
+      target: /app/token_proxy.py
+    command:
+    - sh
+    - -ec
+    - 'python -c ''from token_proxy import serve_owned; serve_owned("/config/proxy.json", "/tmp/workload-usage",
+      8799)'' &
+
+      exec python -m jiuwen_memory_entry.mcp_server "$MEMORY_CONFIG_TARGET"'
 combinations:
 - id: jiuwenmemory-openclaw
-  benchmark: locomo
+  benchmark: ${BENCHMARK_ID:-locomo}
   agent: claw
   memory: jiuwenmemory
   memory_integration: agent_plugin
   data_path: ${DATA_PATH}
-  # 默认串行。启用跨样本 QA 并发时，同时取消 execution、sample_concurrency 和 qa_concurrency 的注释。
   # execution:
   #   sample_concurrency: 2
   #   qa_concurrency: 2

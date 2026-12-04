@@ -1,0 +1,34 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": "${MEMORY_PORT:int}",
+    "auth_mode": "trusted",
+    "root_api_key": "${MEMORY_API_KEY}"
+  },
+  "storage": {
+    "workspace": "${MEMORY_DATA_TARGET}",
+    "vectordb": {
+      "backend": "local"
+    }
+  },
+  "embedding": {
+    "dense": {
+      "provider": "openai",
+      "model": "${EMBEDDING_MODEL}",
+      "api_base": "${EMBEDDING_BASE_URL}",
+      "api_key": "${EMBEDDING_API_KEY}",
+      "dimension": "${EMBEDDING_DIMENSION:int}",
+      "input": "text"
+    }
+  },
+  "vlm": {
+    "provider": "openai",
+    "model": "${LLM_MODEL}",
+    "api_base": "${LLM_BASE_URL}",
+    "api_key": "${LLM_API_KEY}",
+    "temperature": 0.1,
+    "timeout": 300
+  },
+  "auto_generate_l0": false,
+  "auto_generate_l1": false
+}

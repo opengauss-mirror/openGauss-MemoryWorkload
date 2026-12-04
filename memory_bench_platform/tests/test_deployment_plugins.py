@@ -26,7 +26,7 @@ def configured(tmp_path, provider):
     else:
         package = tmp_path / 'node_modules/@mem0/openclaw-mem0'
         (package / 'dist').mkdir(parents=True)
-        (package / 'package.json').write_text('{"name":"@mem0/openclaw-mem0","version":"1.2.0"}')
+        (package / 'package.json').write_text('{"name":"@mem0/openclaw-mem0","version":"1.2.1"}')
         (package / 'openclaw.plugin.json').write_text('{}')
         (package / 'dist/index.js').write_text('// official fixture')
         source.write_text(json.dumps({'plugins': {'entries': {'openclaw-mem0': {'config': {
@@ -232,7 +232,7 @@ def test_managed_gateway_preparation_and_qa_budget(tmp_path, monkeypatch):
             for cid in ids:
                 docker.containers[cid]["State"]["Health"]["Status"] = "healthy"
     monkeypatch.setattr(deployment_run, "time", SimpleNamespace(monotonic=lambda: elapsed[0], sleep=sleep))
-    assert run_deployment("suite", tmp_path, None, docker, invoke) == 0
+    assert run_deployment("suite", tmp_path, None, docker, invoke, owned_experiment=True) == 0
     for command in ("seed", "ready", "warmup"):
         assert {cid for cid, cmd in docker.exec_calls if cmd == [command]} == ids
     assert elapsed[0] == 90

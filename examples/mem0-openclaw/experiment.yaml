@@ -1,0 +1,4 @@
+schema: experiment/1
+env_file: .env
+deployment:
+  config: ./deployment.yaml

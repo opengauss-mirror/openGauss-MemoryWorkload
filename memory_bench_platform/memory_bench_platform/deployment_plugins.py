@@ -45,15 +45,23 @@ def prepare_plugin_runtimes(group, group_dir: Path, rendered: dict) -> dict:
         spec = combo.plugin_runtime
         agent, memory = group.agents[combo.id], group.memory_template
         script, adapter = deployment_adapter(agent.skill, memory.skill)
+        installed_plugin = None
+        if spec.npm_package:
+            from .deployment_plugin_package import install_npm_plugin
+            installed_plugin = install_npm_plugin(spec.npm_package, agent.image.name,
+                                                   group_dir / "plugin-packages" / combo.id)
         for index, name in enumerate(combo.agent_services()):
             binding_id = combo.id if not index else name
             directory = (group_dir / "plugin-runtimes" / binding_id).resolve()
             context = {"directory": str(directory), "gateway_port": agent.container_port,
                        "memory_port": memory.container_port,
                        "memory_url": f"{memory.endpoint_scheme}://{'127.0.0.1' if memory.placement == 'agent' else 'memory'}:{memory.container_port}" if memory.container_port else ""}
+            if group.memory_template.model_proxy:
+                from .deployment_compose import TOKEN_PROXY_URL
+                context["model_proxy_url"] = TOKEN_PROXY_URL
             sources = {"memory_config": str((group.source_root / spec.memory_config).resolve()) if spec.memory_config else None,
                        "source_config": str((group.source_root / spec.source_config).resolve()),
-                       "upstream_plugin": str((group.source_root / spec.upstream_plugin).resolve()) if spec.upstream_plugin else None,
+                       "upstream_plugin": str(installed_plugin) if installed_plugin else (str((group.source_root / spec.upstream_plugin).resolve()) if spec.upstream_plugin else None),
                        "options": spec.options}
             if spec.expand_env:
                 from .deployment_env import expand_environment

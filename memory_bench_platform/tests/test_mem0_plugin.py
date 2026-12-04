@@ -14,10 +14,11 @@ native_gateway = plugin.gateway_container
 native_configure = plugin.configure
 
 @pytest.fixture
-def runtime(tmp_path, monkeypatch):
+def runtime(tmp_path, monkeypatch, request):
+    version = getattr(request, "param", "1.2.1")
     upstream = tmp_path / "official"
     (upstream / "dist").mkdir(parents=True)
-    (upstream / "package.json").write_text('{"name":"@mem0/openclaw-mem0","version":"1.2.0"}')
+    (upstream / "package.json").write_text(json.dumps({"name": "@mem0/openclaw-mem0", "version": version}))
     (upstream / "dist/index.js").write_text("// unchanged fixture")
     (upstream / "openclaw.plugin.json").write_text('{"id":"openclaw-mem0"}')
     source = tmp_path / "source.json"
@@ -48,9 +49,13 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(plugin, "configure", configure)
     def lifecycle(action, **inputs):
         return plugin.run({"action": action, "inputs": inputs, "runtime_context": {"run_dir": str(tmp_path / "run")}})
-    lifecycle("validate")
+    assert lifecycle("validate")["output"]["version"] == version
     lifecycle("prepare", scope_id="sample-a")
     return root, upstream, lifecycle, restarts
+
+@pytest.mark.parametrize("runtime", ["1.2.0"], indirect=True)
+def test_previous_plugin_version(runtime):
+    assert runtime[2]("validate")["output"]["version"] == "1.2.0"
 
 def request(phase="ingest", session="ingest-1"):
     return {"messages": [{"role": "user", "content": "Alice lives in Paris."}],
@@ -101,7 +106,9 @@ def test_missing_hook_and_stale_receipt(runtime, monkeypatch):
     life("set_phase", phase="qa")
     check = life("before_agent", agent_request=request("qa"))["output"]
     monkeypatch.setattr(plugin, "logs", lambda *args, **kwargs: "")
-    with pytest.raises(RuntimeError, match="No positive native"): finish(life, check)
+    proof = finish(life, check)["output"]
+    assert proof["recall_verified"] is False
+    assert "No positive native" in proof["recall_verification_reason"]
     with pytest.raises(ValueError, match="context mismatch"): finish(life, {**check, "nonce": "old"})
     next_check = life("before_agent", agent_request=request("qa", "next-question"))["output"]
     monkeypatch.setattr(plugin, "logs", lambda *args, **kwargs: "openclaw-mem0: injecting 2 memories into context")
@@ -194,7 +201,9 @@ def test_qa_log_wait_is_bounded_and_rejects_success_after_deadline(runtime, monk
         return ""
     monkeypatch.setattr(plugin, "logs", delayed)
     start = plugin.time.monotonic()
-    with pytest.raises(RuntimeError, match="No positive native"): finish(life, check)
+    proof = finish(life, check)["output"]
+    assert proof["recall_verified"] is False
+    assert "No positive native" in proof["recall_verification_reason"]
     assert plugin.time.monotonic() - start == pytest.approx(3)
     assert calls[0] == 3 and all(0 < timeout <= 3 for timeout in calls)
     assert len(calls) == 1 if late_success else len(calls) > 1
@@ -259,8 +268,13 @@ def test_explicit_qa_recall_error_recovers_only_its_own_session(runtime, monkeyp
     with pytest.raises(ValueError, match="context mismatch"):
         finish(life, {**old, "nonce": "foreign"})
     assert json.loads((root / "phase.json").read_text())["pending"] == old
-    with pytest.raises(plugin.RecoverableRecallError, match=expected):
-        finish(life, old)
+    if "Multiple native receipts" in expected:
+        proof = finish(life, old)["output"]
+        assert proof["recall_verified"] is False
+        assert expected in proof["recall_verification_reason"]
+    else:
+        with pytest.raises(plugin.RecoverableRecallError, match=expected):
+            finish(life, old)
     assert restarts == ["ingest", "qa", "qa"]
     new = life("before_agent", agent_request=request("qa", "q2"))["output"]
     with pytest.raises(ValueError, match="context mismatch"):

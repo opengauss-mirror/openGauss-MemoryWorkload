@@ -223,6 +223,7 @@ def _compose_backend_direct(
         pending_events: list[TimelineEvent] = []
         previous_checkpoint_cases: list[str] = []
         stage_index = 0
+        initial_ingest = True
         for event in sample.timeline:
             if event.type != "checkpoint":
                 pending_events.append(event)
@@ -261,6 +262,7 @@ def _compose_backend_direct(
                         timeout_seconds=ingest_timeout,
                         inputs={
                             "action": "ingest",
+                            "initial_ingest": initial_ingest,
                             "content": _event_content(timeline_event),
                             "event_id": timeline_event.event_id,
                             "timestamp": timeline_event.timestamp,
@@ -271,6 +273,7 @@ def _compose_backend_direct(
                     )
                 )
                 previous_step_id = ingest_step_id
+                initial_ingest = False
 
                 flush_step_id = f"{setup_case_id}-{event_slug}-flush"
                 readiness_operation_step_id = ingest_step_id

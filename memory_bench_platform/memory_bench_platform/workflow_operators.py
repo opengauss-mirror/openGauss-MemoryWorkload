@@ -172,6 +172,14 @@ def _execute_agent(
     failure = failed_check("after_agent", normalized)
     if failure is not None:
         return failure
+    if rendered.metadata.get("purpose") == "memory_qa" and result["status"] == "ok":
+        proof = (checks.get("after_agent") or {}).get("output") or {}
+        state = proof.get("qa_memory_status")
+        if state not in ("verified", "unverified", "violation"):
+            verified = proof.get("recall_verified")
+            state = "verified" if verified is True else "unverified" if verified is False else None
+        if state:
+            normalized["qa_memory_verification"] = {"status": state, "reason": proof.get("recall_verification_reason")}
     if checks:
         normalized["plugin_checks"] = checks
     return normalized

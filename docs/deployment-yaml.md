@@ -1,6 +1,6 @@
 # Compose 部署配置
 
-可直接取得的模板和完整操作步骤见 [一键实验示例](../examples/README.md)。
+可直接取得的模板和完整操作步骤见 [一键实验示例](../examples/deploy-and-test.md)。
 复用现有部署 YAML 即可执行 `memory-bench experiment --config deployment.yaml`；
 `--profiling-config` 现在可选，未指定时不启动性能采集。
 
@@ -305,7 +305,7 @@ back its own containers and files; `undeploy` removes only its recorded resource
 | OpenViking | Official context engine | Separate memory service | `source_config`, `upstream_plugin` |
 | Hindsight | Official plugin 1.2.0 | Separate memory service | `source_config`, `upstream_plugin` |
 | JiuwenMemory | Native OpenClaw MCP tools | Separate MCP service | `source_config`; optional `options.mcp_path` (default `/mcp`) |
-| Mem0 | Official `@mem0/openclaw-mem0@1.2.0` OSS SDK | Inside the Agent; no memory HTTP server | `source_config`, installed `upstream_plugin`; optional `top_k`, `timeout` |
+| Mem0 | Official `@mem0/openclaw-mem0@1.2.1` OSS SDK | Inside the Agent; no memory HTTP server | `source_config`, installed `upstream_plugin`; optional `top_k`, `timeout` |
 | MemOS Local | Official `@memtensor/memos-local-plugin@2.0.8` | Inside the Agent; native HTTP viewer at port 18799 | `source_config`, `upstream_plugin`, `memory_config` |
 
 Remote services use the existing `memories` service configuration. Set the
@@ -416,3 +416,59 @@ profilers may invalidate continuous captures on restart. Functional benchmarking
 and native receipts do not imply validated continuous hardware profiling across
 those restarts. Do not compare an Agent+SDK total against a standalone service's
 CPU/RSS as if the measurement scopes were identical.
+
+## 自动准备官方 npm 插件
+
+支持官方 npm 包的插件可把原有 plugin_runtime.upstream_plugin 替换为：
+
+    plugin_runtime:
+      source_config: configs/openclaw.json
+      expand_env: true
+      npm_package:
+        name: "@openviking/openclaw-plugin"
+        version: "2026.5.8"
+        network: default
+        timeout_seconds: 900
+
+upstream_plugin 与 npm_package 只能选择一个；原有手动路径行为不变。
+版本必须精确到版本号，不接受 latest、版本范围或 Git URL。
+安装在本次部署使用的 Agent 镜像内执行，保留完整依赖树，每个组合只安装一次，
+多样本 Gateway 继续通过原适配器复制和校验官方包。
+
+network 默认使用 Docker 默认网络。如部署机无法使用该网络，可显式设置 host
+（Linux）；不会自动修改宿主机网桥。镜像必须预先准备，安装容器不会隐式拉取镜像。
+local_images_only 约束镜像，不代表 npm 离线安装；npm_package 需要访问 npm 仓库。
+完全离线时继续使用准备好完整依赖的 upstream_plugin。
+
+Hindsight 官方包如需兼容 peer dependencies，可配置 legacy_peer_deps: true。
+MemOS 等含原生依赖的插件，Agent 镜像必须能下载匹配的预编译包或具备编译工具。
+缺少 make 等依赖时准备会失败，不跳过安装脚本，也不会修改官方代码。
+
+安装日志保存在命令工作目录 runs/plugin-preparation/ 中（0600），即使部署失败回滚也保留。
+超时或失败会清理本次安装容器，不继续启动未完成的插件。
+插件文件仍归本次部署所有，沿用既有部署清理和指纹检查。
+
+此能力只处理 npm 插件准备。oGMemory 源码插件继续填写 upstream_plugin，
+Jiuwen 内置 MCP 不需要 npm 包；原生后端配置生成仍按各系统说明准备。
+
+已在 Linux ARM64 使用 OpenClaw 2026.6.9 和
+@openviking/openclaw-plugin@2026.5.8 完成真实自动安装、部署、
+一段 LoCoMo 历史和一道 QA 验证；这不代表所有 npm 包均已重测。
+其它官方包仍由各自现有适配器执行版本、能力和依赖校验。
+
+## 平台内置文件挂载
+
+config_mounts 支持受限的 builtin 文件来源，例如：
+
+    config_mounts:
+      - builtin: token_proxy
+        target: /app/token_proxy.py
+
+它引用当前安装的 Workload 自带文件，省去用户机器的源码绝对路径。
+目前只允许 token_proxy，不支持任意模块名或路径。
+source 与 builtin 互斥，内置文件只能作为只读配置挂载，不能作为 state_mounts。
+部署状态保存文件摘要，文件变化后要求重建部署。
+原来的 source 文件/目录挂载保持不变。
+
+Jiuwen 示例用它启动既有的 source_id 指导代理，并由模板生成 MCP 鉴权配置；
+独占一键实验会自动导入已观测用量，详见 [Token 统计说明](token-usage-accounting-design.md)。

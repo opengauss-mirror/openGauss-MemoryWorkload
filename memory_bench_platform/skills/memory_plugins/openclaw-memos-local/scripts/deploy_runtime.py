@@ -7,6 +7,7 @@ import runpy
 import yaml
 ROOT = Path(__file__).resolve().parent
 C = runpy.run_path(str(ROOT.parent.parent / 'scripts/deployment_openclaw.py'))
+MODEL_PROXY = True
 MEMORY_PLACEMENT = 'agent'
 PLUGIN = 'memos-local-plugin'
 
@@ -30,6 +31,9 @@ def prepare(spec, context):
     if not isinstance(memory, dict):
         raise ValueError('MemOS memory_config must contain a YAML mapping')
     memory.setdefault('algorithm', {}).setdefault('lightweightMemory', {})['enabled'] = True
+    if proxy_url := context.get("model_proxy_url"):
+        for kind in ("llm", "embedding"):
+            memory[kind]["endpoint"] = proxy_url
     memory['viewer'] = {'bindHost': '0.0.0.0', 'openOnFirstTurn': False}
     memory['hub'] = {'enabled': False}
     memory['telemetry'] = {'enabled': False}

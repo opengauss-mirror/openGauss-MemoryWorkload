@@ -65,7 +65,7 @@ def run_operation(request, *, environ=None, urlopen=None):
             if profile == "server":
                 body["top_k"] = limit
             else:
-                body.update(user_id=user, limit=limit)
+                body["limit"] = limit
             path, timeout = "/search", 80
         else:
             raise ValueError(f"unsupported Mem0 action: {action}")

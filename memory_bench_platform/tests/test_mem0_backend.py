@@ -37,6 +37,7 @@ def test_recall_limit_scope_and_auth(profile, key):
     req,body,_ = c[0]
     assert req.full_url.endswith("/search") and req.get_header("X-api-key") == "secret"
     assert body[key] == 7 and body["filters"]["user_id"] == r["operation"]["user_id"]
+    assert "user_id" not in body
     assert r["output"]["evidence_text"] == "Paris"
     other,_ = invoke("recall", {"query": "Where?", "scope_id": "run:b"}, {"results": []})
     assert other["operation"]["user_id"] != r["operation"]["user_id"]

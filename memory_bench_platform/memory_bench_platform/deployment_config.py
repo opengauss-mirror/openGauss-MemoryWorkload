@@ -6,6 +6,7 @@ import ipaddress
 import re
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
@@ -42,8 +43,23 @@ class ConfigFile(StrictModel):
 
 class Mount(StrictModel):
     source: Path | None = None
+    builtin: Literal["token_proxy"] | None = None
     target: str
     host_visible: bool = False
+    token_proxy_audit: bool = False
+
+    @model_validator(mode="after")
+    def one_source(self):
+        if self.source is not None and self.builtin is not None:
+            raise ValueError("Choose mount source or builtin, not both")
+        return self
+
+    def resolve_source(self, root: Path) -> Path:
+        if self.builtin == "token_proxy":
+            return Path(__file__).with_name("token_proxy.py").resolve()
+        if self.source is None:
+            raise ValueError("Config mount needs source or builtin")
+        return (root / self.source).resolve()
 
 
 class Client(StrictModel):
@@ -68,11 +84,35 @@ class Endpoint(StrictModel):
     model_mode: str | None = None
 
 
+class ModelProxy(StrictModel):
+    image: Image
+    llm_base_url: str
+    embedding_base_url: str | None = None
+    llm_environment: str | None = None
+    additional_environments: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def valid_upstreams(self):
+        for value in (self.llm_base_url, self.embedding_base_url):
+            if value is None:
+                continue
+            try:
+                url = urlsplit(value)
+                _ = url.port
+            except ValueError:
+                raise ValueError("Invalid model_proxy upstream URL") from None
+            if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
+                    or url.password is not None or url.query or url.fragment):
+                raise ValueError("model_proxy requires HTTP(S) URLs without credentials, query or fragment")
+        return self
+
+
 class Service(StrictModel):
     privileged: bool = False
     skill: str | None = None
     image: Image | None = None
     placement: Literal["service", "agent"] = "service"
+    model_proxy: ModelProxy | None = None
     command: list[str] | None = None
     container_port: int | None = None
     endpoint_scheme: str = "http"
@@ -170,12 +210,27 @@ class SharedMemory(StrictModel):
     preparation: Preparation = Field(default_factory=Preparation)
 
 
+class NpmPlugin(StrictModel):
+    name: str = Field(pattern=r"^(?:@[a-z0-9._-]+/)?[a-z0-9][a-z0-9._-]*$")
+    version: str = Field(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+    network: Literal["default", "host"] = "default"
+    legacy_peer_deps: bool = False
+    timeout_seconds: int = Field(default=900, ge=1, le=3600, strict=True)
+
+
 class PluginRuntime(StrictModel):
     expand_env: bool = False
     memory_config: Path | None = None
     source_config: Path
     upstream_plugin: Path | None = None
+    npm_package: NpmPlugin | None = None
     options: dict = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def one_plugin_source(self):
+        if self.npm_package and self.upstream_plugin is not None:
+            raise ValueError("Choose upstream_plugin or npm_package, not both")
+        return self
 
 
 class DeploymentExecution(StrictModel):
@@ -343,6 +398,17 @@ def _type_matches(value, kind: str) -> bool:
 
 
 def _validate_service(service: Service, root: Path, role: str):
+    if service.model_proxy:
+        if role != "memory":
+            raise ValueError("model_proxy belongs to a memory service")
+        target = service.model_proxy.llm_environment
+        if service.placement == "service" and not target:
+            raise ValueError("Service model_proxy requires llm_environment")
+        if any(service.placement == "agent" or key not in service.environment_from
+               for key in service.model_proxy.additional_environments):
+            raise ValueError("model_proxy.additional_environments must select memory service environment_from keys")
+        if target and (service.placement == "agent" or target not in service.environment_from):
+            raise ValueError("model_proxy.llm_environment must select a memory environment_from key")
     if service.placement == "agent":
         if role != "memory" or not service.skill or not service.client:
             raise ValueError("Agent-hosted memory requires a memory skill and client")
@@ -398,8 +464,15 @@ def _validate_service(service: Service, root: Path, role: str):
     if service.image.archive is not None and not (root / service.image.archive).is_file():
         raise ValueError(f"missing image archive: {service.image.archive}")
     for mount in service.config_mounts:
-        if mount.source is None or not (root / mount.source).exists():
+        if not mount.resolve_source(root).is_file() and not mount.resolve_source(root).is_dir():
             raise ValueError(f"missing config mount source: {mount.source}")
+    audit_mounts = [mount for mount in service.state_mounts if mount.token_proxy_audit]
+    if (any(m.token_proxy_audit for m in service.config_mounts)
+            or len(audit_mounts) > 1
+            or any(role != "memory" or not m.host_visible or m.source is not None for m in audit_mounts)):
+        raise ValueError("Token proxy audit needs one owned host-visible memory state mount")
+    if any(m.builtin for m in service.state_mounts):
+        raise ValueError("builtin assets are read-only config mounts, not state mounts")
 
 
 def load_deployment(path: Path) -> DeploymentConfig:
@@ -520,6 +593,8 @@ def _load_deployment(path: Path) -> DeploymentConfig:
         memory = config.memories[shared.memory if shared else combo.memory]
         agent = config.agents[combo.agent]
         if memory.placement == "agent":
+            if memory.model_proxy and memory.model_proxy.embedding_base_url is None:
+                raise ValueError("Agent-hosted model_proxy needs an embedding endpoint")
             if (not combo.plugin_runtime or combo.memory_instance or combo.mock
                     or any(step.enabled for step in (combo.preparation.seed, combo.preparation.readiness, combo.preparation.warmup))):
                 raise ValueError("Agent-hosted memory requires a dedicated plugin runtime without shared services or preparation steps")
@@ -532,6 +607,8 @@ def _load_deployment(path: Path) -> DeploymentConfig:
                 raise ValueError("plugin_runtime requires agent_plugin with a dedicated Agent (no gateway pool)")
             from .deployment_plugins import deployment_adapter
             _, adapter = deployment_adapter(agent.skill, memory.skill)
+            if memory.model_proxy and memory.placement == "agent" and not adapter.get("MODEL_PROXY"):
+                raise ValueError("Plugin deployment adapter does not configure model_proxy routes")
             if adapter.get("MAX_SAMPLES"):
                 from .integration import build_benchmark_scenario
                 scenario = build_benchmark_scenario(combo.benchmark, str((root / combo.data_path).resolve()))

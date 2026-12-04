@@ -49,9 +49,35 @@ def _invoke_native(argv: list[str], *, env: dict[str, str], cwd: Path) -> int:
     return 0
 
 
+
+def _configure_memory_usage(env, memory, state, group, directory):
+    """Bind accounting to a new, exclusively owned memory instance."""
+    if env.get("MEMORY_BENCH_TOKEN_USAGE", "1").lower() in {"0", "false", "off"}:
+        return
+    if "MEMORY_BENCH_MEMORY_TOKEN_SOURCE" in env:
+        return
+    if memory.model_proxy:
+        from .deployment_compose import TOKEN_PROXY_SERVICE
+        audit_dir = directory / group.project_key / "state" / TOKEN_PROXY_SERVICE / "0" / "audit"
+        env.update(MEMORY_BENCH_MEMORY_TOKEN_SOURCE="model_proxy",
+                   MEMORY_BENCH_TOKEN_PROXY_EXCLUSIVE="1",
+                   MEMORY_BENCH_TOKEN_PROXY_AUDIT_DIR=str(audit_dir))
+        return
+    for index, mount in enumerate(memory.state_mounts):
+        if mount.token_proxy_audit:
+            audit_dir = directory / group.project_key / "state" / "memory" / str(index) / "audit"
+            env.update(MEMORY_BENCH_MEMORY_TOKEN_SOURCE="model_proxy",
+                       MEMORY_BENCH_TOKEN_PROXY_EXCLUSIVE="1",
+                       MEMORY_BENCH_TOKEN_PROXY_AUDIT_DIR=str(audit_dir))
+            return
+    if memory.skill == "ogmemory" and env.get("OGMEM_API_URL"):
+        env.setdefault("MEMORY_BENCH_OGMEMORY_EXCLUSIVE", "1")
+        env.setdefault("MEMORY_BENCH_OGMEMORY_CONTAINER", state.containers[group.project_key]["memory"])
+
 def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: DockerClient,
                    invoke: Callable[..., int] = _invoke_native,
-                   profiling_config: Path | None = None) -> int:
+                   profiling_config: Path | None = None, *,
+                   owned_experiment: bool = False) -> int:
     store = DeploymentStore(cwd)
     store.acquire_lock(name)
     try:
@@ -100,8 +126,8 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                 env.pop("MEMORY_BENCH_DEPLOYED_SAMPLE_GATEWAYS", None)
                 binding = state.plugin_runtimes.get(combo.id)
                 bindings = [binding] if binding else []
-                for name in combo.agent_services()[1:] if binding else ():
-                    bindings.append(state.plugin_runtimes[name])
+                for service_name in combo.agent_services()[1:] if binding else ():
+                    bindings.append(state.plugin_runtimes[service_name])
                 if binding:
                     from .deployment_plugins import plugin_environment
                     gateways = [plugin_environment(item, state, _child_url(group_ports, item["service"], agent),
@@ -118,6 +144,8 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                         env["MEMORY_BENCH_DEPLOYED_SAMPLE_GATEWAYS"] = json.dumps(gateways)
                     else:
                         env.update(gateways[0])
+                if owned_experiment and len(group.combinations) == 1:
+                    _configure_memory_usage(env, memory, state, group, store.directory(name))
                 argv = ["run", "--benchmark", combo.benchmark, "--agent", agent.skill,
                         "--memory-backend", memory.skill, "--memory-integration", combo.memory_integration,
                         "--data-path", str((group.source_root / combo.data_path).resolve()),
@@ -174,12 +202,12 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                     warmup = combo.preparation.warmup
                     if warmup.enabled:
                         results = {}
-                        for name in deployment_lifecycle._target_services(group, warmup.target, combo):
-                            target_id = state.containers[group.project_key].get(name)
+                        for service_name in deployment_lifecycle._target_services(group, warmup.target, combo):
+                            target_id = state.containers[group.project_key].get(service_name)
                             if not target_id:
-                                raise ValueError(f"unknown warmup target: {name}")
+                                raise ValueError(f"unknown warmup target: {service_name}")
                             docker.exec_json(target_id, warmup.command, timeout_seconds=warmup.timeout_seconds)
-                            results[name] = {"completed": True}
+                            results[service_name] = {"completed": True}
                         record["warmup"] = results
                     try:
                         rc = invoke(argv, env=env, cwd=cwd)
@@ -217,13 +245,13 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                         names = [f"agent_{combo.id.replace('-', '_')}_{n}"
                                  for n in range(1, combo.agent_replicas + 1)]
                         names.append(pool_name)
-                        for name in names:
-                            cid = state.containers[group.project_key][name]
+                        for service_name in names:
+                            cid = state.containers[group.project_key][service_name]
                             inspect = docker.inspect(cid)
                             if (inspect.get("Id") != cid or
                                 int(inspect.get("RestartCount", 0)) != state.restart_counts[cid] or
                                 inspect.get("State", {}).get("StartedAt", "") != state.start_times[cid]):
-                                raise ValueError(f"pooled service changed during run: {name}")
+                                raise ValueError(f"pooled service changed during run: {service_name}")
                         snapshot = deployment_lifecycle._pool_status(env[agent.client.endpoint_env])
                         expected_upstreams = {f"http://{name}:{agent.container_port}" for name in names[:-1]}
                         upstreams = snapshot.get("upstreams")

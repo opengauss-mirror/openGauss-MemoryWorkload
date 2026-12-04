@@ -5,13 +5,27 @@ import yaml
 
 from memory_bench_platform.deployment_lifecycle import deploy
 from memory_bench_platform.deployment_run import run_deployment
+from memory_bench_platform.deployment_store import DeploymentStore
 from test_deployment_config import fixture_config
 from test_deployment_lifecycle import RecordingDocker
 from test_deployment_compose import pooled_fixture
 
 
-def test_run_deployment_routes_each_combination_and_summarizes(tmp_path, monkeypatch):
+@pytest.mark.parametrize('shared', [True, False])
+def test_run_deployment_routes_each_combination_and_summarizes(tmp_path, monkeypatch, shared):
     path, raw = fixture_config(tmp_path)
+    raw["combinations"][0]["preparation"] = {
+        "warmup": {"enabled": True, "target": "agent", "command": ["warmup"]},
+    }
+    from memory_bench_platform import deployment_run
+    if not shared:
+        raw.pop("shared_memory_instances")
+        for combination in raw["combinations"]:
+            combination.pop("memory_instance")
+            combination["memory"] = "mem0"
+    directories = []
+    monkeypatch.setattr(deployment_run, "_configure_memory_usage",
+                        lambda env, memory, state, group, directory: directories.append(directory))
     path.write_text(yaml.safe_dump(raw))
     docker = RecordingDocker()
     deploy(path, tmp_path, docker)
@@ -22,8 +36,12 @@ def test_run_deployment_routes_each_combination_and_summarizes(tmp_path, monkeyp
         seen.append((argv, env.copy(), cwd))
         return 0
 
-    rc = run_deployment("suite", tmp_path, None, docker, invoke)
+    rc = run_deployment("suite", tmp_path, None, docker, invoke, owned_experiment=True)
     assert rc == 0
+    assert directories == ([] if shared else [DeploymentStore(tmp_path).directory("suite")] * 2)
+    lock = DeploymentStore(tmp_path)
+    lock.acquire_lock("suite")
+    lock.release_lock("suite")
     assert len(seen) == 2
     assert all("--sample-concurrency" not in argv and "--qa-concurrency" not in argv
                and "--judge-concurrency" not in argv for argv, _, _ in seen)
@@ -118,6 +136,14 @@ def test_pooled_run_uses_pool_url_and_detects_restart(tmp_path, monkeypatch):
     docker = RecordingDocker()
     state = deploy(path, tmp_path, docker)
     seen = []
+    released = []
+    release_lock = DeploymentStore.release_lock
+
+    def record_release(store, name):
+        released.append(name)
+        release_lock(store, name)
+
+    monkeypatch.setattr(DeploymentStore, "release_lock", record_release)
 
     def invoke(argv, *, env, cwd):
         seen.append(env.copy())
@@ -128,6 +154,7 @@ def test_pooled_run_uses_pool_url_and_detects_restart(tmp_path, monkeypatch):
     assert seen[0]["OPENCLAW_TRANSPORT"] == "http"
     assert seen[0]["OPENCLAW_POOL_ENABLED"] == "1"
     assert seen[0]["OPENCLAW_POOL_ROUTE_PREFIX"].endswith(":claw-common")
+    assert released == ["suite"]
 
     cid = state.containers[next(iter(state.projects))]["gateway_pool_claw_common"]
 
@@ -226,3 +253,28 @@ def test_review_incomplete_native_archive_does_not_abort_remaining_combinations(
     assert len(calls)==2
     summary=json.loads(next((tmp_path/'runs').glob('*/suite_summary.json')).read_text())
     assert all(c['experiment_evidence']['failure_kind']=='harness_failure' for c in summary['combinations'])
+
+
+def test_owned_proxy_audit_uses_memory_mount_and_respects_explicit_source(tmp_path):
+    from types import SimpleNamespace
+
+    from memory_bench_platform.deployment_config import Mount
+    from memory_bench_platform.deployment_run import _configure_memory_usage
+    memory = SimpleNamespace(skill="jiuwenmemory", model_proxy=None, state_mounts=[
+        Mount(target="/data"),
+        Mount(target="/tmp/workload-usage", host_visible=True, token_proxy_audit=True),
+    ])
+    group = SimpleNamespace(project_key="jiuwen")
+    env = {}
+    _configure_memory_usage(env, memory, None, group, tmp_path)
+    assert env["MEMORY_BENCH_MEMORY_TOKEN_SOURCE"] == "model_proxy"
+    assert env["MEMORY_BENCH_TOKEN_PROXY_EXCLUSIVE"] == "1"
+    assert env["MEMORY_BENCH_TOKEN_PROXY_AUDIT_DIR"] == str(
+        tmp_path / "jiuwen/state/memory/1/audit"
+    )
+
+    for explicit in ({"MEMORY_BENCH_MEMORY_TOKEN_SOURCE": "native"},
+                     {"MEMORY_BENCH_TOKEN_USAGE": "0"}):
+        options = explicit.copy()
+        _configure_memory_usage(options, memory, None, group, tmp_path)
+        assert options == explicit

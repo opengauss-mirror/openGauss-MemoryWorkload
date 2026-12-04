@@ -1,0 +1,101 @@
+schema: deployment/1
+env_file: .env
+local_images_only: true
+name: jiuwenmemory-direct-locomo
+agents:
+  claw:
+    skill: openclaw
+    image:
+      name: ${OPENCLAW_IMAGE}
+    command:
+    - openclaw
+    - gateway
+    - run
+    container_port: 18789
+    healthcheck_interval_seconds: 5
+    healthcheck:
+    - CMD
+    - node
+    - -e
+    - fetch('http://127.0.0.1:18789/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))
+    verify:
+      command:
+      - node
+      - -e
+      - (async()=>{if(!(await fetch(process.env.MEMORY_URL+'/healthz')).ok)throw Error('memory not ready');console.log(JSON.stringify({version:require('/app/package.json').version,endpoints:{MEMORY_URL:process.env.MEMORY_URL},reachable:{memory:true},effective_parameters:{}}))})().catch(e=>{console.error(e.message);process.exit(1)})
+      expected_version: 2026.6.9
+    client:
+      endpoint_env: OPENCLAW_GATEWAY_URL
+      environment_from:
+        OPENCLAW_GATEWAY_TOKEN: DIRECT_GATEWAY_TOKEN
+    environment:
+      OPENCLAW_CONFIG_PATH: /etc/openclaw.json
+    config_files:
+      runtime:
+        source: configs/openclaw-direct.json
+        target: /etc/openclaw.json
+        format: json
+        mode: '0644'
+        expand_env: true
+    service_endpoints:
+      MEMORY_URL: memory
+memories:
+  jiuwenmemory:
+    skill: jiuwenmemory
+    client:
+      endpoint_env: JIUWENMEMORY_API_URL
+      environment_from:
+        JIUWENMEMORY_API_KEY: MEMORY_API_KEY
+    image:
+      name: ${MEMORY_IMAGE}
+    container_port: ${MEMORY_PORT:int}
+    healthcheck:
+    - CMD
+    - python
+    - -c
+    - import urllib.request; urllib.request.urlopen('http://127.0.0.1:${MEMORY_PORT}/healthz',timeout=5)
+    environment:
+      MEMORY_CONFIG_TARGET: ${MEMORY_CONFIG_TARGET}
+    verify:
+      command:
+      - python
+      - -c
+      - import urllib.request; urllib.request.urlopen('http://127.0.0.1:${MEMORY_PORT}/healthz',timeout=5); import
+        json; print(json.dumps(dict(version='http-health/1', endpoints={}, reachable={}, effective_parameters={})))
+      expected_version: http-health/1
+    state_mounts:
+    - target: ${MEMORY_DATA_TARGET}
+    - target: /tmp/workload-usage
+      host_visible: true
+      token_proxy_audit: true
+    config_files:
+      runtime:
+        source: configs/jiuwenmemory-direct.json
+        target: ${MEMORY_CONFIG_TARGET}
+        format: json
+        expand_env: true
+      proxy:
+        source: configs/proxy.json
+        target: /config/proxy.json
+        format: json
+        expand_env: true
+    config_mounts:
+    - builtin: token_proxy
+      target: /app/token_proxy.py
+    command:
+    - sh
+    - -ec
+    - 'python -c ''from token_proxy import serve_owned; serve_owned("/config/proxy.json", "/tmp/workload-usage",
+      8799)'' &
+
+      exec python -m jiuwen_memory_entry.http_server --host 0.0.0.0 --port ${MEMORY_PORT} --auth-mode required "$MEMORY_CONFIG_TARGET"'
+combinations:
+- id: jiuwenmemory-openclaw
+  benchmark: ${BENCHMARK_ID:-locomo}
+  agent: claw
+  memory: jiuwenmemory
+  memory_integration: backend_direct
+  data_path: ${DATA_PATH}
+experiment:
+  fresh: true
+  cleanup_owned_deployment: true
