@@ -121,6 +121,97 @@ def test_legacy_analyze_outputs_unchanged(tmp_path):
     assert not (run_dir / "reports" / "profiling_analysis.json").exists()
 
 
+def test_flywheel_adds_stable_reports_without_changing_analysis(tmp_path):
+    from memory_bench_platform.flywheel.schema import validate_document
+
+    run = tmp_path / "findings"
+    _build_minimal_run(run)
+    first = analyze_run(run)
+    before = json.loads((run / "reports" / "analysis.json").read_text())
+    findings = json.loads((run / "reports" / "findings.json").read_text())
+    snapshot = json.loads((run / "reports" / "metric_snapshot.json").read_text())
+    assert first == before
+    assert "findings" not in first and "metric_snapshot" not in first
+    assert snapshot["validity"]["valid"] is False
+    assert first["observed_score"] == .5
+    second = analyze_run(run)
+    assert second == first
+    assert json.loads((run / "reports" / "findings.json").read_text()) == findings
+    validate_document(findings, "findings.schema.json")
+    assert (run / "reports" / "analysis.md").read_text().count("## 结论") == 1
+    assert (run / "reports" / "run_report.html").read_text().count('id="run-findings"') == 1
+    assert "0.5" in (run / "reports" / "analysis.md").read_text()
+
+
+def test_snapshot_failure_keeps_legacy_analysis_and_records_data_gap(tmp_path, monkeypatch):
+    from memory_bench_platform.flywheel import snapshot
+
+    run = tmp_path / "extractor-failure"
+    _build_minimal_run(run)
+    analyze_run(run)  # A stale successful extraction must not survive a failed refresh.
+
+    def fail(_):
+        raise RuntimeError("private answer https://private.example sk-private")
+
+    monkeypatch.setattr(snapshot, "write_snapshot", fail)
+    result = analyze_run(run)
+    assert result["observed_score"] == .5
+    assert (run / "reports" / "analysis.json").exists()
+    assert (run / "reports" / "analysis.md").exists()
+    assert (run / "reports" / "run_report.html").exists()
+    findings = json.loads((run / "reports" / "findings.json").read_text())
+    assert any(f["subject"]["target"] == "snapshot" and f["kind"] == "data_gap" for f in findings["findings"])
+    assert "private.example" not in json.dumps(findings)
+    assert not (run / "reports" / "metric_snapshot.json").exists()
+
+
+def test_findings_failure_does_not_interrupt_existing_reports(tmp_path, monkeypatch):
+    from memory_bench_platform.flywheel import findings
+
+    run = tmp_path / "findings-failure"
+    _build_minimal_run(run)
+
+    def fail(_):
+        raise RuntimeError("secret exception text")
+
+    monkeypatch.setattr(findings, "write_run_findings", fail)
+    result = analyze_run(run)
+    assert result["observed_score"] == .5
+    for name in ("analysis.md", "run_report.html"):
+        text = (run / "reports" / name).read_text()
+        assert "data_gap" in text and "secret exception text" not in text
+
+
+def test_native_analysis_automatically_writes_valid_snapshot(tmp_path):
+    from flywheel_fixtures import native_run
+
+    run = native_run(tmp_path)
+    analysis = analyze_run(run)
+    snapshot = json.loads((run / "reports/metric_snapshot.json").read_text())
+    assert analysis["primary_score"] == .5
+    assert snapshot["quality"]["primary_score"] == .5
+    assert snapshot["validity"]["valid"] is True
+    assert snapshot["performance"]["source"] == "step_timing"
+
+
+def test_malformed_stage_refresh_cannot_leave_old_supported_findings(tmp_path):
+    from flywheel_fixtures import native_run, put
+
+    run = native_run(tmp_path)
+    profile = {"run_id": "run-1", "trace": {"validity": "valid"}, "bottleneck_candidates": [
+        dict(operation="search", stage="vector_search", stage_p95_ms=80, client_p95_ms=100, confidence="supported")
+    ]}
+    put(run, "reports/profiling_analysis.json", profile)
+    analyze_run(run)
+    assert any(f["confidence"] == "supported" for f in json.loads((run / "reports/findings.json").read_text())["findings"])
+    profile["bottleneck_candidates"][0]["stage"] = "\ud800"
+    (run / "reports/profiling_analysis.json").write_text(json.dumps(profile))
+    result = analyze_run(run)
+    assert result["primary_score"] == .5
+    assert not (run / "reports/findings.json").exists()
+    assert "data_gap" in (run / "reports/run_report.html").read_text()
+
+
 def test_marked_incomplete_profile_is_not_silently_ignored(tmp_path):
     import pytest
     run_dir = tmp_path / "incomplete"
