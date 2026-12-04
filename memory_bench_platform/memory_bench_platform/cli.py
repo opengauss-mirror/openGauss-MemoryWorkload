@@ -1278,6 +1278,7 @@ def _main(args, parser) -> None:
                     "memory_plugin_id": run_contract["selection"].get("memory_plugin_id"),
                     "version_overrides": version_overrides or None,
                     "profiling": ({"mode": profiling_config.mode,
+                                   "phases": list(profiling_config.phases),
                                    "hardware": profiling_config.hardware.model_dump(),
                                    "quality_gates": profiling_config.quality_gates.model_dump()}
                                   if profiling_config is not None else None),
@@ -1822,6 +1823,15 @@ def _main(args, parser) -> None:
         steps.append(lifecycle_step)
     if lifecycle_result is not None:
         workflow_output["step_results"].append(lifecycle_result)
+        attempt = StepResultRecord(**{
+            key: getattr(lifecycle_result, key) for key in
+            ("step_result_id", "step_id", "attempt", "status", "exit_code",
+             "started_at", "ended_at", "duration_ms")})
+        for key in ("started_at", "ended_at"):
+            stamp = getattr(attempt, key)
+            if stamp is not None:
+                setattr(attempt, key, stamp.astimezone(timezone.utc))
+        workflow_output.setdefault("step_attempts", []).append(attempt)
     workflow_output["traces"].extend(lifecycle_traces)
     if lifecycle_metric is not None:
         workflow_output["metrics"].append(lifecycle_metric)
@@ -1867,6 +1877,11 @@ def _main(args, parser) -> None:
         run_dir,
         "records/step_results.json",
         [item.model_dump(mode="json") for item in workflow_output["step_results"]],
+    )
+    storage.write_json_record(
+        run_dir,
+        "records/step_attempts.json",
+        [item.model_dump(mode="json") for item in workflow_output.get("step_attempts", [])],
     )
     storage.write_json_record(
         run_dir,

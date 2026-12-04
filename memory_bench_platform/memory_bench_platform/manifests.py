@@ -2,7 +2,38 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class MeanReduction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    group_by: list[Literal["sample", "category"]]
+    operation: Literal["mean"]
+
+    @model_validator(mode="after")
+    def unique_groups(self):
+        if len(set(self.group_by)) != len(self.group_by):
+            raise ValueError("duplicate aggregation group")
+        return self
+
+
+class QualityAggregation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
+    version: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
+    reductions: list[MeanReduction] = Field(min_length=1, max_length=3)
+
+    @model_validator(mode="after")
+    def ordered_means(self):
+        previous = {"sample", "category", "score"}
+        for reduction in self.reductions:
+            current = set(reduction.group_by)
+            if not current < previous:
+                raise ValueError("aggregation must remove grouping dimensions")
+            previous = current
+        if previous:
+            raise ValueError("aggregation must end with a global mean")
+        return self
 
 
 class VersionTarget(BaseModel):
@@ -103,6 +134,17 @@ class BenchmarkManifest(BaseModel):
     requirements: dict[str, Any] = Field(default_factory=dict)
     evaluation: dict[str, Any] = Field(default_factory=dict)
     integration: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_quality_aggregation(self):
+        if "aggregation" in self.evaluation:
+            QualityAggregation.model_validate(self.evaluation["aggregation"])
+            if (self.evaluation.get("capability") != "scored"
+                    or self.evaluation.get("score_kind") not in ("binary", "continuous")
+                    or not isinstance(self.evaluation.get("primary_metric"), str)
+                    or not self.evaluation["primary_metric"]):
+                raise ValueError("aggregation requires an explicit scored quality contract")
+        return self
 
     @model_validator(mode="before")
     @classmethod

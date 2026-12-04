@@ -117,6 +117,7 @@ def _execute_case(
         steps_by_case.setdefault(step.case_id, []).append(step)
 
     step_results: list[StepResultRecord] = []
+    step_attempts: list[StepResultRecord] = []
     traces: list[TraceEventRecord] = []
     judge_results: list[JudgeResult] = []
     metrics: list[MetricRecord] = []
@@ -425,6 +426,18 @@ def _execute_case(
                 if final_result is None:
                     raise RuntimeError(f"step result missing for {step.step_id}")
 
+                # Keep final results for execution/judging; archive every terminal
+                # attempt separately without duplicating business output.
+                attempt_record = StepResultRecord(**{
+                    key: getattr(final_result, key) for key in
+                    ("step_result_id", "step_id", "attempt", "status", "exit_code",
+                     "started_at", "ended_at", "duration_ms")})
+                for key in ("started_at", "ended_at"):
+                    stamp = getattr(attempt_record, key)
+                    if stamp is not None:
+                        setattr(attempt_record, key, stamp.astimezone(timezone.utc))
+                step_attempts.append(attempt_record)
+
                 if (session_step and isinstance(session_key, str) and session_key and
                         final_result.status == "failed" and resolution_error is None and step.gate_policy == "hard"):
                     failed_session_steps[step.step_id] = session_key
@@ -677,6 +690,7 @@ def _execute_case(
 
     return {
         "step_results": step_results,
+        "step_attempts": step_attempts,
         "traces": traces,
         "judge_results": judge_results,
         "metrics": metrics,
@@ -687,7 +701,7 @@ def _execute_case(
     }
 
 
-_RESULT_FIELDS = ("step_results", "traces", "judge_results", "metrics", "artifacts")
+_RESULT_FIELDS = ("step_results", "traces", "judge_results", "metrics", "artifacts", "step_attempts")
 
 
 def _judge_case(run_id, case, judge_input, runtime_context):
@@ -909,7 +923,7 @@ def execute_cases(*, run_id: str, agent_id: str, memory_id: str | None = None,
         target = progress / (hashlib.sha256(case.case_id.encode()).hexdigest() + ".json")
         payload = {"case_id": case.case_id, "execution_status": output["_execution_status"],
                    "judge_pending": output["_judge_job"] is not None,
-                   **{key: [item.model_dump(mode="json") for item in output[key]] for key in _RESULT_FIELDS}}
+                   **{key: [item.model_dump(mode="json") for item in output.get(key, [])] for key in _RESULT_FIELDS}}
         temporary = target.with_suffix(".tmp")
         temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(target)
@@ -1056,4 +1070,4 @@ def execute_cases(*, run_id: str, agent_id: str, memory_id: str | None = None,
         from .profiling_run import mark_phase_unavailable
         mark_phase_unavailable(phase_sink)
     # Stable report order is independent of completion order.
-    return {key: [item for case in cases for item in outputs[case.case_id][key]] for key in _RESULT_FIELDS}
+    return {key: [item for case in cases for item in outputs[case.case_id].get(key, [])] for key in _RESULT_FIELDS}

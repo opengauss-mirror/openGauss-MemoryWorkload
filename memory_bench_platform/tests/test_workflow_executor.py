@@ -125,6 +125,7 @@ def test_workflow_retries_failed_step(monkeypatch, tmp_path: Path):
     )
     assert attempts["count"] == 2
     assert output["step_results"][0].attempt == 2
+    assert [(r.attempt,r.status) for r in output["step_attempts"]] == [(1,"failed"),(2,"passed")]
     assert output["judge_results"][0].passed is True
 
 

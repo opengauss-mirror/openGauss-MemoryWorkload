@@ -344,6 +344,7 @@ def build_run_contract(
             **(memory.model_dependencies if memory is not None else {}),
         },
         "judge_runtime": judge_runtime,
+        "evaluation": dict(benchmark.evaluation),
         "evaluation_validity": {
             "minimum_coverage": float(benchmark.evaluation.get("minimum_coverage", 1.0)),
             "minimum_checkpoint_ready_rate": float(
