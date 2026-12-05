@@ -362,11 +362,13 @@ def test_full_counts_and_percentiles_survive_sample_retention(tmp_path):
     assert metric["success_rate"] == 1 / 10001
     assert len(metric["samples_ms"]) == 10000
     assert metric["samples_truncated"] is False
+    assert metric.get("duration_count") == 10000
     rows[0]["duration_ms"] = 0
     put(run, "records/step_results.json", rows)
     metric = build_snapshot(run)["performance"]["metrics"]["step:memory:recall"]
     assert metric["count"] == 10001 and len(metric["samples_ms"]) == 10000
     assert metric["samples_truncated"] is True
+    assert metric.get("duration_count") == 10001
     assert metric["p95_ms"] == 9500
 
 
@@ -923,3 +925,11 @@ def test_performance_only_cannot_use_summary_from_another_run(tmp_path):
     performance_only_context(run)
     put(run, "reports/summary.json", dict(run_id="another-run", status="passed"))
     assert build_snapshot(run)["validity"]["valid"] is False
+
+
+def test_profiling_archives_valid_duration_count_before_sampling(tmp_path):
+    run = native_run(tmp_path)
+    profiling(run)
+    metric = build_snapshot(run)["performance"]["metrics"]["recall"]
+    assert metric["count"] == 2 and metric["success_rate"] == 0.5
+    assert metric.get("duration_count") == 2
