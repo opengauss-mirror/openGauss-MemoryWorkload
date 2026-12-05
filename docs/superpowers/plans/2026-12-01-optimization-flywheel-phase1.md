@@ -10,7 +10,7 @@
 
 **Spec:** [2026-12-01-optimization-flywheel-phase1-design.md](../specs/2026-12-01-optimization-flywheel-phase1-design.md)，以 2026-12-02 修订后的 §5–7 为准。
 
-**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1–4 的实现与验证记录见 §6；Task 5–10 尚未实现，未进行真实性能测量。
+**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1–5 的实现与验证记录见 §6；Task 6–10 尚未实现，未进行真实性能测量。
 
 ## Global Constraints
 
@@ -28,7 +28,7 @@
 - 五份 schema 对嵌套对象及动态映射值做明确约束，写前校验；不复制业务内容、日志、凭据、endpoint、主机身份或绝对路径，baseline 的 git user.name 为明确例外，不含邮箱。
 - compare.inputs 包含完整不可变快照及原注册表文件；基线更新/原 run 删除后仍可重算。注册表锁内复核 SHA，以唯一临时文件 + os.replace 写入。
 - 保留原模块布局、两份 package 注册和旧 experiment/1 读取兼容；不新增调参、tunables、外部 timing 提取器、多用户提取器、自动确认、自动晋升、CI 或告警。
-- 当前实现范围为 Task 1–4；不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
+- 当前实现范围为 Task 1–5；不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
 
 ## Review Focus
 
@@ -142,11 +142,11 @@
 
 **Interfaces:** `build_run_findings(run_dir: Path, snapshot: dict, *, min_coverage: float = 0.95) -> dict`；`render_run_findings_markdown(findings: dict) -> str`；`render_run_findings_html(findings: dict) -> str`。findings 的 ID 为 `sha256(kind + '|' + canonical_json(subject))[:16]`。
 
-- [ ] **Step 1: 写失败测试。** bottleneck 的 supported/hypothesis 原样继承；缺 extractor、未冻结协议、无效 trace、低覆盖率或缺评分产生 data_gap；每项 evidence 指向真实归档文件与 JSON Pointer。提取器抛异常后 `analyze_run()` 仍产出既有报告与 data_gap。连续分析两次，findings ID 不变，Markdown/HTML 只有一个结论区，analysis 返回字段不变。
-- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_findings.py memory_bench_platform/tests/test_result_analysis.py -q`。
-- [ ] **Step 3: 实现薄集成。** 在 `write_analysis_json()` 后生成 snapshot/findings，随后把片段加入既有 Markdown/HTML。只映射 bottleneck 的受控字段和数值，不复制自由文本详情；`next_experiment` 使用模板，`suggested_change` 恒 null。旧外部归档不接 timing_report 提取器，只产出已支持字段和数据缺口。不要重构现有分析代码。
-- [ ] **Step 4: 验证 green。** 运行同一测试命令；保留故障 run 的既有 observed score 展示，同时快照 validity 仍阻止其用于正常性能判定。
-- [ ] **Step 5: 提交。** 建议 `feat: add structured run findings and report conclusions`。
+- [x] **Step 1: 写失败测试。** bottleneck 的 supported/hypothesis 原样继承；缺 extractor、未冻结协议、无效 trace、低覆盖率或缺评分产生 data_gap；每项 evidence 指向真实归档文件与 JSON Pointer。提取器抛异常后 `analyze_run()` 仍产出既有报告与 data_gap。连续分析两次，findings ID 不变，Markdown/HTML 只有一个结论区，analysis 返回字段不变。
+- [x] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_findings.py memory_bench_platform/tests/test_result_analysis.py -q`。
+- [x] **Step 3: 实现薄集成。** 在 `write_analysis_json()` 后生成 snapshot/findings，随后把片段加入既有 Markdown/HTML。只映射 bottleneck 的受控字段和数值，不复制自由文本详情；`next_experiment` 使用模板，`suggested_change` 恒 null。旧外部归档不接 timing_report 提取器，只产出已支持字段和数据缺口。不要重构现有分析代码。
+- [x] **Step 4: 验证 green。** 运行同一测试命令；保留故障 run 的既有 observed score 展示，同时快照 validity 仍阻止其用于正常性能判定。
+- [x] **Step 5: 提交。** 建议 `feat: add structured run findings and report conclusions`。
 
 ### Task 6：实现完整 attempt 记账与受控比较 gates
 
@@ -341,10 +341,58 @@ PR #36 追加检视修复（207044012、207044150）：两项意见均已复现�
 - step_attempts 只新增终结 attempt 的计时元数据，不复制业务输出；既有 step_results、重试和评分语义保留。skipped/pending/running 不计；失败重试进入完整 count/success_rate，最多留存 10000 个确定性延迟样本，无可靠时间窗则 QPS=null。旧归档缺失早期 attempt 时明确不可用。
 - profiling 使用 load_client_events、归档半开阶段窗口及去重，忽略 trace.validity 对性能来源的干扰。通用 production-replay 分支记录实际读取路径；混合 native/replay 或专用多用户来源明确保留缺口。现有 native profiling events 只反映最终重试，有重试时标 incomplete_retry_events 并回退完整 step attempts，避免改变旧 profiling 报告或将幸存样本冒充全部请求；不混合两种来源补指标。
 - 资源只取已有归档字段：有效 host cpu_idle_avg 可推导 cpu_mean_pct=100-idle，mem_used_peak_mb 保留宿主 used memory 的原语义；不冒充进程 RSS。无时区或无法转 UTC 的时间为 null，损坏/缺失文件产生稳定原因码，不复制异常内容。拒绝报告目录符号链接越出归档。
-- Task 5 的自动报告接入、Task 6–10 的比较/晋升/重复实验仍未实现。
+- Task 4 完成时尚未接入自动报告；Task 5 的接线记录见下文，Task 6–10 的比较/晋升/重复实验仍未实现。
 
 Task 4 验证：本地扩展测试 411 通过、1 项 Docker 环境跳过；两种 wheel 安装后分别通过 345 项契约、统计、快照、BEAM 与真实重试执行测试，并加载校验全部 5 份 Schema。Mac Python 3.11 与 openGauss237 ARM Python 3.13 的快照验证向量 SHA-256 一致；远端 423 个相关源码和数据文件与本地一致。openGauss237 全量回归 1967 通过、3 项既有 CLI argv NameError 失败；失败集合与修复前 90e3cb1/00dca2c 的 1890 通过、3 项失败一致，无新增失败。实际 Docker reset/probe 测试也在该环境执行。远端日志：/home/fangt/flywheel-task4-90e3cb1/platform-final.log。
 
 PR #37 追加检视修复（207086433、207086537）：两项代码问题均成立。插件 finalize 的终结计时元数据现同时写入 step_attempts，成功/失败均沿正常 CLI 路径验证；既有最终结果、执行判定及业务输出归档不变。质量核对新增 case_passed/case_failed、raw_benchmark_score、benchmark_score 及 full_score_pass_rate，并检查原生 resource_summary.evaluation 副本。二元主分按原生摘要四位小数精度核对，连续主分保留原聚合精度；通过率独立按通过/失败题数核对，不与 BEAM 连续主分混同。无效运行被置 null 的 benchmark_score 不补成 0，保留可复核的原始观察分。提取器版本更新为 snapshot/1.1。
 
 本轮本地专项 161 通过；两种 wheel 安装后各 364 通过并校验全部 5 份 Schema。Mac/ARM 快照验证向量 SHA-256 一致，423 个相关源码和数据文件一致。openGauss237 全量回归 1986 通过、3 项既有 CLI argv NameError 失败，失败集合与 c757e88 的 1967 通过、3 项失败完全一致，无新增失败。远端日志：/home/fangt/flywheel-pr37-review/platform-final.log。
+
+### Task 5 实现口径（2026-12-04）
+
+- 新增只读单 run findings 与独立 Markdown/HTML 片段。findings ID 为 `sha256(kind + "|" + canonical_json(subject))[:16]`，按 ID 排序并合并重复证据；仅继承 profiling 候选的受控操作、阶段、有限非负数值和 supported/hypothesis，不复制自由文本、端点或候选自带建议。未知阶段及不符合部署 ID 格式的组合名只保存哈希。
+- 快照须已落盘且与传入值一致；每条 evidence 使用真实归档内相对路径与可解析的 JSON Pointer。显式属于其他 run 的 profiling 报告不发布候选；无 run_id 的旧报告仍兼容。数值冲突、畸形候选、提取器缺失/失败、未冻结协议、无效 trace、无效 run 和评分不完整均保留 data_gap；min_coverage 仅控制告知，完整评分要求仍为 1.0。单 run 不产生提升、回退或晋升结论。
+- `analyze_run` 在写 analysis.json 后增加薄接线，原返回对象、评分、故障运行 observed_score 和旧报告主体不变。新快照提取失败仍产出安全的数据缺口；findings 刷新失败清除旧结论，报告显示稳定的缺口模板，不复制异常原文。findings 写前校验并以唯一临时文件原子替换；归档外符号链接不读取、不覆盖。
+- 独立只读检视发现的四项问题均经 RED→GREEN 修复：错误 run 的 profiling 候选、刷新失败后的旧 findings、无真实根文件的证据引用、异常组合标签泄露。没有延期的检视项。Task 6–10 和外部 timing/专用多用户提取器仍不在本次范围。
+- 对照干净上游 eef3049 的原生成功、无效运行、旧外部归档、profiling 四类归档：analysis 返回值和 analysis.json 完全一致；去掉新增结论片段后，既有 Markdown/HTML 也完全一致。
+- 本地 Task 5 / result_analysis 定向 75 项通过；两个入口构建的 wheel 隔离安装后分别 439 项通过，均从安装包加载全部五份 Schema。
+
+本地 macOS 全量：2015 passed、11 项既有失败、1 项 `test_real_docker_reset_and_probe` 因未设置测试镜像而跳过；该真实 Docker 用例在 ARM 执行。这 11 项均在干净 eef3049 上逐项复现，最终失败集合一致。具体失败：
+
+- `tests/test_e2e_stub_run.py::test_stub_run_creates_run_json_and_summary`
+- `tests/test_external_entrypoints.py::test_external_runner_missing_output_becomes_failed_summary`
+- `tests/test_external_entrypoints.py::test_cli_run_openclaw_import_entrypoint_copy_mode_builds_platform_report`
+- `tests/test_external_entrypoints.py::test_external_runner_receives_version_override_env`
+- `tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected`
+- `tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes`
+- `tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user`
+- `tests/test_resource_monitor.py::test_resource_monitor_prepares_clusterbench_style_csv_files`
+- `tests/test_resource_monitor.py::test_resource_monitor_background_sampling_writes_multiple_rows`
+- `tests/test_resource_monitor.py::test_resource_monitor_cpu_sampling_uses_delta_between_snapshots`
+- `tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_use_deltas`
+
+openGauss237（aarch64 / Python 3.13）最终平台全量：2024 passed、3 项既有 CLI `argv` NameError 失败、1 项既有 SyntaxWarning，无 skip。与 eef3049（代码树等同 e348aa1）的 1986 passed / 同样 3 项失败基线比较，失败集合和类型一致，无新增失败；新增 38 项用例均通过。实际 Docker reset/probe 用例在 ARM 执行。两侧 343 个相关源码/数据文件哈希一致；Mac Python 3.11 与 ARM Python 3.13 的快照/findings 验证向量 SHA-256 均为 `fa12ba6bad65c045afae1d90192cb04f799fe904332c60c444a6ef10ef0649fd`。远端最终日志：`/home/fangt/flywheel-task5-eef3049/platform-final-reviewed.log`。测试副本之后只更新本文验证记录，业务源码未改。
+
+### PR #38 检视修复（2026-12-05）
+
+- 检视意见 207154329 的两项及 207154643 均经额外用例确认：纯性能运行漏报正确性缺口、快照清理异常绕过旧 findings 失效处理、仅余旧 profiling 摘要时仍继承 supported 候选。三项都需要处理。
+- `performance_only` 的 failed / unavailable / 未执行检查现在生成引用 `/quality/correctness_checks/<index>` 的 data_gap；完全缺少检查也明确告知。检查标识仅保留哈希。已通过的纯性能检查仍不要求质量评分，也不改变原快照 validity、评分或运行判定。
+- 快照生成及其失败清理一起纳入 findings 失效保护。快照路径异常为目录时不递归删除该目录；旧 findings 被清除，原分析与报告仍保留并显示缺口。
+- findings 使用 profiling 分析器的只读核验结果，重算实际归档并核对旧摘要；原始证据缺失、摘要冲突或归档外符号链接均不发布旧候选。新增 keyword-only `write_reports=False` 供只读核验使用；默认 True 路径维持既有报告写入和错误处理。只读核验不改任何归档文件，代价是额外读取 profiling 证据。
+- 正向候选测试改为真实原生请求、阶段、trace 和采集元数据 fixture；覆盖 supported/hypothesis、匿名化与重排去重。新增正确性检查、清理异常、旧摘要重分析和归档外证据用例。
+- 本地相关定向 208 项通过；四类归档与干净基线对照，原 analysis 返回值、JSON 及原报告主体均一致。
+
+两种入口重建 wheel 并隔离安装后分别 464 项通过，五份 Schema 从安装包加载校验；包内相关代码与测试副本一致。Mac Python 3.11 / ARM Python 3.13 的真实候选、正确性检查和旧摘要验证向量 SHA-256 均为 `3a7a171c01bdab27ee54ba096350c9ec26bf971e7524d56305a29c701a69434f`，343 个相关源码/数据文件哈希一致。
+
+本轮 openGauss237 最终平台全量：2034 passed、3 项既有 CLI `argv` NameError 失败、1 项既有 SyntaxWarning、无 skip，耗时 318.10s。与修复前 e85b4bd（2024 passed、同样 3 项失败）的失败集合和类型完全一致，新增 10 项用例均通过；实际 Docker reset/probe 已执行。测试后 343 个源码/数据哈希不变，仅追加本验证记录。远端日志：`/home/fangt/flywheel-pr38-review/platform-final.log`。
+
+### PR #38 追加归档边界修复（2026-12-05）
+
+- 意见 207159689、207159773 指向同一问题，实测均成立：`_verified_profile` 的预读边界名单遗漏 `profiling_client_events.jsonl`，导致快照拒绝该归档外符号链接时，findings 仍能读取它并发布 supported 候选。
+- 仅在既有校验名单中补上原生客户端事件文件，不改公共事件加载器、评分、运行判定或原分析报告。现有归档边界测试增加该文件；新增用例先失败，再修复通过。
+- 本地相关定向 209 项通过；四类归档对照确认原 analysis 返回值、JSON 与旧报告主体保持一致。
+
+两个入口重建 wheel 后隔离安装验证各 465 项通过，全部五份 Schema 可加载校验；包内 findings 源码与测试副本一致。包含原生事件符号链接反例的 Mac/ARM 快照/findings 向量 SHA-256 同为 `2fe2380a1bbc3685aeadf53bfb1d4e8b72ac265e944379a7f8f9ba4534fb53e2`，343 个相关源码/数据文件哈希一致。
+
+本轮 openGauss237 平台全量：2035 passed、3 项既有 CLI `argv` NameError 失败、1 项既有 SyntaxWarning、无 skip，耗时 210.01s。与修复前 4b3b744 的 2034 passed / 同样 3 项失败比较，失败集合和类型完全一致，无新增失败；实际 Docker reset/probe 已执行。测试后源码/数据哈希保持一致，仅更新验证记录。远端日志：`/home/fangt/flywheel-pr38-round2/platform-final.log`。

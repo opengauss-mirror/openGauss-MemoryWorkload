@@ -56,6 +56,20 @@ def test_reanalysis_rebuilds_same_report(tmp_path):
     assert "Overall" in (run / "reports" / "profiling_analysis.html").read_text()
 
 
+def test_readonly_verification_recomputes_without_writing_reports(tmp_path):
+    run = _fixture(tmp_path)
+    def files():
+        return {p.relative_to(run): p.read_bytes() for p in run.rglob("*") if p.is_file()}
+    before = files()
+    checked = analyze_profiling_archive(run, write_reports=False)
+    assert checked.summary["overall"]["ingest"]["qps"] == 1.0
+    assert files() == before
+    written = analyze_profiling_archive(run)
+    before = files()
+    assert analyze_profiling_archive(run, write_reports=False).summary == written.summary
+    assert files() == before
+
+
 def test_not_applicable_drain_does_not_mark_hardware_incomplete(tmp_path):
     run = _fixture(tmp_path)
     with (run / "phase_events.jsonl").open("a") as stream:

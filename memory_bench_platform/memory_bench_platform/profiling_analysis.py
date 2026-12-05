@@ -204,7 +204,8 @@ def _model_mode(run_dir: Path) -> str:
     return "unavailable"
 
 
-def analyze_profiling_archive(run_dir: Path) -> ProfilingAnalysis | None:
+def analyze_profiling_archive(run_dir: Path, *, write_reports: bool = True) -> ProfilingAnalysis | None:
+    """Recompute archived evidence; callers can verify without refreshing reports."""
     archive = load_profile_archive(run_dir)
     if archive is None:
         return None
@@ -234,5 +235,5 @@ def analyze_profiling_archive(run_dir: Path) -> ProfilingAnalysis | None:
     report_path = run_dir / "reports" / "profiling_analysis.json"
     if report_path.is_file() and json.loads(report_path.read_text(encoding="utf-8")) != summary:
         raise ValueError("profiling report disagrees with archived evidence")
-    paths = write_profiling_reports(run_dir, summary)
+    paths = write_profiling_reports(run_dir, summary) if write_reports else {}
     return ProfilingAnalysis(summary, paths)

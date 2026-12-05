@@ -164,11 +164,24 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
         analysis["profiling"] = {"status": profile.summary["trace"]["validity"],
                                  "report": profile.report_paths["html"]}
     write_analysis_json(run_dir, analysis)
+    from .flywheel.findings import write_run_findings
+    from .flywheel.report import render_run_findings_html, render_run_findings_markdown
+
+    try:
+        findings = write_run_findings(run_dir)
+        conclusions_md = render_run_findings_markdown(findings)
+        conclusions_html = render_run_findings_html(findings)
+    except Exception:
+        # Derived evidence must not prevent the existing analysis reports.
+        conclusions_md = "\n## 结论\n\ndata_gap：结论证据生成失败，原始分析仍保留；请检查归档后重新分析。\n"
+        conclusions_html = '<section id="run-findings" class="card"><h2>结论</h2><p>data_gap：结论证据生成失败，原始分析仍保留；请检查归档后重新分析。</p></section>'
     markdown = _render_analysis_markdown(analysis)
     page = _render_analysis_html(analysis)
     if profile is not None:
         markdown += "\n[Profiling analysis](profiling_analysis.html)\n"
         page = page.replace("</body>", "<p><a href='profiling_analysis.html'>Profiling analysis</a></p></body>")
+    markdown += conclusions_md
+    page = page.replace("</body>", conclusions_html + "</body>")
     write_analysis_markdown(run_dir, markdown)
     write_run_report_html(run_dir, page)
     return analysis

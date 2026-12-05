@@ -215,3 +215,29 @@ def profiling(run):
     (run / "profiling_client_events.jsonl").write_text(
         "".join(json.dumps(e) + "\n" for e in events)
     )
+
+
+def profiled_run(root, *, confidence="supported", stage="vector_search"):
+    """Native archive with a real, reproducible internal-stage candidate."""
+    from memory_bench_platform.profiling_analysis import analyze_profiling_archive
+
+    run = native_run(root)
+    profiling(run)
+    (run / "reports/profiling_analysis.json").unlink()
+    event = dict(run_id="run-1", request_id="request-1", operation="search",
+                 status="ok", started_utc="2026-12-01T10:00:00Z",
+                 ended_utc="2026-12-01T10:00:00.100Z")
+    clients = [event]
+    if confidence == "hypothesis":
+        clients.append({**event, "request_id": "request-2"})
+    (run / "profiling_client_events.jsonl").write_text(
+        "".join(json.dumps(e) + "\n" for e in clients))
+    put(run, "profiling/stage_map.json", {"schema": "stage-map/1", "stages": {
+        "leaf": dict(category=stage, role="leaf", operation="search")}})
+    span = dict(kind="memory_perf", run_id="run-1", instance_id="memory-1",
+                user_id=None, request_id="request-1", operation="search", stage="leaf",
+                span_role="leaf", span_id="span-1", duration_ms=80, status="ok",
+                prompt="private answer https://private.example sk-private")
+    (run / "profiling/perf_trace_events.jsonl").write_text(json.dumps(span) + "\n")
+    analyze_profiling_archive(run)
+    return run
