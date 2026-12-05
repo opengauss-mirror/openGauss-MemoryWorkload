@@ -1004,7 +1004,7 @@ def _compare(a_group, b_group, name, opt):
     policy = opt.policy()
     policy_hash = sha256_json(policy) if policy else None
     reasons = list(a["reasons"] + b["reasons"])
-    drift, diffs = _comparability(a["snapshots"], b["snapshots"])
+    drift, diffs = _comparability(a["runs"], b["runs"])
     reasons.extend(drift)
     overlap = {s["run_id"] for s in a["snapshots"]} & {
         s["run_id"] for s in b["snapshots"]
@@ -1152,7 +1152,7 @@ def _compare(a_group, b_group, name, opt):
             else "moderate"
         )
     )
-    first = next(iter(a["snapshots"] + b["snapshots"]), None)
+    first = next(iter(a["runs"] + b["runs"] + a["snapshots"] + b["snapshots"]), None)
     benchmark = first["fingerprint"]["workload"]["benchmark_id"] if first else None
     prefix = (
         benchmark

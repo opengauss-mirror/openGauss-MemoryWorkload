@@ -1430,3 +1430,75 @@ def test_explicit_default_effect_preserves_other_inherited_thresholds(template):
     assert row["comparison_policy"]["min_effect"] == 0.05
     assert row["metrics"]["step:memory:recall"]["verdict"] == "improved"
     assert row["verdict"] == "inconclusive" and not row["policy_predeclared"]
+
+
+@pytest.mark.parametrize("side", ["baseline", "candidate"])
+@pytest.mark.parametrize(
+    "failure,want",
+    [
+        ("harness_failure", "improved"),
+        ("system_failure", "regressed"),
+        ("unknown_failure", "inconclusive"),
+    ],
+)
+def test_excluded_snapshot_cannot_change_numeric_comparability(
+    template, side, failure, want
+):
+    a, b = cohort(template, "b"), cohort(template, "c", latency=80)
+    extra = cohort(template, "a-excluded", count=1)
+    attempt = {
+        **extra.attempts[0],
+        "round": 4,
+        "status": "failed",
+        "failure_kind": failure,
+    }
+
+    def attach(group, with_snapshot):
+        inputs = group.inputs
+        if with_snapshot:
+            snapshot = deepcopy(extra.inputs[0].snapshot)
+            snapshot["validity"].update(
+                valid=False, excluded_reason="execution_failure"
+            )
+            snapshot["execution"].update(
+                failure_kind=failure, declared_policy_sha256=None
+            )
+            snapshot["protocol"] = None
+            snapshot["fingerprint"]["workload"].update(
+                benchmark_id="foreign", protocol_sha256=None
+            )
+            snapshot["fingerprint"]["variant"]["image_ids"]["agent"] = (
+                "sha256:" + "b" * 64
+            )
+            inputs += (
+                SnapshotInput(
+                    snapshot, extra.inputs[0].source_ref, sha256_json(snapshot)
+                ),
+            )
+        return replace(
+            group, inputs=inputs, attempts=group.attempts + (attempt,), planned_count=4
+        )
+
+    without, with_snapshot = [
+        (
+            compare(attach(a, stored), b)
+            if side == "baseline"
+            else compare(a, attach(b, stored))
+        )
+        for stored in (False, True)
+    ]
+    assert without["verdict"] == with_snapshot["verdict"] == want
+    for field in (
+        "workload",
+        "baseline_key",
+        "variant_diff",
+        "quality_gate",
+        "metrics",
+        "reliability_gate",
+    ):
+        assert with_snapshot[field] == without[field]
+    counts = with_snapshot["reliability_gate"][side]
+    assert counts["attempted"] == 4 and counts["completed"] == 3
+    assert counts[failure.replace("_failure", "_failures")] == 1
+    assert len(with_snapshot["excluded_runs"]) == 1
+    assert with_snapshot["excluded_runs"][0]["failure_kind"] == failure

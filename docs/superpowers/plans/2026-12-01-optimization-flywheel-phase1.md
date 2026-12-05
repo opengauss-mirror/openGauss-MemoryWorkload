@@ -428,3 +428,14 @@ openGauss237（aarch64 / Python 3.13）最终平台全量：2143 passed、3 项�
 本轮验证：比较/快照/Schema 专测 341 passed；本地扩展 577 passed、1 项 Docker 环境 skip。两个入口重建并隔离安装的 wheel 各 591 passed，五份 Schema 校验通过，修改模块及 Schema 的包内字节与最终源码一致；四类历史归档的分析 API/JSON 和既有报告内容对照不变。
 
 openGauss237 全量为 2161 passed、3 项既有失败、1 项既有 SyntaxWarning、无 skip，242.29s；与修复前 `204533d` 的 2143 passed / 同样三项失败比较，失败集合及 `argv` NameError 类型完全一致，新增 18 项全部通过。既有失败为 `tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected`、`tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes`、`tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user`，均定位于未修改的 `cli.py:1103`。实际 Docker reset/probe 已执行。345 个源码/数据哈希在传输及测试后均匹配，Mac/ARM 比较向量均为 `ae434410a4be63093d8c90cdf303da378a07117b80cbc2cc13bfa086bdf1ae03`。远端日志：`/home/fangt/flywheel-pr39-review/platform-final.log`。最终测试后仅追加验证记录，业务源码未变。
+
+
+#### PR #39 第二轮检视修正
+
+复检 `ac0fb5f` 的意见 `207215546` 已复现：两侧均有三轮有效运行时，额外工具故障只存清单行可判提升，补存缺少协议的失败快照却变为不可比。原因是固定条件检查使用了全部快照，而非实际参与数值计算的运行。
+
+比较只以参与计算的有效 run 核对固定协议、硬件、采集方式和 variant；结果中的 workload/baseline key 也优先从这些运行选取代表证据，无有效运行时保持原有快照回退。全部输入仍校验身份、内容与完整性，失败尝试仍保留在故障分母和 excluded_runs，不改变故障分类及可靠性门槛。没有改动快照提取、Schema、统计方法或现有运行/评分/部署/分析入口。
+
+六个新增用例覆盖两侧分别附加工具、系统、未知故障，核对仅有清单与补存失败快照时结论、数值、故障计数和基线身份一致：工具故障在有效数据充分时不制造不可比；系统故障仍判回退；未知故障仍未决。新增六项均先复现失败，再修复通过；比较专测 131 passed，本地扩展 583 passed、1 项 Docker 环境 skip。两个安装入口的 wheel 各 597 passed，全部五份 Schema 可加载校验，安装包比较模块字节与最终源码一致；四类历史归档 API/JSON 和既有报告内容对照不变。
+
+本轮 openGauss237 全量：2167 passed、3 项既有多用户 CLI `argv` NameError 失败、1 项既有 SyntaxWarning、无 skip，236.16s。与 `ac0fb5f` 的 2161 passed / 同样三项失败比较，失败集合和异常类型完全一致，新增六项均通过；实际 Docker reset/probe 已执行。既有失败仍为 `tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected`、`tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes`、`tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user`，均定位于未修改的 `cli.py:1103`。345 个源码/数据哈希在传输与测试后均匹配；Mac/ARM 比较向量仍为 `ae434410a4be63093d8c90cdf303da378a07117b80cbc2cc13bfa086bdf1ae03`。远端日志：`/home/fangt/flywheel-pr39-round2/platform-final.log`。最终测试后仅补充验证记录，业务源码未变。
