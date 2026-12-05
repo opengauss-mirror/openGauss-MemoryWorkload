@@ -15,6 +15,9 @@ from .schema import canonical_json, validate_document, write_document
 SNAPSHOT = "reports/metric_snapshot.json"
 PROFILE = "reports/profiling_analysis.json"
 CONTEXT = "records/deployment_context.json"
+_BOTTLENECK_EXPERIMENT = (
+    "按相同固定协议复跑并核对阶段耗时与请求关联；候选仅表明相关性，再做单变量对照实验。"
+)
 _EXTRACTORS = {"protocol", "quality", "profiling", "step_timing", "state"}
 _STAGES = {
     "preprocess",
@@ -417,7 +420,7 @@ def build_run_findings(
                     "p95_ms",
                     PROFILE,
                     pointer,
-                    "按相同固定协议复跑并核对阶段耗时与请求关联；候选仅表明相关性，再做单变量对照实验。",
+                    _BOTTLENECK_EXPERIMENT,
                     phase=phase,
                     confidence=candidate["confidence"],
                     value=candidate["stage_p95_ms"],
@@ -464,3 +467,220 @@ def write_run_findings(run_dir: Path) -> dict:
         (run_dir / "reports/findings.json").unlink(missing_ok=True)
         raise
     return document
+
+
+def build_compare_findings(compare_result: dict, *, candidate_findings) -> dict:
+    """Describe frozen comparison gates; never infer improvement from count alone."""
+    validate_document(compare_result, "compare-result.schema.json")
+    rows = {}
+
+    def add(
+        kind,
+        name,
+        stage,
+        metric,
+        pointer,
+        observation=None,
+        confidence="inconclusive",
+        *,
+        subject=None,
+        evidence=None,
+    ):
+        subject = subject or dict(
+            combination=name, target="memory", phase=None, stage=stage, metric=metric
+        )
+        identity = hashlib.sha256(
+            (kind + "|" + canonical_json(subject)).encode("utf-8")
+        ).hexdigest()[:16]
+        templates = {
+            "improvement": "使用相同冻结策略和配置执行全新候选确认，核对共享基线噪声与全部门槛。",
+            "regression": "复核回退指标、失败分母与固定条件，补齐受控重复证据后定位原因。",
+            "quality_regression": "优先复核完整题集主指标、分组权重和评分条件，质量回退未解决前不晋升。",
+            "data_gap": "补齐该门槛的归档证据并按预声明策略复跑；未决不代表优化通过。",
+            "bottleneck_candidate": "结合单次运行瓶颈和比较证据复跑验证，不将相关性推断为因果。",
+        }
+        row = dict(
+            id=identity,
+            kind=kind,
+            subject=subject,
+            observation=(
+                dict(observation)
+                if observation is not None
+                else dict(
+                    baseline=None, candidate=None, delta_rel=None, ci95=None, unit=None
+                )
+            ),
+            evidence=evidence or [dict(path="compare.json", pointer=pointer)],
+            confidence=confidence,
+            next_experiment=templates[kind],
+            suggested_change=None,
+        )
+        if identity in rows:
+            previous = rows[identity]
+            rank = {"inconclusive": 0, "hypothesis": 1, "supported": 2}
+            previous["confidence"] = min(
+                previous["confidence"], confidence, key=rank.get
+            )
+            for key, value in row["observation"].items():
+                if previous["observation"][key] != value:
+                    previous["observation"][key] = None
+            for item in row["evidence"]:
+                if item not in rows[identity]["evidence"]:
+                    rows[identity]["evidence"].append(item)
+        else:
+            rows[identity] = row
+
+    def escape(value):
+        return value.replace("~", "~0").replace("/", "~1")
+
+    for name, group in sorted(compare_result["combinations"].items()):
+        pointer = "/combinations/" + escape(name)
+        quality = group["quality_gate"]
+        if quality["state"] == "regressed":
+            add(
+                "quality_regression",
+                name,
+                "quality",
+                "primary_score",
+                pointer + "/quality_gate",
+                dict(
+                    baseline=quality["baseline_mean"],
+                    candidate=quality["candidate_mean"],
+                    delta_rel=None,
+                    ci95=None,
+                    unit="ratio",
+                ),
+                (
+                    "supported"
+                    if group["strength"] == "replicated"
+                    and quality["upper_bound"] is not None
+                    else "hypothesis"
+                ),
+            )
+        for gate in ("quality_gate", "reliability_gate", "required_gate"):
+            if group[gate]["state"] == "inconclusive":
+                add("data_gap", name, gate, None, pointer + "/" + gate)
+        if (
+            group["verdict"] in ("invalid", "incomparable", "inconclusive")
+            or not group["policy_predeclared"]
+        ):
+            add("data_gap", name, "comparison", None, pointer + "/reasons")
+        allowed = (
+            group["verdict"] == "improved"
+            and quality["state"] in ("passed", "not_applicable")
+            and group["reliability_gate"]["state"] == "passed"
+            and group["required_gate"]["state"] == "passed"
+            and group["policy_predeclared"]
+        )
+        for metric, estimate in sorted(group["metrics"].items()):
+            value = estimate["p95_ms"]
+            ci = value["ci95"]
+            sufficient = ci is not None and ci[0] <= ci[1]
+            confidence = (
+                "supported"
+                if group["strength"] == "replicated" and sufficient
+                else "hypothesis"
+            )
+            observation = {**value, "unit": "ms"}
+            target = pointer + "/metrics/" + escape(metric) + "/p95_ms"
+            if (
+                allowed
+                and estimate["verdict"] == "improved"
+                and estimate["guardrail"] == "passed"
+                and sufficient
+            ):
+                add(
+                    "improvement",
+                    name,
+                    "comparison",
+                    metric + ".p95_ms",
+                    target,
+                    observation,
+                    confidence,
+                )
+            elif (
+                group["verdict"] not in ("invalid", "incomparable")
+                and estimate["verdict"] == "regressed"
+                and sufficient
+            ):
+                add(
+                    "regression",
+                    name,
+                    "comparison",
+                    metric + ".p95_ms",
+                    target,
+                    observation,
+                    confidence,
+                )
+        if group["reliability_gate"]["state"] == "regressed":
+            add(
+                "regression",
+                name,
+                "reliability",
+                None,
+                pointer + "/reliability_gate",
+                confidence="hypothesis",
+            )
+    # Only content-addressed, registered, candidate-local single-run evidence is linked.
+    refs = {x["path"]: x["sha256"] for x in compare_result["inputs"]["evidence"]}
+    candidates = {x["run_id"] for x in compare_result["inputs"]["candidate"]}
+    owners = {
+        a["run_id"]: name
+        for name, g in compare_result["combinations"].items()
+        for a in g["attempts"]["candidate"]
+    }
+    for document in candidate_findings:
+        validate_document(document, "findings.schema.json")
+        encoded = canonical_json(document).encode("utf-8")
+        path = "inputs/evidence/" + hashlib.sha256(encoded).hexdigest() + ".json"
+        ids = document["source"]["run_ids"]
+        if (
+            document["scope"] != "run"
+            or len(ids) != 1
+            or ids[0] not in candidates
+            or ids[0] not in owners
+            or refs.get(path) != hashlib.sha256(encoded + b"\n").hexdigest()
+        ):
+            continue
+        name = owners[ids[0]]
+        for index, row in enumerate(document["findings"]):
+            if row["kind"] != "bottleneck_candidate":
+                continue
+            subject = {**row["subject"], "combination": name}
+            confidence = row["confidence"]
+            if compare_result["combinations"][name]["verdict"] in (
+                "invalid",
+                "incomparable",
+            ):
+                confidence = "hypothesis"
+            add(
+                "bottleneck_candidate",
+                name,
+                subject["stage"],
+                subject["metric"],
+                "",
+                row["observation"],
+                confidence,
+                subject=subject,
+                evidence=[dict(path=path, pointer=f"/findings/{index}")],
+            )
+    for row in rows.values():
+        row["evidence"].sort(key=canonical_json)
+    result = dict(
+        schema="findings/1",
+        scope="compare",
+        role=compare_result["role"],
+        source=dict(
+            run_ids=sorted(
+                {
+                    x["run_id"]
+                    for side in ("baseline", "candidate")
+                    for x in compare_result["inputs"][side]
+                }
+            ),
+            compare_id=compare_result["compare_id"],
+        ),
+        findings=[rows[key] for key in sorted(rows)],
+    )
+    validate_document(result, "findings.schema.json")
+    return result

@@ -277,7 +277,7 @@ def resolve_inputs(paths: Sequence[Path], *, cwd: Path) -> dict[str, ResolvedGro
         snapshots[run_id] = digest
         g = group(name)
         g["inputs"][run_id] = SnapshotInput(
-            deepcopy(snapshot), str(path.resolve()), digest
+            deepcopy(snapshot), str(path.absolute()), digest
         )
         if run_id not in g["attempts"]:
             g["attempts"][run_id] = _attempt(
@@ -1269,3 +1269,46 @@ def compare_groups(
         combinations=groups,
         total_verdict=total,
     )
+
+
+def run_compare(
+    baseline_paths: Sequence[Path],
+    candidate_paths: Sequence[Path],
+    *,
+    cwd: Path,
+    options: CompareOptions,
+    against_baseline: bool = False,
+    baseline_dir: Path | None = None,
+    confirm_of: Path | None = None,
+) -> Path:
+    """Freeze an offline comparison; archive IO is isolated from this kernel."""
+    from .archive import run_compare as run
+
+    return run(
+        baseline_paths,
+        candidate_paths,
+        cwd=cwd,
+        options=options,
+        against_baseline=against_baseline,
+        baseline_dir=baseline_dir,
+        confirm_of=confirm_of,
+    )
+
+
+def recompute_comparison(compare_dir: Path) -> dict:
+    """Recompute from hash-verified local evidence only."""
+    from .archive import recompute_comparison as recompute
+
+    return recompute(compare_dir)
+
+
+def validate_confirmation(
+    discovery_dir: Path,
+    candidate_groups: dict[str, ResolvedGroup],
+    *,
+    options: CompareOptions,
+) -> dict:
+    """Validate fresh candidate evidence against a frozen discovery."""
+    from .archive import validate_confirmation as validate
+
+    return validate(discovery_dir, candidate_groups, options=options)

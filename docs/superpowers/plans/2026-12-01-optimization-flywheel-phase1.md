@@ -10,7 +10,7 @@
 
 **Spec:** [2026-12-01-optimization-flywheel-phase1-design.md](../specs/2026-12-01-optimization-flywheel-phase1-design.md)，以 2026-12-02 修订后的 §5–7 为准。
 
-**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1–6 的实现与验证记录见 §6；Task 7–10 尚未实现，未进行真实性能测量。
+**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1–7 的实现与验证记录见 §6；Task 8–10 尚未实现，未进行真实性能测量。
 
 ## Global Constraints
 
@@ -28,7 +28,7 @@
 - 五份 schema 对嵌套对象及动态映射值做明确约束，写前校验；不复制业务内容、日志、凭据、endpoint、主机身份或绝对路径，baseline 的 git user.name 为明确例外，不含邮箱。
 - compare.inputs 包含完整不可变快照及原注册表文件；基线更新/原 run 删除后仍可重算。注册表锁内复核 SHA，以唯一临时文件 + os.replace 写入。
 - 保留原模块布局、两份 package 注册和旧 experiment/1 读取兼容；不新增调参、tunables、外部 timing 提取器、多用户提取器、自动确认、自动晋升、CI 或告警。
-- 当前实现范围为 Task 1–5；不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
+- 当前实现范围为 Task 1–7；不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
 
 ## Review Focus
 
@@ -78,7 +78,8 @@
 | `memory_bench_platform/memory_bench_platform/flywheel/schema.py` | 规范化 JSON、哈希、schema 校验和校验后写入的小型公用函数 |
 | `memory_bench_platform/memory_bench_platform/flywheel/snapshot.py` | 固定内建提取器注册表、快照、workload/variant 构建 |
 | `memory_bench_platform/memory_bench_platform/flywheel/stats.py` | 百分位、确定性抽样、run 级质量 bootstrap、性能两级 bootstrap、McNemar 诊断 |
-| `memory_bench_platform/memory_bench_platform/flywheel/compare.py` | attempt 清点、分组、固定条件、质量/可靠性/必需指标、确认链和输入归档 |
+| `memory_bench_platform/memory_bench_platform/flywheel/compare.py` | attempt 清点、分组、固定条件、质量/可靠性/必需指标与比较公共入口 |
+| `memory_bench_platform/memory_bench_platform/flywheel/archive.py` | 完整比较输入归档、哈希验证、离线重算及新候选确认链 |
 | `memory_bench_platform/memory_bench_platform/flywheel/findings.py` | 单 run / 跨 run findings 及稳定 ID |
 | `memory_bench_platform/memory_bench_platform/flywheel/baseline.py` | 固定策略注册、确认晋升、锁内哈希检查与历史 |
 | `memory_bench_platform/memory_bench_platform/flywheel/report.py` | compare HTML 与单 run findings 的 Markdown/HTML 片段 |
@@ -162,15 +163,15 @@
 
 ### Task 7：交付不可变比较归档、确认入口及报告
 
-**Files:** 扩展 `flywheel/compare.py`、`findings.py`、`report.py`，修改 `cli.py`；创建 `memory_bench_platform/tests/test_flywheel_cli.py`、`test_flywheel_report.py`，扩展 test_flywheel_findings.py。
+**Files:** 创建 `flywheel/archive.py`，扩展 `flywheel/compare.py`、`findings.py`、`report.py`，修改 `cli.py`；创建 `memory_bench_platform/tests/test_flywheel_cli.py`、`test_flywheel_report.py`，扩展 test_flywheel_findings.py。
 
 **Interfaces:** `run_compare(baseline_paths: Sequence[Path], candidate_paths: Sequence[Path], *, cwd: Path, options: CompareOptions, against_baseline: bool = False, baseline_dir: Path | None = None, confirm_of: Path | None = None) -> Path`；`recompute_comparison(compare_dir: Path) -> dict`（内部/测试调用，不新增 CLI）；`validate_confirmation(discovery_dir: Path, candidate_groups: dict[str, ResolvedGroup], *, options: CompareOptions) -> dict`；`build_compare_findings(compare_result: dict, *, candidate_findings: Sequence[dict]) -> dict`；`render_compare_html(compare_result: dict, findings: dict) -> str`。
 
-- [ ] **Step 1: 写失败测试。** 创建比较后删除原 run、覆盖 registry 并截断 history，recompute 仍得到相同 gates/CI/verdict；修改 inputs 哈希拒绝。确认链测试新候选run、启动时间严格晚于 discovery 完成、run ID 不重叠、baseline/policy/protocol/variant 完全一致；改门槛/候选版本/复用旧run拒绝。HTML 显示 role、one-sided quality bounds、two-sided latency CI、全部 gate、失败分母、退化分布和共享baseline限制；文本转义。quality 或 guardrail 未决不生成 improvement，缺口生成 data_gap。CLI 正常比较返回0，输入错误非0，fail-on 命中3。
-- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_cli.py memory_bench_platform/tests/test_flywheel_report.py memory_bench_platform/tests/test_flywheel_findings.py -q`。
-- [ ] **Step 3: 实现归档。** comparison 下 inputs/baseline、inputs/candidate 保存完整快照，inputs/baseline_registry/<key>.json分别保存原文件，inputs.baseline_registry逐key记录path/SHA；compare.json 冻结 attempts、策略与方法版本、来源引用、UTC started_at/completed_at、种子和哈希。每组合保存实际policy及baseline_key；顶层policy只作共同摘要，多个key不能共用一个registry哈希。单run findings复制至inputs/evidence并登记哈希，确认时复制discovery的manifest与inputs至inputs/discovery，引用不越出归档。recompute只读inputs，无原目录依赖。--required-metric/--primary-metric/--quality-margin/--alpha/--min-effect 等参数归一到 policy，非预声明仅探索；--confirm-of 使用 discovery 冻结的策略和baseline，不能事后修改。against-baseline 的注册表加载在任务8接入。confidence 依据 gates/CI 与受控重复，不按次数直接 supported。
-- [ ] **Step 4: 验证 green。** 运行同一命令；检查所有共享路径受归档根约束、无父目录段，evidence pointer 可解析。生成 improved/mixed/inconclusive 三份 fixture HTML，打开检查可读性；新候选确认明确标注基线快照被复用，不称独立双侧 A/B。
-- [ ] **Step 5: 提交。** 建议 `feat: archive immutable comparison evidence and candidate confirmations`。
+- [x] **Step 1: 写失败测试。** 创建比较后删除原 run、覆盖 registry 并截断 history，recompute 仍得到相同 gates/CI/verdict；修改 inputs 哈希拒绝。确认链测试新候选run、启动时间严格晚于 discovery 完成、run ID 不重叠、baseline/policy/protocol/variant 完全一致；改门槛/候选版本/复用旧run拒绝。HTML 显示 role、one-sided quality bounds、two-sided latency CI、全部 gate、失败分母、退化分布和共享baseline限制；文本转义。quality 或 guardrail 未决不生成 improvement，缺口生成 data_gap。CLI 正常比较返回0，输入错误非0，fail-on 命中3。
+- [x] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_cli.py memory_bench_platform/tests/test_flywheel_report.py memory_bench_platform/tests/test_flywheel_findings.py -q`。
+- [x] **Step 3: 实现归档。** comparison 下 inputs/baseline、inputs/candidate 保存完整快照，inputs/baseline_registry/<key>.json分别保存原文件，inputs.baseline_registry逐key记录path/SHA；compare.json 冻结 attempts、策略与方法版本、来源引用、UTC started_at/completed_at、种子和哈希。每组合保存实际policy及baseline_key；顶层policy只作共同摘要，多个key不能共用一个registry哈希。单run findings 中经重新核验的结构化瓶颈记录复制至inputs/evidence并登记哈希，确认时复制discovery的manifest与inputs至inputs/discovery，引用不越出归档。recompute只读inputs，无原目录依赖。--required-metric/--primary-metric/--quality-margin/--alpha/--min-effect 等参数归一到 policy，非预声明仅探索；--confirm-of 使用 discovery 冻结的策略和baseline，不能事后修改。against-baseline 的注册表加载在任务8接入。confidence 依据 gates/CI 与受控重复，不按次数直接 supported。
+- [x] **Step 4: 验证 green。** 运行同一命令；检查所有共享路径受归档根约束、无父目录段，evidence pointer 可解析。生成 improved/mixed/inconclusive 三份 fixture HTML，打开检查可读性；新候选确认明确标注基线快照被复用，不称独立双侧 A/B。
+- [x] **Step 5: 提交。** 建议 `feat: archive immutable comparison evidence and candidate confirmations`。
 
 ### Task 8：固定策略注册表与确认后晋升
 
@@ -439,3 +440,22 @@ openGauss237 全量为 2161 passed、3 项既有失败、1 项既有 SyntaxWarni
 六个新增用例覆盖两侧分别附加工具、系统、未知故障，核对仅有清单与补存失败快照时结论、数值、故障计数和基线身份一致：工具故障在有效数据充分时不制造不可比；系统故障仍判回退；未知故障仍未决。新增六项均先复现失败，再修复通过；比较专测 131 passed，本地扩展 583 passed、1 项 Docker 环境 skip。两个安装入口的 wheel 各 597 passed，全部五份 Schema 可加载校验，安装包比较模块字节与最终源码一致；四类历史归档 API/JSON 和既有报告内容对照不变。
 
 本轮 openGauss237 全量：2167 passed、3 项既有多用户 CLI `argv` NameError 失败、1 项既有 SyntaxWarning、无 skip，236.16s。与 `ac0fb5f` 的 2161 passed / 同样三项失败比较，失败集合和异常类型完全一致，新增六项均通过；实际 Docker reset/probe 已执行。既有失败仍为 `tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected`、`tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes`、`tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user`，均定位于未修改的 `cli.py:1103`。345 个源码/数据哈希在传输与测试后均匹配；Mac/ARM 比较向量仍为 `ae434410a4be63093d8c90cdf303da378a07117b80cbc2cc13bfa086bdf1ae03`。远端日志：`/home/fangt/flywheel-pr39-round2/platform-final.log`。最终测试后仅补充验证记录，业务源码未变。
+
+
+### Task 7：不可变比较归档、候选确认及报告
+
+新增 `compare` CLI、离线重算 API、全新候选确认、跨 run findings 和独立 HTML。`archive.py` 承担归档 IO，`compare.py` 仅增加延迟委托入口；原比较判定内核不变。解析器保留快照的原始绝对位置用于拒绝悬空符号链接，避免持久化缺失快照时向原 run 之外写入。既有运行、重试、评分、部署及单 run 分析入口保持原逻辑。
+
+比较目录完整保存两侧快照、原始 attempt/计划数/策略、实际选用参数、UTC 时间、角色、身份和方法。内部 `inputs/groups.json` 受输入 SHA 保护，保留原始故障证据以避免重算时丢失冲突原因，同时绑定比较身份与时间；文件不保存 source_ref 或原目录路径。输入路径禁止符号链接、父目录段和越界，发布前用最终冻结字节实际重算，再原子重命名；不在重算后改写完成时间。哈希用于归档内部一致性，不能代替可信存储或外部签名来认证被整体改写的归档。
+
+`--confirm-of` 复制 discovery 的 manifest 和已列输入，复用其基线/逐 key 注册表和冻结策略。候选须使用全新 ID，全部提供的启动/结束证据必须晚于 discovery 完成且不在未来，完整数值 run 必须已结束并满足最小重复数、控制及准备证据。原 discovery 与新候选的预声明策略哈希、协议和候选 variant 必须一致，部署/配置/镜像身份不能缺失。确认是共享基线的新候选重复，报告明确提示其不等于独立双侧 A/B。
+
+共享输入拒绝文本型业务 case/group ID 和不符合提取器约定的版本标签，保留原 SHA 而不静默改写统计输入；原生匿名 SHA 和公开序号型合成 ID 可用。注册表 current/history 中的快照执行相同检查。候选单 run findings 先根据原归档重新生成核验，只冻结比较需要的瓶颈记录和固定建议模板；回放再次检查内容寻址、run 归属、允许的字段及证据形状。原始 profiling 轨迹留在私有归档，复核其来源仍需保留原轨迹。
+
+跨 run findings 仅在全部实际门槛通过时输出 improvement。重复瓶颈按最弱 confidence 合并，冲突数值置 null，证据排序去重，结果不依赖来源顺序。HTML 显示单侧质量上下界、双侧性能区间、全部门槛和失败分母；p50 为描述性观察，只有 p95 使用对应保护门槛和 verdict。包版本变化保留为来源信息，只要 gate 算法后缀及 quality/latency/snapshot 方法一致仍可重算，算法版本改变则拒绝。
+
+本任务仍不接入 Task 8 的注册表查询/晋升及并发或陈旧 SHA 检查，`--against-baseline` 的实际查询在 Task 8 实现；已引用的注册表文件可离线复制和重放。Task 9 repeat 写入、Task 10 闭环验收、外部 timing 和专用多用户提取器不在本次范围。独立只读检视已完成，所有确认的问题集中经 RED→GREEN 修复，没有延期的检视项。
+
+本地扩大验证：758 passed、1 项 Docker 环境 skip。两个入口构建的 wheel 各自隔离安装后 672 passed，全部五份 Schema 可加载并校验，新增归档模块及改动模块与测试源码字节一致。四类 native/invalid/legacy/profiling 归档与旧基线比较，analysis 返回值和 JSON 相同，原 Markdown/HTML 内容相同（除 Task 5 新增结论区）。improved/mixed/inconclusive 三类 HTML 已打开检查，p50 描述性标注已在浏览器复核。
+
+openGauss237（aarch64 / Python 3.13）最终平台全量：2242 passed、3 项既有多用户 CLI `argv` NameError 失败、1 项既有 SyntaxWarning、无 skip，400.53s。与 `60b8f28`（平台代码树等同已验证的 `5b815e4`）的 2167 passed / 同样三项失败比较，失败集合和类型一致，新增 75 项用例全部通过。既有失败仍为 `tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected`、`tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes`、`tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user`，定位于原有 CLI 逻辑，本任务未修改该逻辑。实际 Docker reset/probe 已执行。423 个源码/数据文件（其中平台文件 348 个）在传输及测试后均匹配；Mac Python 3.11 / ARM Python 3.13 的 discovery/confirmation 归档与重算向量 SHA-256 均为 `a60c47723417ad6f5f4772aa8d3aa220cd28159bb291b11980ab1fc4d9b19d4b`。远端最终日志：`/home/fangt/flywheel-task7-60b8f28/platform-final.log`。最终测试后只更新本验证记录，业务源码未变。
