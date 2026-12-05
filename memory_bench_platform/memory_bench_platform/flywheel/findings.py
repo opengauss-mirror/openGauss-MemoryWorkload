@@ -51,6 +51,39 @@ def _duration(value):
         return None
 
 
+def _verified_profile(run_dir):
+    from ..profiling_analysis import analyze_profiling_archive
+
+    try:
+        # The profiler also reads raw spans and counters, beyond snapshot inputs.
+        paths = [
+            run_dir / name
+            for name in (
+                "run.json",
+                "run_config.json",
+                "request_events.jsonl",
+                "phase_events.jsonl",
+                "target_registry.json",
+                "reports/case_results.json",
+                PROFILE,
+                "external_artifacts/replay/run_config.json",
+                "external_artifacts/replay/request_events.jsonl",
+                "profiling",
+            )
+        ]
+        if any(not p.resolve().is_relative_to(run_dir.resolve()) for p in paths):
+            return None
+        if any(
+            not p.resolve().is_relative_to(run_dir.resolve())
+            for p in (run_dir / "profiling").rglob("*")
+        ):
+            return None
+        checked = analyze_profiling_archive(run_dir, write_reports=False)
+        return checked.summary if checked else None
+    except Exception:
+        return None
+
+
 def build_run_findings(
     run_dir: Path, snapshot: dict, *, min_coverage: float = 0.95
 ) -> dict:
@@ -212,7 +245,31 @@ def build_run_findings(
             )
         quality = snapshot["quality"]
         coverage = quality["evaluation_coverage"]
-        if quality["capability"] != "performance_only":
+        if quality["capability"] == "performance_only":
+            checks = quality["correctness_checks"]
+            for index, check in enumerate(checks):
+                if check["state"] != "passed":
+                    add(
+                        "data_gap",
+                        "quality",
+                        "correctness",
+                        "check-"
+                        + hashlib.sha256(check["id"].encode("utf-8")).hexdigest()[:16],
+                        SNAPSHOT,
+                        f"/quality/correctness_checks/{index}",
+                        "正确性检查未通过或结果缺失，不能据此认定性能优化有效；补齐检查并通过后再比较。",
+                    )
+            if not checks:
+                add(
+                    "data_gap",
+                    "quality",
+                    "correctness",
+                    "correctness_checks",
+                    SNAPSHOT,
+                    "/quality/correctness_checks",
+                    "缺少正确性检查证据；预先声明检查并完成验证后再比较。",
+                )
+        else:
             if quality["capability"] != "scored" or quality["primary_score"] is None:
                 add(
                     "data_gap",
@@ -256,6 +313,18 @@ def build_run_findings(
                 "profiling 报告与当前运行不一致，不能引用其瓶颈候选；核对归档归属后重新分析。",
             )
         elif profile is not None:
+            profile = _verified_profile(run_dir)
+            if profile is None:
+                add(
+                    "data_gap",
+                    "profiling",
+                    "evidence_unavailable",
+                    None,
+                    PROFILE,
+                    "",
+                    "profiling 摘要缺少可复核的原始证据或与证据冲突，不能引用旧瓶颈候选；补齐采集后重新分析。",
+                )
+                profile = {}
             trace = profile.get("trace")
             if not isinstance(trace, dict) or trace.get("validity") != "valid":
                 add(
@@ -376,12 +445,12 @@ def write_run_findings(run_dir: Path) -> dict:
     if not (run_dir / "reports").resolve().is_relative_to(run_dir.resolve()):
         raise ValueError("invalid_findings_path")
     try:
-        snapshot = write_snapshot(run_dir)
-    except Exception:
-        snapshot = {}
-        # Never leave a previous successful snapshot pretending this refresh succeeded.
-        (run_dir / SNAPSHOT).unlink(missing_ok=True)
-    try:
+        try:
+            snapshot = write_snapshot(run_dir)
+        except Exception:
+            snapshot = {}
+            # Never leave a previous successful snapshot pretending this refresh succeeded.
+            (run_dir / SNAPSHOT).unlink(missing_ok=True)
         document = build_run_findings(run_dir, snapshot)
         fd, temporary = tempfile.mkstemp(dir=run_dir / "reports", prefix=".findings-")
         os.close(fd)

@@ -194,21 +194,59 @@ def test_native_analysis_automatically_writes_valid_snapshot(tmp_path):
     assert snapshot["performance"]["source"] == "step_timing"
 
 
-def test_malformed_stage_refresh_cannot_leave_old_supported_findings(tmp_path):
-    from flywheel_fixtures import native_run, put
+def test_unverified_malformed_stage_refresh_cannot_keep_supported_findings(tmp_path):
+    from flywheel_fixtures import profiled_run
+    import shutil
 
-    run = native_run(tmp_path)
-    profile = {"run_id": "run-1", "trace": {"validity": "valid"}, "bottleneck_candidates": [
-        dict(operation="search", stage="vector_search", stage_p95_ms=80, client_p95_ms=100, confidence="supported")
-    ]}
-    put(run, "reports/profiling_analysis.json", profile)
+    run = profiled_run(tmp_path)
     analyze_run(run)
     assert any(f["confidence"] == "supported" for f in json.loads((run / "reports/findings.json").read_text())["findings"])
+    profile = json.loads((run / "reports/profiling_analysis.json").read_text())
     profile["bottleneck_candidates"][0]["stage"] = "\ud800"
     (run / "reports/profiling_analysis.json").write_text(json.dumps(profile))
+    shutil.rmtree(run / "profiling")
+    for name in ("phase_events.jsonl", "target_registry.json", "profiling_client_events.jsonl"):
+        (run / name).unlink()
     result = analyze_run(run)
     assert result["primary_score"] == .5
+    rows = json.loads((run / "reports/findings.json").read_text())["findings"]
+    assert not any(f["kind"] == "bottleneck_candidate" for f in rows)
+    assert "data_gap" in (run / "reports/run_report.html").read_text()
+
+
+def test_reanalysis_with_only_old_profile_summary_does_not_publish_supported_findings(tmp_path):
+    from flywheel_fixtures import profiled_run
+    import shutil
+
+    run = profiled_run(tmp_path)
+    before = analyze_run(run)
+    findings_path = run / "reports/findings.json"
+    assert any(f["confidence"] == "supported" for f in json.loads(findings_path.read_text())["findings"])
+    shutil.rmtree(run / "profiling")
+    for name in ("phase_events.jsonl", "target_registry.json", "profiling_client_events.jsonl"):
+        (run / name).unlink()
+    after = analyze_run(run)
+    assert after["primary_score"] == before["primary_score"]
+    snapshot = json.loads((run / "reports/metric_snapshot.json").read_text())
+    assert snapshot["performance"]["source"] == "step_timing"
+    findings = json.loads(findings_path.read_text())
+    assert not any(f["kind"] == "bottleneck_candidate" for f in findings["findings"])
+    assert any(f["subject"]["target"] == "profiling" and f["kind"] == "data_gap" for f in findings["findings"])
+
+
+def test_snapshot_directory_cleanup_failure_keeps_analysis_without_stale_findings(tmp_path):
+    from flywheel_fixtures import native_run
+
+    run = native_run(tmp_path)
+    before = analyze_run(run)
+    snapshot_path = run / "reports/metric_snapshot.json"
+    snapshot_path.unlink()
+    snapshot_path.mkdir()
+    after = analyze_run(run)
+    assert after == before
     assert not (run / "reports/findings.json").exists()
+    assert snapshot_path.is_dir()
+    assert "data_gap" in (run / "reports/analysis.md").read_text()
     assert "data_gap" in (run / "reports/run_report.html").read_text()
 
 

@@ -373,3 +373,16 @@ PR #37 追加检视修复（207086433、207086537）：两项代码问题均成�
 - `tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_use_deltas`
 
 openGauss237（aarch64 / Python 3.13）最终平台全量：2024 passed、3 项既有 CLI `argv` NameError 失败、1 项既有 SyntaxWarning，无 skip。与 eef3049（代码树等同 e348aa1）的 1986 passed / 同样 3 项失败基线比较，失败集合和类型一致，无新增失败；新增 38 项用例均通过。实际 Docker reset/probe 用例在 ARM 执行。两侧 343 个相关源码/数据文件哈希一致；Mac Python 3.11 与 ARM Python 3.13 的快照/findings 验证向量 SHA-256 均为 `fa12ba6bad65c045afae1d90192cb04f799fe904332c60c444a6ef10ef0649fd`。远端最终日志：`/home/fangt/flywheel-task5-eef3049/platform-final-reviewed.log`。测试副本之后只更新本文验证记录，业务源码未改。
+
+### PR #38 检视修复（2026-12-05）
+
+- 检视意见 207154329 的两项及 207154643 均经额外用例确认：纯性能运行漏报正确性缺口、快照清理异常绕过旧 findings 失效处理、仅余旧 profiling 摘要时仍继承 supported 候选。三项都需要处理。
+- `performance_only` 的 failed / unavailable / 未执行检查现在生成引用 `/quality/correctness_checks/<index>` 的 data_gap；完全缺少检查也明确告知。检查标识仅保留哈希。已通过的纯性能检查仍不要求质量评分，也不改变原快照 validity、评分或运行判定。
+- 快照生成及其失败清理一起纳入 findings 失效保护。快照路径异常为目录时不递归删除该目录；旧 findings 被清除，原分析与报告仍保留并显示缺口。
+- findings 使用 profiling 分析器的只读核验结果，重算实际归档并核对旧摘要；原始证据缺失、摘要冲突或归档外符号链接均不发布旧候选。新增 keyword-only `write_reports=False` 供只读核验使用；默认 True 路径维持既有报告写入和错误处理。只读核验不改任何归档文件，代价是额外读取 profiling 证据。
+- 正向候选测试改为真实原生请求、阶段、trace 和采集元数据 fixture；覆盖 supported/hypothesis、匿名化与重排去重。新增正确性检查、清理异常、旧摘要重分析和归档外证据用例。
+- 本地相关定向 208 项通过；四类归档与干净基线对照，原 analysis 返回值、JSON 及原报告主体均一致。
+
+两种入口重建 wheel 并隔离安装后分别 464 项通过，五份 Schema 从安装包加载校验；包内相关代码与测试副本一致。Mac Python 3.11 / ARM Python 3.13 的真实候选、正确性检查和旧摘要验证向量 SHA-256 均为 `3a7a171c01bdab27ee54ba096350c9ec26bf971e7524d56305a29c701a69434f`，343 个相关源码/数据文件哈希一致。
+
+本轮 openGauss237 最终平台全量：2034 passed、3 项既有 CLI `argv` NameError 失败、1 项既有 SyntaxWarning、无 skip，耗时 318.10s。与修复前 e85b4bd（2024 passed、同样 3 项失败）的失败集合和类型完全一致，新增 10 项用例均通过；实际 Docker reset/probe 已执行。测试后 343 个源码/数据哈希不变，仅追加本验证记录。远端日志：`/home/fangt/flywheel-pr38-review/platform-final.log`。

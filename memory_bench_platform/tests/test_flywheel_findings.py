@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from flywheel_fixtures import native_run, put
+from flywheel_fixtures import native_run, profiled_run, put
 from memory_bench_platform.flywheel.findings import build_run_findings
 from memory_bench_platform.flywheel.report import (
     render_run_findings_html,
@@ -40,29 +40,8 @@ def _assert_evidence(run, document):
 def test_bottleneck_inherits_confidence_and_only_controlled_fields(
     tmp_path, confidence
 ):
-    run = native_run(tmp_path)
-    put(
-        run,
-        "reports/profiling_analysis.json",
-        {
-            "schema": "profiling-analysis/1",
-            "trace": {"validity": "valid"},
-            "bottleneck_candidates": [
-                {
-                    "operation": "search",
-                    "stage": "vector_search",
-                    "stage_p95_ms": 80.0,
-                    "client_p95_ms": 100.0,
-                    "confidence": confidence,
-                    "detail": "secret answer sk-private",
-                    "next_experiment": "https://private.example",
-                    "target": "private-host",
-                }
-            ],
-        },
-    )
-    snapshot = write_snapshot(run)
-    result = build_run_findings(run, snapshot)
+    run = profiled_run(tmp_path, confidence=confidence)
+    result = build_run_findings(run, write_snapshot(run))
     (row,) = [f for f in result["findings"] if f["kind"] == "bottleneck_candidate"]
     assert row["subject"] == dict(
         combination="combo",
@@ -81,7 +60,6 @@ def test_bottleneck_inherits_confidence_and_only_controlled_fields(
             "pointer": "/bottleneck_candidates/0",
         }
     ]
-    text = canonical_json(result)
     for private in (
         "secret",
         "sk-private",
@@ -89,7 +67,7 @@ def test_bottleneck_inherits_confidence_and_only_controlled_fields(
         "private-host",
         "private answer",
     ):
-        assert private not in text
+        assert private not in canonical_json(result)
     _assert_evidence(run, result)
 
 
@@ -152,37 +130,41 @@ def test_incomplete_quality_above_notice_threshold_is_still_a_gap(tmp_path):
     )
 
 
-def test_ids_are_stable_when_candidates_reorder_and_duplicates_merge(tmp_path):
-    run = native_run(tmp_path)
-    first = dict(
-        operation="search",
-        stage="vector_search",
-        stage_p95_ms=80,
-        client_p95_ms=100,
-        confidence="supported",
-    )
-    second = dict(
-        operation="add",
-        stage="extract_llm",
-        stage_p95_ms=90,
-        client_p95_ms=100,
-        confidence="hypothesis",
-    )
-    snapshot = write_snapshot(run)
+def test_ids_are_stable_when_raw_evidence_reorders_and_duplicates_merge(tmp_path):
+    from memory_bench_platform.profiling_analysis import analyze_profiling_archive
 
-    def build(rows):
-        put(
-            run,
-            "reports/profiling_analysis.json",
-            {
-                "schema": "profiling-analysis/1",
-                "trace": {"validity": "valid"},
-                "bottleneck_candidates": rows,
-            },
+    run = profiled_run(tmp_path)
+    client = json.loads((run / "profiling_client_events.jsonl").read_text())
+    (run / "profiling_client_events.jsonl").write_text(
+        json.dumps(client)
+        + "\n"
+        + json.dumps({**client, "request_id": "request-2"})
+        + "\n"
+    )
+    stage_map = _read(run, "profiling/stage_map.json")
+    stage_map["stages"]["leaf2"] = dict(
+        category="rerank", role="leaf", operation="search"
+    )
+    put(run, "profiling/stage_map.json", stage_map)
+    span = json.loads((run / "profiling/perf_trace_events.jsonl").read_text())
+    second = {
+        **span,
+        "request_id": "request-2",
+        "span_id": "span-2",
+        "stage": "leaf2",
+        "duration_ms": 90,
+    }
+
+    def build(spans):
+        (run / "profiling/perf_trace_events.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in spans)
         )
-        return build_run_findings(run, snapshot)
+        (run / "reports/profiling_analysis.json").unlink()
+        analyze_profiling_archive(run)
+        return build_run_findings(run, write_snapshot(run))
 
-    a, b = build([first, second]), build([second, first, first])
+    a, b = build([span, second]), build([second, span, span])
+    assert len([f for f in a["findings"] if f["kind"] == "bottleneck_candidate"]) == 2
     assert [f["id"] for f in a["findings"]] == [f["id"] for f in b["findings"]]
     assert len({f["id"] for f in b["findings"]}) == len(b["findings"])
     _assert_evidence(run, b)
@@ -215,24 +197,7 @@ def test_bad_bottleneck_numeric_value_is_not_published(tmp_path, bad):
 
 
 def test_unknown_stage_is_anonymized_even_if_identifier_shaped(tmp_path):
-    run = native_run(tmp_path)
-    put(
-        run,
-        "reports/profiling_analysis.json",
-        {
-            "schema": "profiling-analysis/1",
-            "trace": {"validity": "valid"},
-            "bottleneck_candidates": [
-                dict(
-                    operation="search",
-                    stage="private-customer-token",
-                    stage_p95_ms=80,
-                    client_p95_ms=100,
-                    confidence="supported",
-                )
-            ],
-        },
-    )
+    run = profiled_run(tmp_path, stage="private-customer-token")
     result = build_run_findings(run, write_snapshot(run))
     (row,) = [f for f in result["findings"] if f["kind"] == "bottleneck_candidate"]
     assert row["subject"]["stage"].startswith("sha256-")
@@ -317,12 +282,17 @@ def test_unpersisted_snapshot_does_not_publish_unresolvable_pointers(tmp_path):
 
 
 def test_performance_only_does_not_require_a_quality_score(tmp_path):
+    from test_flywheel_snapshot import performance_only_context
+
     run = native_run(tmp_path)
-    snapshot = write_snapshot(run)
-    snapshot["quality"].update(
-        capability="performance_only", primary_score=None, evaluation_coverage=None
+    performance_only_context(run)
+    put(
+        run,
+        "reports/correctness_checks.json",
+        [dict(id="check", state="passed", observed=1.0, reason=None)],
     )
-    put(run, "reports/metric_snapshot.json", snapshot)
+    snapshot = write_snapshot(run)
+    assert snapshot["quality"]["primary_score"] is None
     result = build_run_findings(run, snapshot)
     assert not any(f["subject"]["target"] == "quality" for f in result["findings"])
     _assert_evidence(run, result)
@@ -459,3 +429,84 @@ def test_builder_failure_clears_previous_findings_with_stale_evidence(
     with pytest.raises(RuntimeError):
         findings.write_run_findings(run)
     assert not (run / "reports/findings.json").exists()
+
+
+@pytest.mark.parametrize("state", ["failed", "unavailable", "missing"])
+def test_performance_only_correctness_gap_is_reported_with_real_evidence(
+    tmp_path, state
+):
+    from test_flywheel_snapshot import performance_only_context
+
+    run = native_run(tmp_path)
+    performance_only_context(run)
+    if state != "missing":
+        put(
+            run,
+            "reports/correctness_checks.json",
+            [
+                dict(
+                    id="check",
+                    state=state,
+                    observed=0.5 if state == "failed" else None,
+                    reason=None if state == "failed" else "check_not_executed",
+                )
+            ],
+        )
+    snapshot = write_snapshot(run)
+    assert snapshot["quality"]["capability"] == "performance_only"
+    assert snapshot["validity"]["valid"] is True
+    result = build_run_findings(run, snapshot)
+    gaps = [f for f in result["findings"] if f["subject"]["target"] == "quality"]
+    assert gaps
+    assert any(
+        e["pointer"] == "/quality/correctness_checks/0"
+        for f in gaps
+        for e in f["evidence"]
+    )
+    _assert_evidence(run, result)
+
+
+def test_snapshot_cleanup_error_also_invalidates_old_findings(tmp_path):
+    from memory_bench_platform.flywheel.findings import write_run_findings
+
+    run = native_run(tmp_path)
+    write_run_findings(run)
+    snapshot_path = run / "reports/metric_snapshot.json"
+    snapshot_path.unlink()
+    snapshot_path.mkdir()
+    with pytest.raises(OSError):
+        write_run_findings(run)
+    assert not (run / "reports/findings.json").exists()
+    assert snapshot_path.is_dir()  # Never recursively remove an unexpected directory.
+
+
+@pytest.mark.parametrize(
+    "name", ["phase_events.jsonl", "profiling/perf_trace_events.jsonl"]
+)
+def test_profile_verification_does_not_follow_evidence_outside_archive(tmp_path, name):
+    run = profiled_run(tmp_path)
+    path = run / name
+    outside = tmp_path / "outside.jsonl"
+    outside.write_bytes(path.read_bytes())
+    path.unlink()
+    path.symlink_to(outside)
+    result = build_run_findings(run, write_snapshot(run))
+    assert not any(f["kind"] == "bottleneck_candidate" for f in result["findings"])
+    _assert_evidence(run, result)
+
+
+def test_findings_verification_leaves_all_archived_files_untouched(tmp_path):
+    run = profiled_run(tmp_path)
+    snapshot = write_snapshot(run)
+
+    def files():
+        return {
+            p.relative_to(run): (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in run.rglob("*")
+            if p.is_file()
+        }
+
+    before = files()
+    result = build_run_findings(run, snapshot)
+    assert any(f["kind"] == "bottleneck_candidate" for f in result["findings"])
+    assert files() == before
