@@ -481,7 +481,12 @@ def test_snapshot_cleanup_error_also_invalidates_old_findings(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "name", ["phase_events.jsonl", "profiling/perf_trace_events.jsonl"]
+    "name",
+    [
+        "phase_events.jsonl",
+        "profiling/perf_trace_events.jsonl",
+        "profiling_client_events.jsonl",
+    ],
 )
 def test_profile_verification_does_not_follow_evidence_outside_archive(tmp_path, name):
     run = profiled_run(tmp_path)

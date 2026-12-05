@@ -62,6 +62,7 @@ def _verified_profile(run_dir):
                 "run.json",
                 "run_config.json",
                 "request_events.jsonl",
+                "profiling_client_events.jsonl",
                 "phase_events.jsonl",
                 "target_registry.json",
                 "reports/case_results.json",

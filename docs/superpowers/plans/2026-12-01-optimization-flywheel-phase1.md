@@ -386,3 +386,13 @@ openGauss237（aarch64 / Python 3.13）最终平台全量：2024 passed、3 项�
 两种入口重建 wheel 并隔离安装后分别 464 项通过，五份 Schema 从安装包加载校验；包内相关代码与测试副本一致。Mac Python 3.11 / ARM Python 3.13 的真实候选、正确性检查和旧摘要验证向量 SHA-256 均为 `3a7a171c01bdab27ee54ba096350c9ec26bf971e7524d56305a29c701a69434f`，343 个相关源码/数据文件哈希一致。
 
 本轮 openGauss237 最终平台全量：2034 passed、3 项既有 CLI `argv` NameError 失败、1 项既有 SyntaxWarning、无 skip，耗时 318.10s。与修复前 e85b4bd（2024 passed、同样 3 项失败）的失败集合和类型完全一致，新增 10 项用例均通过；实际 Docker reset/probe 已执行。测试后 343 个源码/数据哈希不变，仅追加本验证记录。远端日志：`/home/fangt/flywheel-pr38-review/platform-final.log`。
+
+### PR #38 追加归档边界修复（2026-12-05）
+
+- 意见 207159689、207159773 指向同一问题，实测均成立：`_verified_profile` 的预读边界名单遗漏 `profiling_client_events.jsonl`，导致快照拒绝该归档外符号链接时，findings 仍能读取它并发布 supported 候选。
+- 仅在既有校验名单中补上原生客户端事件文件，不改公共事件加载器、评分、运行判定或原分析报告。现有归档边界测试增加该文件；新增用例先失败，再修复通过。
+- 本地相关定向 209 项通过；四类归档对照确认原 analysis 返回值、JSON 与旧报告主体保持一致。
+
+两个入口重建 wheel 后隔离安装验证各 465 项通过，全部五份 Schema 可加载校验；包内 findings 源码与测试副本一致。包含原生事件符号链接反例的 Mac/ARM 快照/findings 向量 SHA-256 同为 `2fe2380a1bbc3685aeadf53bfb1d4e8b72ac265e944379a7f8f9ba4534fb53e2`，343 个相关源码/数据文件哈希一致。
+
+本轮 openGauss237 平台全量：2035 passed、3 项既有 CLI `argv` NameError 失败、1 项既有 SyntaxWarning、无 skip，耗时 210.01s。与修复前 4b3b744 的 2034 passed / 同样 3 项失败比较，失败集合和类型完全一致，无新增失败；实际 Docker reset/probe 已执行。测试后源码/数据哈希保持一致，仅更新验证记录。远端日志：`/home/fangt/flywheel-pr38-round2/platform-final.log`。
