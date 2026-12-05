@@ -221,6 +221,10 @@
         "count": {
           "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/count"
         },
+        "duration_count": {
+          "$ref": "urn:memory-bench:flywheel:deployment-context:1#/$defs/count",
+          "description": "Valid latency observations before sample retention. Optional for legacy snapshots."
+        },
         "success_rate": {
           "type": [
             "number",

@@ -20,7 +20,7 @@ from ..profiling_archive import load_client_events, load_profile_archive
 from .schema import canonical_json, sha256_json, validate_document, validate_definition
 from .stats import percentile, sample_durations
 
-EXTRACTOR_VERSION = "snapshot/1.1"
+EXTRACTOR_VERSION = "snapshot/1.2"
 CONTEXT = "records/deployment_context.json"
 
 
@@ -422,6 +422,7 @@ def _metric(values, count, succeeded, seconds, run_id, name):
     samples, truncated = sample_durations(values, run_id=run_id, metric=name)
     return dict(
         count=count,
+        duration_count=len(values),
         success_rate=succeeded / count if count else None,
         qps=count / seconds if seconds else None,
         p50_ms=percentile(values, 0.5),

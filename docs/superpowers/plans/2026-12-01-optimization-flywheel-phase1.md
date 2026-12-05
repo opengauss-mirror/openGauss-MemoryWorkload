@@ -413,3 +413,18 @@ openGauss237（aarch64 / Python 3.13）最终平台全量：2024 passed、3 项�
 最终验证：本地比较专测 108 passed；扩展 flywheel/既有分析、profiling、失败归档与部署上下文用例 559 passed、1 项 Docker 环境 skip。两种安装入口分别重建 wheel 并安装到隔离目录，各 573 passed，全部五份 Schema 均可加载并校验，安装包比较模块字节与最终测试源码一致。native、invalid、legacy、profiling 四类历史归档与干净 eef3049 对照：分析 API 返回值和 analysis.json 一致，既有 Markdown/HTML 部分保持一致（仅保留 Task 5 已有的结论区）。
 
 openGauss237（aarch64 / Python 3.13）最终平台全量：2143 passed、3 项既有多用户 CLI `argv` NameError 失败、无 skip，耗时 261.02s。与起点 2362aef（代码树等同 862f93f，2035 passed / 同样 3 项失败）的失败集合和异常类型一致，新增 108 项全部通过；实际 Docker reset/probe 用例已运行。345 个源码/数据文件哈希在传输及最终测试后保持一致；Mac Python 3.11 与 ARM Python 3.13 比较向量 SHA-256 均为 `524e3553ec9b8cc3888fd487b424ea8619d09bdc8414f00ea3216f8606186918`。远端日志：`/home/fangt/flywheel-task6-2362aef/platform-final-reviewed.log`。本任务不修复已有无关 CLI 失败，不作真实性能提升声明。最终测试后只补充验证文档，业务源码未改。
+
+
+#### PR #39 检视修正
+
+检视提交 `204533d` 的三项意见均经失败用例确认：耗时列表非空不足以证明覆盖全部请求；归档策略合并会忽略显式指定的默认阈值；清单未同步时可能漏计快照中已开始的 attempt。
+
+- 快照性能指标新增可选 `duration_count`，记录截断前有效耗时数，提取器版本升至 `snapshot/1.2`。请求 `count`、成功率、QPS 和百分位数计算保持原义。比较核对采样前耗时数、总请求数、保留样本数和截断标记；有缺口时必需门槛及相应指标保持未决，保留描述性点值并撤去其 CI。旧未截断快照可由完整样本数证明覆盖；旧截断快照缺少此证据时不宣称提升。Schema 字段可选，历史快照仍可加载。
+- `CompareOptions` 区分未指定和显式指定的阈值，默认数值和不可变接口不变。只有调用方显式提供的字段覆盖归档策略，数值恰好等于默认值也会生效；全局和分组覆盖遵循同一合并规则，并按实际策略重新核对预声明哈希。
+- attempt 记账同时读取清单与快照的开始证据。清单仍为 planned/not_started、但快照已开始且终态未核实的轮次计入 attempted 与 unknown_failures，不因漏同步消失，也不被当成完整成功运行。
+
+测试同时修正了比较 fixture 原来“100 次请求仅保留 1 条未截断耗时”的不完整前提，完整正例改为 1 次请求对应 1 条耗时，并单独覆盖缺耗时、合法截断、截断前仍缺耗时、历史兼容和部分策略覆盖。修改限于 flywheel 比较、快照元数据、相应 Schema/测试及本文；现有 CLI、运行/重试、评分、部署、分析和报告入口未改。
+
+本轮验证：比较/快照/Schema 专测 341 passed；本地扩展 577 passed、1 项 Docker 环境 skip。两个入口重建并隔离安装的 wheel 各 591 passed，五份 Schema 校验通过，修改模块及 Schema 的包内字节与最终源码一致；四类历史归档的分析 API/JSON 和既有报告内容对照不变。
+
+openGauss237 全量为 2161 passed、3 项既有失败、1 项既有 SyntaxWarning、无 skip，242.29s；与修复前 `204533d` 的 2143 passed / 同样三项失败比较，失败集合及 `argv` NameError 类型完全一致，新增 18 项全部通过。既有失败为 `tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected`、`tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes`、`tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user`，均定位于未修改的 `cli.py:1103`。实际 Docker reset/probe 已执行。345 个源码/数据哈希在传输及测试后均匹配，Mac/ARM 比较向量均为 `ae434410a4be63093d8c90cdf303da378a07117b80cbc2cc13bfa086bdf1ae03`。远端日志：`/home/fangt/flywheel-pr39-review/platform-final.log`。最终测试后仅追加验证记录，业务源码未变。

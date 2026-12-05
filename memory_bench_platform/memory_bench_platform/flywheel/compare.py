@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, fields
 from fractions import Fraction
 import json
 from hashlib import sha256
@@ -19,7 +19,10 @@ from .snapshot import build_snapshot, recompute_primary, workload_key
 from .stats import QUALITY_METHOD, LATENCY_METHOD, bootstrap_quality, bootstrap_delta
 
 
-@dataclass(frozen=True)
+_UNSET = object()
+
+
+@dataclass(frozen=True, init=False)
 class CompareOptions:
     quality_margin: float = 0.01
     alpha: float = 0.05
@@ -34,6 +37,47 @@ class CompareOptions:
     required_metrics: tuple[str, ...] = ()
     primary_metrics: tuple[str, ...] = ()
     method_version: str = "compare/v1"
+
+    _explicit_fields: frozenset[str] = field(
+        default=frozenset(), init=False, repr=False, compare=False
+    )
+
+    def __init__(
+        self,
+        quality_margin=_UNSET,
+        alpha=_UNSET,
+        min_coverage=_UNSET,
+        min_effect=_UNSET,
+        guardrail_margin=_UNSET,
+        min_request_success=_UNSET,
+        max_success_drop=_UNSET,
+        max_system_failure_rate=_UNSET,
+        min_runs=_UNSET,
+        bootstrap_iterations=_UNSET,
+        required_metrics=(),
+        primary_metrics=(),
+        method_version="compare/v1",
+    ):
+        # Keep effective defaults numeric while remembering explicit default-valued overrides.
+        supplied = locals()
+        for definition in fields(self):
+            if definition.init:
+                value = supplied[definition.name]
+                object.__setattr__(
+                    self,
+                    definition.name,
+                    definition.default if value is _UNSET else value,
+                )
+        object.__setattr__(
+            self,
+            "_explicit_fields",
+            frozenset(
+                name
+                for name, value in supplied.items()
+                if name != "self" and value is not _UNSET
+            ),
+        )
+        self.__post_init__()
 
     def __post_init__(self):
         for name in ("required_metrics", "primary_metrics"):
@@ -72,7 +116,13 @@ class CompareOptions:
         return {
             k: v
             for k, v in asdict(self).items()
-            if k not in ("method_version", "required_metrics", "primary_metrics")
+            if k
+            not in (
+                "method_version",
+                "required_metrics",
+                "primary_metrics",
+                "_explicit_fields",
+            )
         }
 
     def policy(self) -> dict | None:
@@ -495,7 +545,10 @@ def _account(group, side, name):
             or row["started_at"] is not None
             or row["failure_kind"] is not None
             or snapshot is not None
-            and snapshot["execution"]["failure_kind"] is not None
+            and (
+                snapshot["execution"]["failure_kind"] is not None
+                or snapshot["execution"]["started_at"] is not None
+            )
         )
         summary["attempted"] += int(attempted)
         kind = row["failure_kind"]
@@ -859,6 +912,20 @@ def _less(value, threshold):
     )
 
 
+def _complete_latency(metric):
+    if not metric or not metric["count"] or not metric["samples_ms"]:
+        return False
+    retained = len(metric["samples_ms"])
+    full = metric.get("duration_count")
+    if full is None:
+        return not metric["samples_truncated"] and retained == metric["count"]
+    return (
+        full == metric["count"]
+        and retained == min(full, 10000)
+        and metric["samples_truncated"] == (full > 10000)
+    )
+
+
 def _metric(a, b, name, opt, controlled, seed):
     samples = [
         [s["performance"]["metrics"].get(name, {}).get("samples_ms", []) for s in side]
@@ -887,7 +954,13 @@ def _metric(a, b, name, opt, controlled, seed):
             ),
         )
 
-    complete = all(samples[0]) and all(samples[1]) and None not in rates
+    timing_complete = bool(a and b) and all(
+        _complete_latency(s["performance"]["metrics"].get(name)) for s in a + b
+    )
+    if not timing_complete:
+        for estimate in estimates.values():
+            estimate["ci95"] = None
+    complete = timing_complete and None not in rates
     ci = estimates["p95_ms"]["ci95"]
     verdict = guard = "inconclusive"
     if complete and controlled and ci:
@@ -915,8 +988,9 @@ def _options(group_a, group_b, options):
         return options
     validate_definition(policy, "compare-result.schema.json", "policy")
     values = deepcopy(policy)
-    defaults = CompareOptions()._fields()
-    values.update({k: v for k, v in options._fields().items() if v != defaults[k]})
+    values.update(
+        {k: v for k, v in options._fields().items() if k in options._explicit_fields}
+    )
     values.update(
         required_metrics=tuple(values["required_metrics"]),
         primary_metrics=tuple(values["primary_metrics"]),
@@ -1001,9 +1075,7 @@ def _compare(a_group, b_group, name, opt):
     for name_metric in sorted(required):
         if (
             any(
-                (m := s["performance"]["metrics"].get(name_metric)) is None
-                or not m["samples_ms"]
-                or not m["count"]
+                not _complete_latency(m := s["performance"]["metrics"].get(name_metric))
                 or m["success_rate"] is None
                 for s in a["runs"] + b["runs"]
             )
@@ -1146,8 +1218,8 @@ def compare_groups(
         _identifier(name)
         a, b = baseline.get(name), candidate.get(name)
         empty = ResolvedGroup((), (), 0, None)
-        opt = (options_by_group or {}).get(name) or _options(
-            a or empty, b or empty, options
+        opt = _options(
+            a or empty, b or empty, (options_by_group or {}).get(name) or options
         )
         methods.add(opt.method_version)
         row = _compare(a or empty, b or empty, name, opt)

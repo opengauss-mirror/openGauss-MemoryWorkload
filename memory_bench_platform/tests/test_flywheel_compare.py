@@ -57,7 +57,7 @@ def cohort(template, prefix, *, score=0.9, latency=100, count=3, policy=None):
         )
         snapshot["performance"]["metrics"]["step:memory:recall"].update(
             samples_ms=[latency],
-            count=100,
+            count=1,
             success_rate=1.0,
             qps=100,
             p50_ms=latency,
@@ -1320,3 +1320,113 @@ def test_explicit_run_inputs_count_the_selected_attempts_without_legacy_suite(
         assert groups["default"].planned_count == 3
         resolved.append(groups)
     assert compare_groups(*resolved, options=options())["total_verdict"] == "improved"
+
+
+@pytest.mark.parametrize("side", ["baseline", "candidate"])
+def test_required_latency_gap_cannot_claim_improvement(template, side):
+    a, b = cohort(template, "b"), cohort(template, "c", latency=80)
+
+    def missing(s):
+        s["performance"]["metrics"]["step:memory:recall"].update(
+            count=100,
+            samples_ms=[80 if side == "candidate" else 100],
+            samples_truncated=False,
+        )
+
+    a, b = (change(a, missing), b) if side == "baseline" else (a, change(b, missing))
+    row = compare(a, b)
+    assert row["required_gate"]["state"] == "inconclusive"
+    assert row["verdict"] == "inconclusive"
+    assert row["metrics"]["step:memory:recall"]["guardrail"] == "inconclusive"
+
+
+def test_explicit_default_quality_margin_overrides_archived_looser_margin(template):
+    policy = options(quality_margin=0.05).policy()
+    row = compare(
+        cohort(template, "b", policy=policy),
+        cohort(template, "c", policy=policy, score=0.87, latency=80),
+        CompareOptions(quality_margin=0.01),
+    )
+    assert row["comparison_policy"]["quality_margin"] == 0.01
+    assert row["policy_predeclared"] is False
+    assert row["quality_gate"]["state"] == "regressed"
+    assert row["verdict"] == "quality_regression"
+
+
+def test_unspecified_thresholds_continue_to_inherit_archived_policy(template):
+    policy = options(quality_margin=0.05).policy()
+    row = compare(
+        cohort(template, "b", policy=policy),
+        cohort(template, "c", policy=policy, score=0.87, latency=80),
+        CompareOptions(),
+    )
+    assert row["comparison_policy"] == policy
+    assert row["policy_predeclared"] and row["verdict"] == "improved"
+
+
+@pytest.mark.parametrize("state", ["planned", "not_started"])
+def test_snapshot_start_evidence_counts_unsynced_manifest_attempt(
+    tmp_path, template, state
+):
+    g = cohort(template, "c", latency=80)
+    attempts = deepcopy(list(g.attempts))
+    attempts[0].update(status=state, started_at=None, ended_at=None, failure_kind=None)
+    exp = manifest(tmp_path, g, attempts=attempts, suite_rows=[])
+    candidate = resolve_inputs([exp], cwd=tmp_path)["combo"]
+    row = compare(cohort(template, "b"), candidate)
+    assert row["reliability_gate"]["candidate"]["attempted"] == 3
+    assert row["reliability_gate"]["candidate"]["unknown_failures"] == 1
+    assert row["reliability_gate"]["candidate"]["completed"] == 2
+    assert row["verdict"] == "inconclusive"
+
+
+@pytest.mark.parametrize(
+    "count,retained,full,truncated,want",
+    [
+        (100, 1, None, False, False),
+        (3, 3, None, False, True),
+        (10001, 10000, None, True, False),
+        (10001, 10000, 10001, True, True),
+        (10002, 10000, 10001, True, False),
+        (100, 1, 100, False, False),
+        (1, 1, 1, True, False),
+        (10000, 10000, 10000, False, True),
+        (0, 0, 0, False, False),
+    ],
+)
+def test_latency_completeness_distinguishes_retention_from_missing_timings(
+    count, retained, full, truncated, want
+):
+    from memory_bench_platform.flywheel.compare import _complete_latency
+
+    metric = dict(count=count, samples_ms=[80] * retained, samples_truncated=truncated)
+    if full is not None:
+        metric["duration_count"] = full
+    assert _complete_latency(metric) is want
+
+
+def test_group_override_can_explicitly_select_default_quality_margin(template):
+    policy = options(quality_margin=0.05).policy()
+    result = compare_groups(
+        {"combo": cohort(template, "b", policy=policy)},
+        {"combo": cohort(template, "c", policy=policy, score=0.87, latency=80)},
+        options=CompareOptions(),
+        options_by_group={"combo": CompareOptions(quality_margin=0.01)},
+    )
+    row = result["combinations"]["combo"]
+    assert row["comparison_policy"] is not None
+    assert row["comparison_policy"]["quality_margin"] == 0.01
+    assert row["verdict"] == "quality_regression" and not row["policy_predeclared"]
+
+
+def test_explicit_default_effect_preserves_other_inherited_thresholds(template):
+    policy = options(quality_margin=0.05, min_effect=0.2).policy()
+    row = compare(
+        cohort(template, "b", policy=policy),
+        cohort(template, "c", policy=policy, latency=80),
+        CompareOptions(min_effect=0.05),
+    )
+    assert row["comparison_policy"]["quality_margin"] == 0.05
+    assert row["comparison_policy"]["min_effect"] == 0.05
+    assert row["metrics"]["step:memory:recall"]["verdict"] == "improved"
+    assert row["verdict"] == "inconclusive" and not row["policy_predeclared"]
