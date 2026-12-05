@@ -10,7 +10,7 @@
 
 **Spec:** [2026-12-01-optimization-flywheel-phase1-design.md](../specs/2026-12-01-optimization-flywheel-phase1-design.md)，以 2026-12-02 修订后的 §5–7 为准。
 
-**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1–5 的实现与验证记录见 §6；Task 6–10 尚未实现，未进行真实性能测量。
+**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1–6 的实现与验证记录见 §6；Task 7–10 尚未实现，未进行真实性能测量。
 
 ## Global Constraints
 
@@ -154,11 +154,11 @@
 
 **Interfaces:** `CompareOptions` 为不可变策略对象，字段/default 与 Global Constraints 一致，另含 `required_metrics: tuple[str,...]`、`primary_metrics: tuple[str,...]`、`method_version: str`。`SnapshotInput(snapshot: dict, source_ref: str, snapshot_sha256: str)`；`ResolvedGroup(inputs: tuple[SnapshotInput,...], attempts: tuple[dict,...], planned_count: int | None, comparison_policy: dict | None)`。导出 `resolve_inputs(paths: Sequence[Path], *, cwd: Path) -> dict[str, ResolvedGroup]`、`compare_groups(baseline: dict[str, ResolvedGroup], candidate: dict[str, ResolvedGroup], *, options: CompareOptions, options_by_group: Mapping[str, CompareOptions] | None = None) -> dict`。纯计算不写文件、不调用部署服务。
 
-- [ ] **Step 1: 写失败测试。** 参数化七种 verdict、indicative/moderate/replicated、四种 quality gate、所有 required guardrail 和总览优先级。核心反例：baseline 有 ingest/recall，candidate 缺 recall 且 ingest 更快，只能 inconclusive；十轮九次 system_failure 不得隐藏为一轮 improved；harness failure 保留分母但不误记性能回退，unknown failure 不能晋升。覆盖覆盖率 .949/.99、相同题集但漏评、空 cases/unknown capability、每侧单 variant、judge/模型/资源/采集变化、同ID重复/冲突、仅一侧组合。三个完整 run 的 .90→.86 应 quality_regression，连续 .5→.459 同样阻断。默认不给策略时 missing_metric_policy；事后 CLI 策略标非预声明。
-- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_compare.py -q`。
-- [ ] **Step 3: 实现流程。** 按设计 §5.4.2 顺序：完整 attempts→故障分类→固定条件/单侧variant→可靠性→质量→必需指标/性能。/1 缺证据标 unknown，/2 清点计划轮次；同 run 不增加次数。仅已有明确类型映射可定 harness/system，其他 unknown；run_validity=false 不是删除系统失败的理由。quality 先核对评分完整与受信任聚合，再调用任务3。所有 required guardrail passed 且至少一个 primary improved 才组合 improved；其余保留未决原因。不因选择展示指标缩减 policy。无效/不可比可报告已有观察，但不发布 improvement finding。
-- [ ] **Step 4: 验证 green。** 运行同一命令；断言 .01 成功率下降边界不触发“超过”规则，绝对成功率仍须≥.99；guardrail 上界等于 .05 为未决、低于才通过。质量边界按任务3。对照设计固定 total_verdict 优先级，不丢 gate 详情。
-- [ ] **Step 5: 提交。** 建议 `feat: gate comparisons on protocol quality reliability and required metrics`。
+- [x] **Step 1: 写失败测试。** 参数化七种 verdict、indicative/moderate/replicated、四种 quality gate、所有 required guardrail 和总览优先级。核心反例：baseline 有 ingest/recall，candidate 缺 recall 且 ingest 更快，只能 inconclusive；十轮九次 system_failure 不得隐藏为一轮 improved；harness failure 保留分母但不误记性能回退，unknown failure 不能晋升。覆盖覆盖率 .949/.99、相同题集但漏评、空 cases/unknown capability、每侧单 variant、judge/模型/资源/采集变化、同ID重复/冲突、仅一侧组合。三个完整 run 的 .90→.86 应 quality_regression，连续 .5→.459 同样阻断。默认不给策略时 missing_metric_policy；事后 CLI 策略标非预声明。
+- [x] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_compare.py -q`。
+- [x] **Step 3: 实现流程。** 按设计 §5.4.2 顺序：完整 attempts→故障分类→固定条件/单侧variant→可靠性→质量→必需指标/性能。/1 缺证据标 unknown，/2 清点计划轮次；同 run 不增加次数。仅已有明确类型映射可定 harness/system，其他 unknown；run_validity=false 不是删除系统失败的理由。quality 先核对评分完整与受信任聚合，再调用任务3。所有 required guardrail passed 且至少一个 primary improved 才组合 improved；其余保留未决原因。不因选择展示指标缩减 policy。无效/不可比可报告已有观察，但不发布 improvement finding。
+- [x] **Step 4: 验证 green。** 运行同一命令；断言 .01 成功率下降边界不触发“超过”规则，绝对成功率仍须≥.99；guardrail 上界等于 .05 为未决、低于才通过。质量边界按任务3。对照设计固定 total_verdict 优先级，不丢 gate 详情。
+- [x] **Step 5: 提交。** 建议 `feat: gate comparisons on protocol quality reliability and required metrics`。
 
 ### Task 7：交付不可变比较归档、确认入口及报告
 
@@ -396,3 +396,20 @@ openGauss237（aarch64 / Python 3.13）最终平台全量：2024 passed、3 项�
 两个入口重建 wheel 后隔离安装验证各 465 项通过，全部五份 Schema 可加载校验；包内 findings 源码与测试副本一致。包含原生事件符号链接反例的 Mac/ARM 快照/findings 向量 SHA-256 同为 `2fe2380a1bbc3685aeadf53bfb1d4e8b72ac265e944379a7f8f9ba4534fb53e2`，343 个相关源码/数据文件哈希一致。
 
 本轮 openGauss237 平台全量：2035 passed、3 项既有 CLI `argv` NameError 失败、1 项既有 SyntaxWarning、无 skip，耗时 210.01s。与修复前 4b3b744 的 2034 passed / 同样 3 项失败比较，失败集合和类型完全一致，无新增失败；实际 Docker reset/probe 已执行。测试后源码/数据哈希保持一致，仅更新验证记录。远端日志：`/home/fangt/flywheel-pr38-round2/platform-final.log`。
+
+
+### Task 6：离线受控比较内核（2026-12-04）
+
+新增 `flywheel/compare.py` 和 `test_flywheel_compare.py`。比较内核提供不可变策略、run/suite/experiment 输入解析、完整 attempt 记账，以及可比性、可靠性、质量非劣效、必需指标保护与七类结论；复用既有快照和统计模块。纯读取与计算，不写归档、不调用部署服务。既有运行、重试、评分、部署、分析及报告入口没有修改；CLI、比较归档与确认链仍由 Task 7 接入，注册表和重复实验由 Task 8–9 实现。
+
+协议冻结、模型及资源、状态证据、题集与分组权重均参与受控条件核对。性能沿用 run→请求两级 bootstrap，质量重抽完整 run 的受信任主指标；保留全部失败与未完成尝试，缺必需指标时不取交集。只有质量、可靠性及必需指标保护均通过、存在主指标提升且策略已预声明时，组合才可 `improved`。边界相等保持未决，三次运行本身不构成显著性声明。
+
+输入去重核对 run 身份、内容、显式组合与故障证据，缺省组合可让位给套件的明确归属，结果不依赖传入顺序。旧 `/1` 实验的计划数保持未知；`/2` 核对每组合的完整轮次网格、唯一 run、套件终态及故障分类。显式 run 列表统计所选尝试，不假定已读取其所属完整实验；需要完整实验分母时应传入实验目录。已有快照位于原始 run 旁时必须匹配其输入文件哈希，独立快照副本可离线使用。缺少快照时只在内存构建，Task 7 负责持久化。声明策略保留原有指标顺序及哈希。
+
+`compare_groups` 返回 `comparison_policy/policy_sha256/method_versions/combinations/total_verdict` 计算结果，Task 7 补齐时间、角色及不可变输入路径等归档元数据。方法版本随结果保存；每组合可有独立策略，但不允许混合 gate 方法版本。
+
+独立只读检视的八类问题均以失败用例确认并修复：旧快照掩盖原始失败证据、`/2` 计划/套件不一致、控制条件与准备状态缺失或冲突、BEAM 权重或质量声明矛盾、重复输入归属冲突、声明策略被重排或漏读、合法服务前缀优化被拒绝、已开始的准备失败被当作未开始。补充用例验证部分故障证据合并的顺序无关性、失败类型不得被清单掩盖及显式 run 计数。没有延期的检视项。
+
+最终验证：本地比较专测 108 passed；扩展 flywheel/既有分析、profiling、失败归档与部署上下文用例 559 passed、1 项 Docker 环境 skip。两种安装入口分别重建 wheel 并安装到隔离目录，各 573 passed，全部五份 Schema 均可加载并校验，安装包比较模块字节与最终测试源码一致。native、invalid、legacy、profiling 四类历史归档与干净 eef3049 对照：分析 API 返回值和 analysis.json 一致，既有 Markdown/HTML 部分保持一致（仅保留 Task 5 已有的结论区）。
+
+openGauss237（aarch64 / Python 3.13）最终平台全量：2143 passed、3 项既有多用户 CLI `argv` NameError 失败、无 skip，耗时 261.02s。与起点 2362aef（代码树等同 862f93f，2035 passed / 同样 3 项失败）的失败集合和异常类型一致，新增 108 项全部通过；实际 Docker reset/probe 用例已运行。345 个源码/数据文件哈希在传输及最终测试后保持一致；Mac Python 3.11 与 ARM Python 3.13 比较向量 SHA-256 均为 `524e3553ec9b8cc3888fd487b424ea8619d09bdc8414f00ea3216f8606186918`。远端日志：`/home/fangt/flywheel-task6-2362aef/platform-final-reviewed.log`。本任务不修复已有无关 CLI 失败，不作真实性能提升声明。最终测试后只补充验证文档，业务源码未改。
