@@ -216,6 +216,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_validate.add_argument("--vlm-model", default="doubao-seed-2.0-pro")
     p_validate.add_argument("--embedding-model", default="doubao-embedding-vision")
 
+    p_compare = sub.add_parser("compare", help="Compare frozen run or experiment archives offline")
+    p_compare.add_argument("--baseline", type=Path, action="extend", nargs="+", default=[])
+    p_compare.add_argument("--candidate", type=Path, action="extend", nargs="+", required=True)
+    p_compare.add_argument("--against-baseline", action="store_true")
+    p_compare.add_argument("--baseline-dir", type=Path)
+    p_compare.add_argument("--confirm-of", type=Path)
+    p_compare.add_argument("--required-metric", action="append", default=[])
+    p_compare.add_argument("--primary-metric", action="append", default=[])
+    for name in ("quality-margin", "min-coverage", "alpha", "min-effect", "guardrail-margin"):
+        p_compare.add_argument("--" + name, type=float, default=None)
+    p_compare.add_argument("--fail-on", default="", help="Comma-separated verdicts that return exit code 3")
+
     p_analyze = sub.add_parser("analyze-run")
     p_analyze.add_argument("--run-dir", required=True)
 
@@ -1029,6 +1041,24 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def _main(args, parser) -> None:
+    if args.command == "compare":
+        from .flywheel.compare import CompareOptions, run_compare
+        try:
+            failures = {name.strip() for name in args.fail_on.split(",") if name.strip()}
+            if not failures <= {"improved", "regressed", "mixed", "inconclusive", "quality_regression", "incomparable", "invalid"}:
+                raise ValueError("invalid_fail_on")
+            values = {name: getattr(args, name) for name in ("quality_margin", "min_coverage", "alpha", "min_effect", "guardrail_margin") if getattr(args, name) is not None}
+            options = CompareOptions(required_metrics=tuple(args.required_metric), primary_metrics=tuple(args.primary_metric), **values)
+            directory = run_compare(args.baseline, args.candidate, cwd=Path.cwd(), options=options,
+                                    against_baseline=args.against_baseline, baseline_dir=args.baseline_dir, confirm_of=args.confirm_of)
+            verdict = json.loads((directory / "compare.json").read_text(encoding="utf-8"))["total_verdict"]
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc) if isinstance(exc, ValueError) else "comparison_failed")
+        print(str(directory))
+        if verdict in failures:
+            raise SystemExit(3)
+        return
+
     if args.command == "experiment":
         from .deployment_docker import DockerClient
         from .profiling_experiment import run_experiment

@@ -1502,3 +1502,15 @@ def test_excluded_snapshot_cannot_change_numeric_comparability(
     assert counts[failure.replace("_failure", "_failures")] == 1
     assert len(with_snapshot["excluded_runs"]) == 1
     assert with_snapshot["excluded_runs"][0]["failure_kind"] == failure
+
+
+def test_primary_metric_override_keeps_unspecified_required_guardrails(template):
+    policy = options().policy()
+    policy["required_metrics"].append("step:memory:ingest.p95_ms")
+    a = cohort(template, "b", policy=policy)
+    b = cohort(template, "c", policy=policy, latency=80)
+    row = compare(a, b, options())
+    assert row["comparison_policy"] == policy
+    assert row["policy_sha256"] == sha256_json(policy)
+    assert row["required_gate"]["missing_metrics"] == ["step:memory:ingest.p95_ms"]
+    assert row["verdict"] == "inconclusive" and row["policy_predeclared"] is True

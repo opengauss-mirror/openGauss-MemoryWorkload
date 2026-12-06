@@ -515,3 +515,141 @@ def test_findings_verification_leaves_all_archived_files_untouched(tmp_path):
     result = build_run_findings(run, snapshot)
     assert any(f["kind"] == "bottleneck_candidate" for f in result["findings"])
     assert files() == before
+
+
+@pytest.mark.parametrize(
+    "latency,score,kind",
+    [
+        (80, 0.9, "improvement"),
+        (120, 0.9, "regression"),
+        (80, 0.86, "quality_regression"),
+        (105, 0.9, "data_gap"),
+    ],
+)
+def test_compare_findings_follow_gates_and_use_local_evidence(
+    tmp_path, latency, score, kind
+):
+    from test_flywheel_cli import discovery, read, assert_evidence
+
+    directory, _ = discovery(tmp_path, latency=latency, score=score)
+    findings = read(directory / "findings.json")
+    assert findings["scope"] == "compare" and findings["role"] == "discovery"
+    assert kind in {row["kind"] for row in findings["findings"]}
+    if kind != "improvement":
+        assert "improvement" not in {row["kind"] for row in findings["findings"]}
+    assert_evidence(directory, findings)
+
+
+def test_compare_findings_never_upgrade_by_repeat_count_alone(tmp_path):
+    from test_flywheel_cli import discovery, read
+    from memory_bench_platform.flywheel.findings import build_compare_findings
+
+    directory, _ = discovery(tmp_path)
+    result = read(directory / "compare.json")
+    row = result["combinations"]["combo"]
+    row["quality_gate"]["state"] = "inconclusive"
+    findings = build_compare_findings(result, candidate_findings=[])
+    assert not any(f["kind"] == "improvement" for f in findings["findings"])
+    assert any(f["kind"] == "data_gap" for f in findings["findings"])
+
+
+def test_compare_archives_verified_single_run_bottleneck_evidence(tmp_path):
+    import shutil
+    from flywheel_fixtures import profiled_run
+    from test_flywheel_cli import pair, read, assert_evidence
+    from memory_bench_platform.flywheel.compare import (
+        run_compare,
+        recompute_comparison,
+        CompareOptions,
+    )
+    from memory_bench_platform.flywheel.snapshot import write_snapshot
+    from memory_bench_platform.flywheel.schema import write_document
+
+    baseline, _, _ = pair(tmp_path)
+    run = profiled_run(tmp_path / "profiled")
+    snapshot = write_snapshot(run)
+    source = build_run_findings(run, snapshot)
+    assert any(row["kind"] == "bottleneck_candidate" for row in source["findings"])
+    write_document(run / "reports/findings.json", source, "findings.schema.json")
+    directory = run_compare([baseline], [run], cwd=tmp_path, options=CompareOptions())
+    doc = read(directory / "compare.json")
+    findings = read(directory / "findings.json")
+    candidates = [
+        row for row in findings["findings"] if row["kind"] == "bottleneck_candidate"
+    ]
+    assert candidates and all(
+        ref["path"].startswith("inputs/evidence/")
+        for row in candidates
+        for ref in row["evidence"]
+    )
+    assert_evidence(directory, findings)
+    shutil.rmtree(run)
+    assert recompute_comparison(directory) == doc
+
+
+def test_duplicate_bottlenecks_merge_conservatively_and_independently_of_order(
+    tmp_path,
+):
+    from copy import deepcopy
+    import hashlib
+    from test_flywheel_cli import discovery, read
+    from memory_bench_platform.flywheel.findings import build_compare_findings
+    from memory_bench_platform.flywheel.schema import canonical_json, sha256_json
+
+    directory, _ = discovery(tmp_path)
+    result = read(directory / "compare.json")
+    documents = []
+    for ref, value, confidence in zip(
+        result["inputs"]["candidate"], [4, 40], ["supported", "hypothesis"]
+    ):
+        document = dict(
+            schema="findings/1",
+            scope="run",
+            role=None,
+            source=dict(run_ids=[ref["run_id"]], compare_id=None),
+            findings=[
+                dict(
+                    id="a" * 16,
+                    kind="bottleneck_candidate",
+                    subject=dict(
+                        combination="combo",
+                        target="memory",
+                        phase="recall",
+                        stage="vector_search",
+                        metric="p95_ms",
+                    ),
+                    observation=dict(
+                        baseline=None,
+                        candidate=value,
+                        delta_rel=None,
+                        ci95=None,
+                        unit="ms",
+                    ),
+                    evidence=[
+                        dict(
+                            path="reports/profiling_analysis.json",
+                            pointer="/bottleneck_candidates/0",
+                        )
+                    ],
+                    confidence=confidence,
+                    next_experiment="复测。",
+                    suggested_change=None,
+                )
+            ],
+        )
+        path = "inputs/evidence/" + sha256_json(document) + ".json"
+        result["inputs"]["evidence"].append(
+            dict(
+                path=path,
+                sha256=hashlib.sha256(
+                    (canonical_json(document) + "\n").encode()
+                ).hexdigest(),
+            )
+        )
+        documents.append(document)
+    a = build_compare_findings(result, candidate_findings=documents)
+    b = build_compare_findings(result, candidate_findings=list(reversed(documents)))
+    assert a == b
+    (row,) = [r for r in a["findings"] if r["kind"] == "bottleneck_candidate"]
+    assert row["observation"]["candidate"] is None
+    assert row["confidence"] == "hypothesis" and len(row["evidence"]) == 2
