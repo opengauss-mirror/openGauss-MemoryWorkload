@@ -494,10 +494,17 @@ def _confirmation_constraints(
                 not cutoff < _time(value) <= completed_before for value in starts
             ):
                 raise ValueError("confirmation_not_fresh")
-            ended = attempt["ended_at"]
-            if ended is not None and (
-                not cutoff < _time(ended) <= completed_before
-                or any(_time(value) > _time(ended) for value in starts)
+            ends = (
+                attempt["ended_at"],
+                snapshot["execution"]["ended_at"] if snapshot else None,
+            )
+            if any(
+                ended is not None
+                and (
+                    not cutoff < _time(ended) <= completed_before
+                    or any(_time(value) > _time(ended) for value in starts)
+                )
+                for ended in ends
             ):
                 raise ValueError("confirmation_run_not_completed")
 

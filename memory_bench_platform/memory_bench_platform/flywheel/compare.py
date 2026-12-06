@@ -74,7 +74,9 @@ class CompareOptions:
             frozenset(
                 name
                 for name, value in supplied.items()
-                if name != "self" and value is not _UNSET
+                if name != "self"
+                and value is not _UNSET
+                and (name not in ("required_metrics", "primary_metrics") or value)
             ),
         )
         self.__post_init__()
@@ -981,16 +983,17 @@ def _metric(a, b, name, opt, controlled, seed):
 
 
 def _options(group_a, group_b, options):
-    if options.required_metrics:
-        return options
     policy = group_a.comparison_policy or group_b.comparison_policy
     if policy is None:
         return options
     validate_definition(policy, "compare-result.schema.json", "policy")
     values = deepcopy(policy)
-    values.update(
-        {k: v for k, v in options._fields().items() if k in options._explicit_fields}
-    )
+    overrides = {
+        **options._fields(),
+        "required_metrics": options.required_metrics,
+        "primary_metrics": options.primary_metrics,
+    }
+    values.update({k: v for k, v in overrides.items() if k in options._explicit_fields})
     values.update(
         required_metrics=tuple(values["required_metrics"]),
         primary_metrics=tuple(values["primary_metrics"]),

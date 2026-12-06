@@ -907,3 +907,170 @@ def test_package_patch_version_does_not_invalidate_frozen_methods(
     document = read(original / "compare.json")
     monkeypatch.setattr(module, "__version__", "0.1.1")
     assert module.recompute_comparison(original) == document
+
+
+@pytest.mark.parametrize("include_required", [False, True])
+def test_cli_reasserted_metrics_preserve_archived_thresholds_and_verdict(
+    tmp_path, capsys, monkeypatch, include_required
+):
+    from memory_bench_platform.cli import main
+    from memory_bench_platform.flywheel.compare import recompute_comparison
+
+    template = build_snapshot(native_run(tmp_path / "template"))
+    policy = options(
+        quality_margin=0.05,
+        alpha=0.1,
+        min_coverage=0.9,
+        min_effect=0.1,
+        guardrail_margin=0.1,
+    ).policy()
+    a = manifest(tmp_path / "a", cohort(template, "b", policy=policy))
+    b = manifest(
+        tmp_path / "b", cohort(template, "c", score=0.87, latency=80, policy=policy)
+    )
+    monkeypatch.chdir(tmp_path)
+    argv = ["compare", "--baseline", str(a), "--candidate", str(b)]
+    main(argv)
+    original = read(Path(capsys.readouterr().out.strip()) / "compare.json")
+    assert original["total_verdict"] == "improved"
+    extra = ["--primary-metric", "step:memory:recall.p95_ms"]
+    if include_required:
+        extra += ["--required-metric", "step:memory:recall.p95_ms"]
+    main(argv + extra)
+    directory = Path(capsys.readouterr().out.strip())
+    repeated = read(directory / "compare.json")
+    assert repeated["comparison_policy"] == policy
+    assert repeated["policy_sha256"] == original["policy_sha256"]
+    assert repeated["total_verdict"] == "improved"
+    assert repeated["combinations"]["combo"]["policy_predeclared"] is True
+    assert recompute_comparison(directory) == repeated
+
+
+def test_cli_primary_metric_with_explicit_default_threshold_still_overrides(
+    tmp_path, capsys, monkeypatch
+):
+    from memory_bench_platform.cli import main
+
+    template = build_snapshot(native_run(tmp_path / "template"))
+    policy = options(quality_margin=0.05, guardrail_margin=0.1).policy()
+    a = manifest(tmp_path / "a", cohort(template, "b", policy=policy))
+    b = manifest(
+        tmp_path / "b", cohort(template, "c", score=0.87, latency=80, policy=policy)
+    )
+    monkeypatch.chdir(tmp_path)
+    main(
+        [
+            "compare",
+            "--baseline",
+            str(a),
+            "--candidate",
+            str(b),
+            "--primary-metric",
+            "step:memory:recall.p95_ms",
+            "--quality-margin",
+            ".01",
+        ]
+    )
+    document = read(Path(capsys.readouterr().out.strip()) / "compare.json")
+    assert document["comparison_policy"]["quality_margin"] == 0.01
+    assert document["comparison_policy"]["guardrail_margin"] == 0.1
+    assert document["total_verdict"] == "quality_regression"
+    assert document["combinations"]["combo"]["policy_predeclared"] is False
+
+
+@pytest.mark.parametrize("boundary", ["writer", "replay"])
+@pytest.mark.parametrize("ended", ["2099-01-01T00:00:00Z", "reversed", None, "valid"])
+def test_confirmation_checks_supplied_completion_of_excluded_snapshot(
+    tmp_path, boundary, ended
+):
+    from memory_bench_platform.flywheel.compare import run_compare, recompute_comparison
+    from memory_bench_platform.flywheel.schema import sha256_json
+
+    original, template = discovery(tmp_path)
+    group = fresh(tmp_path, template, original, count=4)
+    if ended == "reversed":
+        ended = group.inputs[0].snapshot["execution"]["started_at"]
+        started = group.inputs[0].snapshot["execution"]["ended_at"]
+        completed = (
+            (
+                datetime.fromisoformat(started.replace("Z", "+00:00"))
+                + timedelta(microseconds=1)
+            )
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        group = change(
+            group,
+            lambda s: s["execution"].update(started_at=started, ended_at=completed),
+        )
+        group = replace(
+            group,
+            attempts=tuple(
+                {**a, "started_at": started, "ended_at": completed}
+                for a in group.attempts
+            ),
+        )
+        # The reversed end is still after discovery: a range-only check misses it.
+    failed_id = group.inputs[-1].snapshot["run_id"]
+
+    def fail(s):
+        if s["run_id"] == failed_id:
+            s["validity"].update(valid=False, excluded_reason="execution_failure")
+            s["execution"]["failure_kind"] = "harness_failure"
+            if boundary == "writer" and ended != "valid":
+                s["execution"]["ended_at"] = ended
+
+    group = change(group, fail)
+    group = replace(
+        group,
+        attempts=tuple(
+            (
+                {**a, "status": "failed", "failure_kind": "harness_failure"}
+                if a["run_id"] == failed_id
+                else a
+            )
+            for a in group.attempts
+        ),
+    )
+    candidate = manifest(
+        tmp_path / "confirm",
+        group,
+        repeat=4,
+        suite_rows=[
+            dict(
+                combination="combo",
+                run_id=a["run_id"],
+                status="failed" if a["run_id"] == failed_id else "passed",
+            )
+            for a in group.attempts
+        ],
+    )
+    kwargs = dict(cwd=tmp_path, options=CompareOptions(), confirm_of=original)
+    invalid = ended not in (None, "valid")
+    if boundary == "writer" and invalid:
+        with pytest.raises(ValueError, match="confirmation_run_not_completed"):
+            run_compare([], [candidate], **kwargs)
+        return
+    confirmed = run_compare([], [candidate], **kwargs)
+    document = read(confirmed / "compare.json")
+    assert document["total_verdict"] == "improved"
+    counts = document["combinations"]["combo"]["reliability_gate"]["candidate"]
+    assert (
+        counts["attempted"] == 4
+        and counts["harness_failures"] == 1
+        and counts["completed"] == 3
+    )
+    if boundary == "replay" and ended != "valid":
+        (ref,) = [
+            r for r in document["inputs"]["candidate"] if r["run_id"] == failed_id
+        ]
+        snapshot = read(confirmed / ref["path"])
+        snapshot["execution"]["ended_at"] = ended
+        put(confirmed, ref["path"], snapshot)
+        ref["snapshot_sha256"] = sha256_json(snapshot)
+        put(confirmed, "compare.json", document)
+    if boundary == "replay" and invalid:
+        with pytest.raises(ValueError, match="confirmation_run_not_completed"):
+            recompute_comparison(confirmed)
+    else:
+        assert recompute_comparison(confirmed) == document

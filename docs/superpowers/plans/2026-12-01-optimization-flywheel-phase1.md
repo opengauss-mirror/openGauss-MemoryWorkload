@@ -459,3 +459,13 @@ openGauss237 全量为 2161 passed、3 项既有失败、1 项既有 SyntaxWarni
 本地扩大验证：758 passed、1 项 Docker 环境 skip。两个入口构建的 wheel 各自隔离安装后 672 passed，全部五份 Schema 可加载并校验，新增归档模块及改动模块与测试源码字节一致。四类 native/invalid/legacy/profiling 归档与旧基线比较，analysis 返回值和 JSON 相同，原 Markdown/HTML 内容相同（除 Task 5 新增结论区）。improved/mixed/inconclusive 三类 HTML 已打开检查，p50 描述性标注已在浏览器复核。
 
 openGauss237（aarch64 / Python 3.13）最终平台全量：2242 passed、3 项既有多用户 CLI `argv` NameError 失败、1 项既有 SyntaxWarning、无 skip，400.53s。与 `60b8f28`（平台代码树等同已验证的 `5b815e4`）的 2167 passed / 同样三项失败比较，失败集合和类型一致，新增 75 项用例全部通过。既有失败仍为 `tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected`、`tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes`、`tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user`，定位于原有 CLI 逻辑，本任务未修改该逻辑。实际 Docker reset/probe 已执行。423 个源码/数据文件（其中平台文件 348 个）在传输及测试后均匹配；Mac Python 3.11 / ARM Python 3.13 的 discovery/confirmation 归档与重算向量 SHA-256 均为 `a60c47723417ad6f5f4772aa8d3aa220cd28159bb291b11980ab1fc4d9b19d4b`。远端最终日志：`/home/fangt/flywheel-task7-60b8f28/platform-final.log`。最终测试后只更新本验证记录，业务源码未变。
+
+#### PR #40 检视修复
+
+针对 `7bed505` 的检视意见 `207285993`、`207285995` 均经复现确认需要处理。只修改两个飞轮模块及对应测试：策略合并记录用户实际提供的指标列表，在每组合归档策略上覆盖显式参数；重申主指标或主/必需指标不再重置未传入的阈值，主指标推导的默认必需集合也不再覆盖归档中的其他必需指标。没有归档策略时仍保留原指标推导方式，显式传入默认阈值仍作为覆盖，并按原规则标为非预声明。
+
+确认遍历全部候选 attempts 时，同时核对对应快照中提供的 `execution.ended_at`，约束其晚于 discovery 完成、不早于任一已提供启动证据、且不晚于本次比较完成；归档创建与离线重放共用校验。被排除的 harness_failure 快照不再绕过该校验。被排除失败缺少结束时间仍可保留，数值参与者必须有完整时间；故障分母、最少完整 run 数和既有 harness/system/unknown 规则不变。CLI、运行、重试、评分、部署、Schema、提取器和报告逻辑均未修改。
+
+新增 12 项用例，覆盖非默认归档阈值下重申指标的策略/hash/verdict 一致、显式默认阈值覆盖、保留其他必需指标，以及失败快照未来/逆序/缺失/合法结束时间的创建与重放。首次 RED 为 8 failed / 4 passed；补强的“结束仍晚于 discovery、却早于自身启动”两项用例也在隔离的旧 `7bed505` 源码上确认失败。最终本地扩大测试 770 passed、1 项 Docker 环境 skip；两个 wheel 各 684 passed，全部五份 Schema 可加载并校验，安装源码等于测试源码。四类旧归档的分析 API、JSON 和原报告内容兼容验证通过；Mac/ARM 归档重算向量仍为 `a60c47723417ad6f5f4772aa8d3aa220cd28159bb291b11980ab1fc4d9b19d4b`。
+
+本轮 openGauss237 最终平台全量：2254 passed、3 项基线既有 CLI `argv` NameError 失败、1 项既有 SyntaxWarning、无 skip，355.04s。与 `7bed505` 的 2242 passed / 同样三项失败比较，新增 12 项用例全部通过，失败名称及类型一致。三项既有失败为 `tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected`、`tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes`、`tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user`。实际 Docker reset/probe 已执行；423 个源码/数据文件（348 个平台文件）在测试后与本地匹配。远端日志：`/home/fangt/flywheel-pr40-review/platform-final.log`。此前生成的 improved/mixed/inconclusive 三份 Task7 归档用修复后代码重算，结果与原记录完全一致。最终测试后只补充验证记录，业务源码和测试未再修改。
