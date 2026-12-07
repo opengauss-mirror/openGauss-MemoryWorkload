@@ -189,6 +189,8 @@ def run_experiment(config_path: Path, profiling_path: Path | None, cwd: Path, do
         record("verify", "completed")
         suite_dirs = []
         accounting = {"owned_experiment": True} if owned and cleanup_owned_deployment else {}
+        if accounting and repeat > 1:
+            accounting["usage_scope"] = archive
         for round_number in range(1, repeat + 1):
             selected = [a for a in attempts if a["round"] == round_number]
             before = set((cwd / "runs").glob(f"{config.name}-*/suite_summary.json"))
@@ -199,7 +201,16 @@ def run_experiment(config_path: Path, profiling_path: Path | None, cwd: Path, do
                     reserved_runs=reserved_runs,
                     **accounting)
             finally:
-                summaries = set((cwd / "runs").glob(f"{config.name}-*/suite_summary.json")) - before
+                summaries = set()
+                selected_ids = {a["run_id"] for a in selected}
+                for candidate in set((cwd / "runs").glob(f"{config.name}-*/suite_summary.json")) - before:
+                    try:
+                        run_ids = {c["run_id"] for c in
+                                   json.loads(candidate.read_text(encoding="utf-8")).get("combinations", [])}
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                        continue
+                    if run_ids == selected_ids:
+                        summaries.add(candidate)
                 if len(summaries) == 1:
                     summary_path = summaries.pop()
                     suite_dirs.append(summary_path.parent)
@@ -219,7 +230,9 @@ def run_experiment(config_path: Path, profiling_path: Path | None, cwd: Path, do
             record("run", "completed" if rc == 0 else "failed", round=round_number, return_code=rc)
             for combination in combinations:
                 child = cwd / "runs" / combination["run_id"]
-                if all((child / name).is_file() for name in
+                if combination.get("analysis_error_type"):
+                    record("analyze", "unavailable", run_id=combination["run_id"], reason="archive_analysis_failed")
+                elif all((child / name).is_file() for name in
                        ("run.json", "reports/summary.json", "reports/case_results.json")):
                     analyze_run(child)
                     record("analyze", "completed", run_id=combination["run_id"])

@@ -63,14 +63,14 @@ def _configure_memory_usage(env, memory, state, group, directory):
         env.update(MEMORY_BENCH_MEMORY_TOKEN_SOURCE="model_proxy",
                    MEMORY_BENCH_TOKEN_PROXY_EXCLUSIVE="1",
                    MEMORY_BENCH_TOKEN_PROXY_AUDIT_DIR=str(audit_dir))
-        return
+        return audit_dir
     for index, mount in enumerate(memory.state_mounts):
         if mount.token_proxy_audit:
             audit_dir = directory / group.project_key / "state" / "memory" / str(index) / "audit"
             env.update(MEMORY_BENCH_MEMORY_TOKEN_SOURCE="model_proxy",
                        MEMORY_BENCH_TOKEN_PROXY_EXCLUSIVE="1",
                        MEMORY_BENCH_TOKEN_PROXY_AUDIT_DIR=str(audit_dir))
-            return
+            return audit_dir
     if memory.skill == "ogmemory" and env.get("OGMEM_API_URL"):
         env.setdefault("MEMORY_BENCH_OGMEMORY_EXCLUSIVE", "1")
         env.setdefault("MEMORY_BENCH_OGMEMORY_CONTAINER", state.containers[group.project_key]["memory"])
@@ -112,10 +112,29 @@ def release_run_directories(cwd: Path, reserved: dict) -> None:
             pass
 
 
+def _repeat_proxy_window(audit_dir: Path, run_id: str, experiment_dir: Path) -> Path:
+    """Keep one experiment claim and distinct run claims, under the deployment lock."""
+    audit_dir = audit_dir.resolve()
+    owner = {"experiment_dir": str(experiment_dir.resolve())}
+    claim = audit_dir / "run-owner.json"
+    try:
+        with claim.open("x", encoding="utf-8") as stream:
+            json.dump(owner, stream)
+    except FileExistsError:
+        if json.loads(claim.read_text(encoding="utf-8")) != owner:
+            raise ValueError("memory-system proxy belongs to another experiment or run")
+    window = audit_dir / "windows" / run_id
+    window.mkdir(parents=True)
+    for name in ("manifest.json", "requests.jsonl"):
+        (window / name).symlink_to(audit_dir / name)
+    return window
+
+
 def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: DockerClient,
                    invoke: Callable[..., int] = _invoke_native,
                    profiling_config: Path | None = None, *,
                    owned_experiment: bool = False,
+                   usage_scope: Path | None = None,
                    attempts: list[dict] | None = None,
                    comparison_policies: dict | None = None,
                    on_attempt: Callable[[], None] | None = None,
@@ -248,7 +267,18 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                         else:
                             env.update(gateways[0])
                     if owned_experiment and len(group.combinations) == 1:
-                        _configure_memory_usage(env, memory, state, group, store.directory(name))
+                        audit_dir = _configure_memory_usage(env, memory, state, group, store.directory(name))
+                        if audit_dir is not None and usage_scope is not None:
+                            from . import token_usage as tokens
+                            with tokens.scope(dict(run_id=record["run_id"], run_dir=run_dir,
+                                    memory_backend=memory.skill, memory_integration=combo.memory_integration,
+                                    memory_token_source="model_proxy")):
+                                window = tokens.best_effort(_repeat_proxy_window, audit_dir,
+                                                           record["run_id"], usage_scope)
+                            if window is None:
+                                env["MEMORY_BENCH_TOKEN_PROXY_EXCLUSIVE"] = "0"
+                            else:
+                                env["MEMORY_BENCH_TOKEN_PROXY_AUDIT_DIR"] = str(window)
                     argv = ["run", "--benchmark", combo.benchmark, "--agent", agent.skill,
                             "--memory-backend", memory.skill, "--memory-integration", combo.memory_integration,
                             "--data-path", str((group.source_root / combo.data_path).resolve()),
@@ -361,10 +391,12 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                         except Exception as exc:
                             if not interrupted and rc not in (130, -signal.SIGINT):
                                 raise
-                            reason = str(exc)
-                            kind = "system_failure" if reason in {"state_preparation_failed", "pre_run_state_changed", "read_only_state_changed"} else "unknown_failure"
-                            evidence.update(state_verified=False, failure_kind=kind,
-                                            reason=reason if kind == "system_failure" else "interrupted_cleanup_failed")
+                            evidence["state_verified"] = False
+                            if evidence["failure_kind"] is None:
+                                reason = str(exc)
+                                kind = "system_failure" if reason in {"state_preparation_failed", "pre_run_state_changed", "read_only_state_changed"} else "unknown_failure"
+                                evidence.update(failure_kind=kind,
+                                                reason=reason if kind == "system_failure" else "interrupted_cleanup_failed")
                     if interrupted or rc in (130, -signal.SIGINT):
                         record["return_code"] = rc if rc is not None else 130
                         raise KeyboardInterrupt
@@ -426,6 +458,7 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                             from .result_analysis import analyze_run
                             analyze_run(run_dir)
                     except Exception as exc:
+                        record["analysis_error_type"] = type(exc).__name__
                         if evidence["failure_kind"] in ("system_failure", "unknown_failure"):
                             evidence["state_verified"] = False
                         else:

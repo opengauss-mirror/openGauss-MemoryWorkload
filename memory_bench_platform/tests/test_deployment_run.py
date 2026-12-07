@@ -114,6 +114,68 @@ def test_deployment_drift_blocks_profiled_child(tmp_path):
     assert seen == []
 
 
+def test_repeat_proxy_collection_error_does_not_abort_workload(tmp_path, monkeypatch):
+    path, raw = fixture_config(tmp_path)
+    raw['combinations'] = raw['combinations'][:1]
+    raw['memories']['mem0']['model_proxy'] = {
+        'image': {'name': 'example/proxy:1'}, 'llm_base_url': 'http://model.invalid/v1',
+        'llm_environment': 'LLM_BASE_URL'}
+    raw['memories']['mem0']['environment_from'] = {'LLM_BASE_URL': 'TEST_LLM_BASE_URL'}
+    monkeypatch.setenv('TEST_LLM_BASE_URL', 'http://model.invalid/v1')
+    path.write_text(yaml.safe_dump(raw))
+    docker = RecordingDocker()
+    deploy(path, tmp_path, docker)
+    seen = []
+    # No audit directory: RecordingDocker cannot start the configured proxy.
+    rc = run_deployment('suite', tmp_path, None, docker,
+        lambda argv, *, env, cwd: seen.append(env) or 0,
+        owned_experiment=True, usage_scope=tmp_path / 'experiment')
+    assert rc == 0 and len(seen) == 1
+    assert seen[0]['MEMORY_BENCH_TOKEN_PROXY_EXCLUSIVE'] == '0'
+
+
+@pytest.mark.parametrize('interruption', ['keyboard', 130, -2])
+@pytest.mark.parametrize('change', ['stopped', 'replaced', 'unhealthy'])
+def test_interrupted_plugin_cleanup_preserves_system_failure(tmp_path, monkeypatch, interruption, change):
+    from memory_bench_platform import deployment_plugins
+    path, _ = fixture_config(tmp_path)
+    docker = RecordingDocker()
+    state = deploy(path, tmp_path, docker)
+    group = next(iter(state.containers))
+    service = 'agent_claw_common'
+    cid = state.containers[group][service]
+    state.plugin_runtimes['claw-common'] = {
+        'group': group, 'service': service, 'directory': str(tmp_path / 'plugin-runtime')}
+    DeploymentStore(tmp_path).write_atomic(state)
+    monkeypatch.setattr(deployment_plugins, 'runtime_issues', lambda _: [])
+    monkeypatch.setattr(deployment_plugins, 'plugin_environment', lambda *args: {})
+
+    def invoke(argv, *, env, cwd):
+        child = cwd / 'runs' / argv[argv.index('--run-id') + 1]
+        (child / 'run.json').write_text('{}')
+        if change == 'stopped':
+            docker.containers[cid]['State']['Running'] = False
+        elif change == 'replaced':
+            docker.containers[cid]['Id'] = 'replacement'
+        else:
+            docker.containers[cid]['State']['Health']['Status'] = 'unhealthy'
+        if interruption == 'keyboard':
+            raise KeyboardInterrupt
+        return interruption
+
+    assert run_deployment('suite', tmp_path, None, docker, invoke) == 130
+    summary = json.loads(next((tmp_path / 'runs').glob('suite-*/suite_summary.json')).read_text())
+    first, second = summary['attempts']
+    assert first['status'] == 'cancelled'
+    assert first['failure_kind'] == 'system_failure'
+    assert first['reason'] == 'service_state_changed'
+    assert second['status'] == 'planned' and second['started_at'] is None
+    evidence = json.loads((tmp_path / 'runs' / first['run_id'] / 'run.json').read_text())[
+        'environment']['experiment_evidence']
+    assert evidence['failure_kind'] == 'system_failure'
+    assert evidence['reason'] == 'service_state_changed' and evidence['state_verified'] is False
+
+
 def test_shared_second_agent_warmup_targets_its_own_container(tmp_path):
     path, raw = fixture_config(tmp_path)
     raw["combinations"][1]["preparation"] = {"warmup": {"enabled": True, "target": "agent", "command": ["warmup"]}}

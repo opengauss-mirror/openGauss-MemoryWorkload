@@ -222,6 +222,53 @@ def test_one_proxy_cannot_be_charged_to_two_runs(relay):
     assert audit.begin(other) is None  # Finished audits are not reused either.
 
 
+def test_owned_repeat_windows_preserve_proxy_claim_and_isolate_usage(relay, monkeypatch, tmp_path):
+    from memory_bench_platform.deployment_run import _repeat_proxy_window
+
+    server, ctx, _ = relay
+    root = server.audit.root
+    scope = tmp_path / 'experiment'
+    first = _repeat_proxy_window(root, ctx['run_id'], scope)
+    monkeypatch.setenv('MEMORY_BENCH_TOKEN_PROXY_AUDIT_DIR', str(first))
+    start = audit.begin(ctx)
+    assert start is not None
+    request(server)
+    audit.finish(ctx, start)
+    assert summary(ctx)[0]['observed_memory_llm_tokens'] == 120
+
+    with pytest.raises(ValueError, match='another experiment or run'):
+        _repeat_proxy_window(root, 'foreign', tmp_path / 'another-experiment')
+    with pytest.raises(FileExistsError):
+        _repeat_proxy_window(root, ctx['run_id'], scope)
+    monkeypatch.setenv('MEMORY_BENCH_TOKEN_PROXY_AUDIT_DIR', str(root))
+    assert audit.begin(ctx) is None
+
+    other = {**ctx, 'run_id': 'second', 'run_dir': str(tmp_path / 'second')}
+    tokens.initialize(other)
+    second = _repeat_proxy_window(root, 'second', scope)
+    monkeypatch.setenv('MEMORY_BENCH_TOKEN_PROXY_AUDIT_DIR', str(second))
+    start = audit.begin(other)
+    assert start is not None
+    request(server, endpoint='embeddings')
+    audit.finish(other, start)
+    value, rows = summary(other)
+    assert value['observed_memory_llm_tokens'] is None
+    assert value['observed_memory_embedding_tokens'] == 7
+    assert len(rows) == 1
+
+
+def test_owned_repeat_cannot_reclaim_a_standalone_run_audit(relay, tmp_path):
+    from memory_bench_platform.deployment_run import _repeat_proxy_window
+
+    server, ctx, _ = relay
+    start = audit.begin(ctx)
+    assert start is not None
+    request(server)
+    audit.finish(ctx, start)
+    with pytest.raises(ValueError, match='another experiment or run'):
+        _repeat_proxy_window(server.audit.root, 'second', tmp_path / 'experiment')
+
+
 @pytest.mark.parametrize('endpoint,terminal_kind,newline', [
     ('chat/completions', 'done', b'\n'),
     ('responses', 'response.completed', b'\n'),

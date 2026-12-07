@@ -499,4 +499,29 @@ force 仅作初始化或明确重置，要求非空 reason，记录 `initializat
 
 功能 fixture 已覆盖三轮初始化、完整 discovery、全新 confirmation、人工晋升及跨目录读取；第二轮 reset 失败保留 planned=3/attempted=3/completed=2/system_failures=1，结论 regressed；旧 YAML 无策略仍可运行但不能晋升。新故障分类较旧行为保守，未知故障将明确阻止晋升；同名替换或身份变化要求重新开始实验，不静默复用。
 
-本地检视后重点回归 340 passed；初轮全量 Mac 的 11 项失败已全部在干净起始 3b6a0e1 复现。最终 openGauss237 全量 2371 passed、3 项既有 CLI argv NameError、1 项既有 SyntaxWarning、无 skip，714.29 秒；失败节点与全部三个异常类型均与干净起始 3b6a0e1（树同已测 249a863）的 2327 passed/同 3 项失败一致，新增 44 项通过，实际 Docker reset/probe 已执行。完整 Mac 2362 passed/同 11 项基线失败/1 项 Docker 环境 skip，两个安装入口 wheel 各 925 passed/1 项 Docker 环境 skip，全部 5 份 Schema 可加载校验且相关模块与最终源码逐字节一致。测试后 539 个文件哈希保持一致，随后仅刷新本计划验证文字。四类旧分析 API/JSON/完整 Markdown/HTML 与干净起始提交一致；Mac/ARM 重复实验清单向量 `aa27e59c831a45d901c06b0c58ad860cf5d7c86d4f2aae5fd6cd20171574be09` 一致，旧基线周期向量 `2c825b6841cdea6b5375aa46c1a1dc4fa06163ec304494d9dbf67742ee88922c` 不变。唯一延期 Minor 是新增测试中的冗余 monkeypatch 设置和空行，仅影响可读性。无快照时保留清单并独立记录比较失败，不猜基线 key；不重评未变更统计算法，不宣称真实模型优化或跨机真实验收，Task10 继续待做。跨 clone 协调、恶意整体改写的外部认证不属于本地锁/哈希保证；持续归档失败按结构性错误停止并保留计划。
+本地检视后重点回归 340 passed；初轮全量 Mac 的 11 项失败已全部在干净起始 3b6a0e1 复现。最终 openGauss237 全量 2371 passed、3 项既有 CLI argv NameError、1 项既有 SyntaxWarning、无 skip，714.29 秒；失败节点与全部三个异常类型均与干净起始 3b6a0e1（树同已测 249a863）的 2327 passed/同 3 项失败一致，新增 44 项通过，实际 Docker reset/probe 已执行。完整 Mac 2362 passed/同 11 项基线失败/1 项 Docker 环境 skip，两个安装入口 wheel 各 925 passed/1 项 Docker 环境 skip，全部 5 份 Schema 可加载校验且相关模块与最终源码逐字节一致。测试后 539 个文件哈希保持一致，随后仅刷新本计划验证文字。四类旧分析 API/JSON/完整 Markdown/HTML 与干净起始提交一致；Mac/ARM 重复实验清单向量 `aa27e59c831a45d901c06b0c58ad860cf5d7c86d4f2aae5fd6cd20171574be09` 一致，旧基线周期向量 `2c825b6841cdea6b5375aa46c1a1dc4fa06163ec304494d9dbf67742ee88922c` 不变。唯一延期 Minor 是新增测试中的冗余 monkeypatch 设置和空行，仅影响可读性。无快照时保留清单并独立记录比较失败，不猜基线 key；不重评未变更统计算法，不宣称真实模型优化或跨机真实验收，Task10 继续待做。跨 clone 协调、恶意整体改写的外部认证不属于本地锁/哈希保证；归档分析失败的后续处理已按 PR #42 检视修复调整，见下文。
+
+
+### PR #42 第一轮检视修复（2026-12-07）
+
+针对起始提交 `4075f74` 的四项检视意见：运行层记录独立的 `analysis_error_type`，编排层不重试该失败归档，保留原故障分类并继续后续轮次及自动比较；摘要先按本轮计划 run ID 匹配，再检查唯一性，排除同部署的其他运行及无效摘要；中断清理只在尚无故障分类时推断，保留已确认的 `system_failure/service_state_changed`。
+
+新建部署、结束后清理且 repeat > 1 的实验，在部署锁内持有代理审计根目录的实验级独占认领，并创建各 run 的单次认领视图；视图链接同一代理的实时数值审计文件，按各自起止偏移采集。独立运行、其他实验及相同 run 的重复认领均不允许，已有认领不删除。普通运行、已有部署及显式外部采集来源保持原行为。视图建立失败时通过现有 best_effort 记录诊断并禁用本轮代理采集，继续工作负载，不退回可能属于其他 run 的审计窗口。
+
+补丁中的 12 项失败用例及补齐的重复代理采集用例，共 13 项，已在干净 `4075f74` 上实际复现；新增统计故障不阻断工作负载的用例也经过 RED → GREEN。最终新增 16 项覆盖上述问题、真实 HTTP 代理逐轮 LLM/Embedding 隔离、独立运行与其他实验的认领保护。四类旧分析返回值、analysis.json、完整 Markdown/HTML 报告与干净起始版本相同。
+
+Mac 最终全量：2378 passed、11 项既有失败、1 项 Docker 环境 skip、5 项既有 /proc 相关告警，295.70 秒；11 项失败已全部在干净 `4075f74` 上逐项重跑复现，最终失败集合完全一致：
+
+- `tests/test_e2e_stub_run.py::test_stub_run_creates_run_json_and_summary`
+- `tests/test_external_entrypoints.py::test_external_runner_missing_output_becomes_failed_summary`
+- `tests/test_external_entrypoints.py::test_cli_run_openclaw_import_entrypoint_copy_mode_builds_platform_report`
+- `tests/test_external_entrypoints.py::test_external_runner_receives_version_override_env`
+- `tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected`
+- `tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes`
+- `tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user`
+- `tests/test_resource_monitor.py::test_resource_monitor_prepares_clusterbench_style_csv_files`
+- `tests/test_resource_monitor.py::test_resource_monitor_background_sampling_writes_multiple_rows`
+- `tests/test_resource_monitor.py::test_resource_monitor_cpu_sampling_uses_delta_between_snapshots`
+- `tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_use_deltas`
+
+openGauss237 最终全量：2387 passed、3 项既有 CLI `NameError: name 'argv' is not defined`、无 skip，714.72 秒；失败节点及三个异常均与干净 `4075f74` 上重跑的上述三个 `test_multi_user_replay.py` 用例完全一致，新增 16 项通过。运行时启用了 `MEMORY_BENCH_TEST_DOCKER_IMAGE=workload-mem0-http:4b61c5d-mem0ai2.2.1`，实际 Docker reset/probe 验证未跳过。539 个文件在两端均按冻结清单校验，测试后仅补充本开发计划的验证文字；默认单轮、独立运行和既有分析/晋升门槛无新增回归。本次未重新构建 wheel，未修改打包配置、依赖、Schema 或评分/比较公式。

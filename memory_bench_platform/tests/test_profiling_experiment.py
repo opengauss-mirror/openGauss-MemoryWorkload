@@ -157,6 +157,27 @@ def test_missing_suite_summary_is_not_reported_as_completed(tmp_path, monkeypatc
     assert json.loads(archived[0].read_text())["status"] == "failed"
 
 
+@pytest.mark.parametrize('other_summary', [
+    json.dumps({'combinations': [{'run_id': 'unrelated-run'}]}), '{',
+])
+def test_experiment_selects_planned_suite_when_another_summary_appears(tmp_path, monkeypatch, other_summary):
+    from memory_bench_platform import profiling_experiment as module
+    config, profile = _files(tmp_path)
+    native = _fake_run(tmp_path)
+
+    def run(*args, **kwargs):
+        other = tmp_path / 'runs' / f"suite-other-{kwargs['attempts'][0]['round']}"
+        other.mkdir()
+        (other / 'suite_summary.json').write_text(other_summary)
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(module, 'run_deployment', run)
+    monkeypatch.setattr(module, 'analyze_run', lambda *_: None)
+    result = module.run_experiment(config, profile, tmp_path, RecordingDocker(), repeat=2)
+    assert result.status == 'completed'
+    assert [p.name for p in result.suite_dirs] == ['suite-sample-1', 'suite-sample-2']
+
+
 def test_pressure_test_still_rejected(tmp_path):
     from memory_bench_platform.profiling_experiment import run_experiment
     config, profile = _files(tmp_path)
@@ -311,6 +332,76 @@ def test_repeat_plans_every_attempt_before_workload_and_prepares_each_round(tmp_
         assert row['preparation'] == {'state_verified': True, 'state_digest': 'a' * 64}
 
 
+def test_owned_repeat_collects_disjoint_proxy_windows(tmp_path, monkeypatch):
+    from memory_bench_platform import profiling_experiment as module, deployment_run
+    from memory_bench_platform import result_analysis, token_proxy_audit as audit, token_usage as tokens
+    from memory_bench_platform.deployment_config import load_deployment, resolve_groups
+    from memory_bench_platform.deployment_compose import TOKEN_PROXY_SERVICE
+    from memory_bench_platform.token_proxy import Audit
+
+    config, profile = _files(tmp_path)
+    raw = yaml.safe_load(config.read_text())
+    raw['experiment'] = {'repeat': 2, 'cleanup_owned_deployment': True}
+    raw['memories']['mem0']['model_proxy'] = {
+        'image': {'name': 'example/proxy:1'}, 'llm_base_url': 'http://model.invalid/v1',
+        'llm_environment': 'LLM_BASE_URL'}
+    raw['memories']['mem0']['environment_from'] = {'LLM_BASE_URL': 'TEST_LLM_BASE_URL'}
+    monkeypatch.setenv('TEST_LLM_BASE_URL', 'http://model.invalid/v1')
+    config.write_text(yaml.safe_dump(raw))
+    monkeypatch.setattr(result_analysis, 'analyze_run', lambda _: None)
+    monkeypatch.setattr(module, 'analyze_run', lambda _: None)
+    collected, roots = [], []
+    real_deploy = module.deploy
+
+    def deploy(*args):
+        state = real_deploy(*args)
+        group, = resolve_groups(load_deployment(config))
+        root = module.DeploymentStore(tmp_path).directory('suite') / group.project_key / 'state' / TOKEN_PROXY_SERVICE / '0/audit'
+        Audit(root, 'mem0')
+        return state
+
+    monkeypatch.setattr(module, 'deploy', deploy)
+
+    def invoke(argv, *, env, cwd):
+        child = cwd / 'runs' / argv[argv.index('--run-id') + 1]
+        source = Path(env['MEMORY_BENCH_TOKEN_PROXY_AUDIT_DIR'])
+        if source.is_symlink():
+            pytest.fail('audit window must have its own ownership directory')
+        # The live files are reached through the window links on repeated runs.
+        events = source / 'requests.jsonl'
+        ctx = {'run_id': child.name, 'run_dir': str(child), 'memory_backend': 'mem0',
+               'memory_token_source': 'model_proxy', 'memory_integration': 'agent_plugin'}
+        with monkeypatch.context() as scoped:
+            for key in ('MEMORY_BENCH_MEMORY_TOKEN_SOURCE', 'MEMORY_BENCH_TOKEN_PROXY_EXCLUSIVE',
+                        'MEMORY_BENCH_TOKEN_PROXY_AUDIT_DIR'):
+                scoped.setenv(key, env[key])
+            tokens.initialize(ctx)
+            start = audit.begin(ctx)
+            assert start is not None, 'each repeat must acquire its own proxy window'
+            row = {'schema_version': 'token-request/1', 'proxy_id': start['proxy_id'],
+                   'request_id': child.name, 'model_kind': 'llm', 'endpoint': 'chat/completions', 'model': 'test'}
+            with events.open('a') as stream:
+                stream.write(json.dumps(dict(row, event='started')) + '\n')
+                stream.write(json.dumps(dict(row, event='finished', usage={'prompt_tokens': 2, 'completion_tokens': 1},
+                                             outcome='succeeded', http_status=200)) + '\n')
+            audit.finish(ctx, start)
+            collected.append(tokens.rebuild(child)['observed_memory_llm_tokens'])
+            roots.append(source)
+            assert audit.begin({**ctx, 'run_id': 'foreign'}) is None
+        (child / 'reports').mkdir(exist_ok=True)
+        for name in ('run.json', 'reports/summary.json', 'reports/case_results.json'):
+            (child / name).write_text('{}')
+        return 0
+
+    monkeypatch.setattr(module, 'run_deployment', lambda *a, **kw:
+                        deployment_run.run_deployment(*a, invoke=invoke, **kw))
+    result = module.run_experiment(config, profile, tmp_path, RecordingDocker())
+    assert result.status == 'completed' and collected == [3, 3]
+    assert roots[0] != roots[1]
+    assert all((tmp_path / 'runs' / p.name / 'records/token-usage/model-proxy-window.jsonl').exists()
+               for p in roots)
+
+
 def test_repeat_reset_failure_counts_without_a_native_run_and_continues(tmp_path, monkeypatch):
     module, config, profile, docker, events, _ = _repeated_native(tmp_path, monkeypatch, failure='reset')
     result = module.run_experiment(config, profile, tmp_path, docker)
@@ -322,6 +413,47 @@ def test_repeat_reset_failure_counts_without_a_native_run_and_continues(tmp_path
     assert not (tmp_path / 'runs' / failed['run_id'] / 'run.json').exists()
     assert data['attempts'][3]['status'] == 'completed'
     assert len([e for e in events if isinstance(e, tuple)]) == 3
+
+
+def test_failed_archive_analysis_is_not_retried_and_repeat_still_compares(tmp_path, monkeypatch):
+    from memory_bench_platform import result_analysis
+    module, config, profile, docker, events, _ = _repeated_native(tmp_path, monkeypatch)
+    raw = yaml.safe_load(config.read_text())
+    raw['hardware_profile'] = 'arm237'
+    config.write_text(yaml.safe_dump(raw))
+    analyzed = []
+
+    def analyze(path):
+        analyzed.append(path)
+        if path == analyzed[0]:
+            raise RuntimeError('archive unavailable')
+
+    monkeypatch.setattr(result_analysis, 'analyze_run', analyze)
+    monkeypatch.setattr(module, 'analyze_run', analyze)
+    compared = []
+
+    def compare(baselines, candidates, **kwargs):
+        data = json.loads((candidates[0] / 'experiment.json').read_text())
+        assert data['status'] == 'failed' and len(data['suite_dirs']) == 2
+        assert all(a['ended_at'] for a in data['attempts'])
+        compared.append(True)
+        output = tmp_path / 'compared'
+        output.mkdir()
+        (output / 'compare.json').write_text(json.dumps({'total_verdict': 'inconclusive'}))
+        return output
+
+    monkeypatch.setattr(module, 'run_compare', compare)
+    result = module.run_experiment(config, profile, tmp_path, docker, compare_baseline=True)
+    data = json.loads((result.archive_dir / 'experiment.json').read_text())
+    assert result.status == 'failed' and compared == [True]
+    assert analyzed.count(analyzed[0]) == 1
+    assert data['attempts'][0]['failure_kind'] == 'harness_failure'
+    assert data['attempts'][0]['reason'] == 'archive_analysis_failed'
+    assert all(a['status'] == 'completed' for a in data['attempts'][1:])
+    assert len([e for e in events if isinstance(e, tuple)]) == 4
+    assert data['comparison']['status'] == 'completed'
+    assert any(s['step'] == 'analyze' and s['state'] == 'unavailable'
+               and s['run_id'] == analyzed[0].name for s in data['steps'])
 
 
 def test_repeat_interruption_preserves_not_started_plan_and_stops(tmp_path, monkeypatch):
