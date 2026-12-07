@@ -524,14 +524,18 @@ def test_failed_report_does_not_publish_partial_comparison(tmp_path, monkeypatch
     assert not list((tmp_path / "runs/comparisons").glob("*"))
 
 
-def test_registry_lookup_is_not_silently_approximated_before_task8(tmp_path):
-    from memory_bench_platform.flywheel.compare import run_compare
+def test_registry_lookup_without_match_is_inconclusive(tmp_path, monkeypatch):
+    monkeypatch.delenv("MEMORY_BENCH_BASELINE_DIR", raising=False)
+    from memory_bench_platform.flywheel.compare import run_compare, recompute_comparison
 
-    _, b, _ = pair(tmp_path)
-    with pytest.raises(ValueError, match="baseline_lookup_unavailable"):
-        run_compare(
-            [], [b], cwd=tmp_path, options=CompareOptions(), against_baseline=True
-        )
+    _, candidate, _ = pair(tmp_path)
+    directory = run_compare(
+        [], [candidate], cwd=tmp_path, options=CompareOptions(), against_baseline=True
+    )
+    document = read(directory / "compare.json")
+    assert document["total_verdict"] == "inconclusive"
+    assert document["combinations"]["combo"]["lookup_status"] == "no_baseline"
+    assert recompute_comparison(directory) == document
 
 
 def test_cli_module_exit_codes_and_repeated_path_arguments(tmp_path):

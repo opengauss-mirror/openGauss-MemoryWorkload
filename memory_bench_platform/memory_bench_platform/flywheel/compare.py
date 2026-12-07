@@ -1198,12 +1198,22 @@ def compare_groups(
     *,
     options: CompareOptions,
     options_by_group: Mapping[str, CompareOptions] | None = None,
+    _registry_keys: Mapping[str, str] | None = None,
 ) -> dict:
     """Compute gates and summary; Task7 adds immutable input/archive metadata."""
     groups = {}
     identities = {}
     owners = {}
     methods = set()
+    for name, key in (_registry_keys or {}).items():
+        if name not in baseline:
+            raise ValueError("invalid_registry_alias")
+        numeric = _account(baseline[name], "baseline", name)["runs"]
+        if not numeric:
+            raise ValueError("invalid_registry_alias")
+        work = numeric[0]["fingerprint"]["workload"]
+        if key != str(work["benchmark_id"]) + "-" + workload_key(work)[:16]:
+            raise ValueError("invalid_registry_alias")
     for side in (baseline, candidate):
         for name, group in side.items():
             for item in group.inputs:
@@ -1214,7 +1224,16 @@ def compare_groups(
                 if run_id in identities and identities[run_id] != digest:
                     raise ValueError("conflicting_run_identity")
                 if run_id in owners and owners[run_id] != name:
-                    raise ValueError("conflicting_run_combination")
+                    # A registry snapshot can be reused by multiple workload aliases.
+                    shared = (
+                        side is baseline
+                        and _registry_keys
+                        and _registry_keys.get(name) is not None
+                        and _registry_keys.get(name)
+                        == _registry_keys.get(owners[run_id])
+                    )
+                    if not shared:
+                        raise ValueError("conflicting_run_combination")
                 identities[run_id] = digest
                 owners[run_id] = name
     for name in sorted(baseline.keys() | candidate.keys()):
