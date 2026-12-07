@@ -125,6 +125,9 @@ def build_parser() -> argparse.ArgumentParser:
                               help="Optional performance collection configuration")
     p_experiment.add_argument("--pressure-test")
     p_experiment.add_argument("--cleanup-owned-deployment", action="store_true")
+    p_experiment.add_argument("--repeat", type=_positive_int)
+    p_experiment.add_argument("--compare-baseline", action="store_true", default=None)
+    p_experiment.add_argument("--confirm-of", type=Path)
 
     p_plan = sub.add_parser("plan-run")
     p_plan.add_argument("--benchmark", required=True)
@@ -1117,7 +1120,9 @@ def _main(args, parser) -> None:
         try:
             result = run_experiment(args.config, args.profiling_config, Path.cwd(), DockerClient(),
                 pressure_test=args.pressure_test,
-                cleanup_owned_deployment=args.cleanup_owned_deployment)
+                cleanup_owned_deployment=args.cleanup_owned_deployment,
+                repeat=args.repeat, compare_baseline=args.compare_baseline,
+                confirm_of=args.confirm_of)
         except ValueError as exc:
             parser.error(str(exc))
         print(str(result.archive_dir))

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+from copy import deepcopy
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -13,6 +14,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class DeploymentLocked(RuntimeError):
     pass
+
+
+def deployment_identity(state) -> dict:
+    return {key: deepcopy(getattr(state, key)) for key in
+            ("config_path", "config_sha256", "input_sha256", "containers", "projects",
+             "image_ids", "config_hashes")}
 
 
 class DeploymentState(BaseModel):

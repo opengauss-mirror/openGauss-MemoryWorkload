@@ -389,6 +389,24 @@ def resolve_inputs(paths: Sequence[Path], *, cwd: Path) -> dict[str, ResolvedGro
             raise ValueError("archive_path_escape")
         return path
 
+    def archived_policies(data, names):
+        common = data.get("comparison_policy")
+        if "policy_sha256" in data and data["policy_sha256"] != (sha256_json(common) if common else None):
+            raise ValueError("declared_policy_hash_mismatch")
+        per_group = data.get("comparison_policies")
+        if per_group is not None and (not isinstance(per_group, dict) or per_group.keys() != names):
+            raise ValueError("invalid_experiment_policies")
+        hashes = data.get("policy_sha256_by_combination")
+        if hashes is not None and (not isinstance(hashes, dict) or hashes.keys() != names):
+            raise ValueError("declared_policy_hash_mismatch")
+        for name in names:
+            policy = per_group[name] if per_group is not None else common
+            if common is not None and policy != common:
+                raise ValueError("conflicting_input_policy")
+            policy_for(group(name), policy)
+            if hashes is not None and hashes[name] != (sha256_json(policy) if policy else None):
+                raise ValueError("declared_policy_hash_mismatch")
+
     def visit(path, authoritative=None):
         path = Path(path)
         if not path.is_absolute():
@@ -457,18 +475,44 @@ def resolve_inputs(paths: Sequence[Path], *, cwd: Path) -> dict[str, ResolvedGro
                     manifest_path(value, path),
                     authoritative=frozenset(ids) if explicit else None,
                 )
-            for name in names:
-                policy_for(group(name), data.get("comparison_policy"))
+            archived_policies(data, names)
             return
         if suite.is_file():
             data = _read(suite, path)
+            explicit = data.get("schema") == "deployment-suite/2"
+            manifest = {}
+            if explicit:
+                rows = data.get("attempts")
+                if not isinstance(rows, list) or not rows:
+                    raise ValueError("missing_attempt_manifest")
+                slots = set()
+                for row in rows:
+                    add_attempt(row, explicit=True)
+                    slot = (row["combination"], row["round"])
+                    if row["run_id"] in manifest or slot in slots:
+                        raise ValueError("duplicate_attempt_slot")
+                    manifest[row["run_id"]] = row
+                    slots.add(slot)
+                archived_policies(data, {row["combination"] for row in rows})
+                if len(data.get("combinations", [])) != len(manifest) or {
+                    row["run_id"] for row in data["combinations"]} != manifest.keys():
+                    raise ValueError("incomplete_suite_manifest")
             for row in data.get("combinations", []):
                 name, run_id = _identifier(row["combination"]), _identifier(
                     row["run_id"]
                 )
                 if authoritative is not None and run_id not in authoritative:
                     raise ValueError("unplanned_suite_run")
-                add_attempt(row, explicit=False)
+                if explicit:
+                    attempt = manifest[run_id]
+                    expected = {"planned": "pending", "not_started": "pending", "running": "running",
+                                "completed": "passed", "passed": "passed", "failed": "failed", "cancelled": "interrupted"}
+                    if row["combination"] != attempt["combination"] or row["status"] != expected[attempt["status"]]:
+                        raise ValueError("conflicting_attempt_identity")
+                    if "failure_kind" in row and row["failure_kind"] != attempt["failure_kind"]:
+                        raise ValueError("conflicting_attempt_identity")
+                else:
+                    add_attempt(row, explicit=False)
                 child = run_root(path) / run_id
                 if child.is_dir() and (
                     (child / "run.json").is_file()

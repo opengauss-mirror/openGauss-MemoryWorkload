@@ -11,6 +11,21 @@ from test_deployment_lifecycle import RecordingDocker
 from test_deployment_compose import pooled_fixture
 
 
+def _successful_native(argv, *, env, cwd):
+    run_id = argv[argv.index('--run-id') + 1]
+    run_dir = cwd / 'runs' / run_id
+    (run_dir / 'reports').mkdir(exist_ok=True)
+    (run_dir / 'run.json').write_text(json.dumps({
+        'run_id': run_id, 'source_id': argv[argv.index('--benchmark') + 1],
+        'status': 'passed'}))
+    (run_dir / 'reports/summary.json').write_text(json.dumps({
+        'run_id': run_id, 'status': 'passed', 'case_total': 1,
+        'case_passed': 1, 'case_failed': 0}))
+    (run_dir / 'reports/case_results.json').write_text(json.dumps([
+        {'case_id': 'case-1', 'passed': True}]))
+    return 0
+
+
 @pytest.mark.parametrize('shared', [True, False])
 def test_run_deployment_routes_each_combination_and_summarizes(tmp_path, monkeypatch, shared):
     path, raw = fixture_config(tmp_path)
@@ -34,7 +49,7 @@ def test_run_deployment_routes_each_combination_and_summarizes(tmp_path, monkeyp
 
     def invoke(argv, *, env, cwd):
         seen.append((argv, env.copy(), cwd))
-        return 0
+        return _successful_native(argv, env=env, cwd=cwd)
 
     rc = run_deployment("suite", tmp_path, None, docker, invoke, owned_experiment=True)
     assert rc == 0
@@ -72,7 +87,7 @@ def test_deployment_run_forwards_concurrency_per_combination(tmp_path, benchmark
     def invoke(argv, *, env, cwd):
         assert "MEMORY_BENCH_DEPLOYED_SAMPLE_GATEWAYS" not in env
         seen.append(argv)
-        return 0
+        return _successful_native(argv, env=env, cwd=cwd)
 
     assert run_deployment("suite", tmp_path, None, docker, invoke) == 0
     assert len(seen) == 2
@@ -91,7 +106,7 @@ def test_deployment_run_forwards_profile_to_each_child(tmp_path):
     deploy(path, tmp_path, docker)
     seen = []
     run_deployment("suite", tmp_path, None, docker,
-        lambda argv, *, env, cwd: seen.append((argv, env)) or 0, profiling_config=profile)
+        lambda argv, *, env, cwd: seen.append((argv, env)) or _successful_native(argv, env=env, cwd=cwd), profiling_config=profile)
     assert len(seen) == 2
     assert all(argv[-2:] == ["--profiling-config", str(profile)] for argv, _ in seen)
     assert all(len(json.loads(env["MEMORY_BENCH_PROFILE_TARGETS"])) == 1 for _, env in seen)
@@ -114,6 +129,68 @@ def test_deployment_drift_blocks_profiled_child(tmp_path):
     assert seen == []
 
 
+def test_repeat_proxy_collection_error_does_not_abort_workload(tmp_path, monkeypatch):
+    path, raw = fixture_config(tmp_path)
+    raw['combinations'] = raw['combinations'][:1]
+    raw['memories']['mem0']['model_proxy'] = {
+        'image': {'name': 'example/proxy:1'}, 'llm_base_url': 'http://model.invalid/v1',
+        'llm_environment': 'LLM_BASE_URL'}
+    raw['memories']['mem0']['environment_from'] = {'LLM_BASE_URL': 'TEST_LLM_BASE_URL'}
+    monkeypatch.setenv('TEST_LLM_BASE_URL', 'http://model.invalid/v1')
+    path.write_text(yaml.safe_dump(raw))
+    docker = RecordingDocker()
+    deploy(path, tmp_path, docker)
+    seen = []
+    # No audit directory: RecordingDocker cannot start the configured proxy.
+    rc = run_deployment('suite', tmp_path, None, docker,
+        lambda argv, *, env, cwd: seen.append(env) or _successful_native(argv, env=env, cwd=cwd),
+        owned_experiment=True, usage_scope=tmp_path / 'experiment')
+    assert rc == 0 and len(seen) == 1
+    assert seen[0]['MEMORY_BENCH_TOKEN_PROXY_EXCLUSIVE'] == '0'
+
+
+@pytest.mark.parametrize('interruption', ['keyboard', 130, -2])
+@pytest.mark.parametrize('change', ['stopped', 'replaced', 'unhealthy'])
+def test_interrupted_plugin_cleanup_preserves_system_failure(tmp_path, monkeypatch, interruption, change):
+    from memory_bench_platform import deployment_plugins
+    path, _ = fixture_config(tmp_path)
+    docker = RecordingDocker()
+    state = deploy(path, tmp_path, docker)
+    group = next(iter(state.containers))
+    service = 'agent_claw_common'
+    cid = state.containers[group][service]
+    state.plugin_runtimes['claw-common'] = {
+        'group': group, 'service': service, 'directory': str(tmp_path / 'plugin-runtime')}
+    DeploymentStore(tmp_path).write_atomic(state)
+    monkeypatch.setattr(deployment_plugins, 'runtime_issues', lambda _: [])
+    monkeypatch.setattr(deployment_plugins, 'plugin_environment', lambda *args: {})
+
+    def invoke(argv, *, env, cwd):
+        child = cwd / 'runs' / argv[argv.index('--run-id') + 1]
+        (child / 'run.json').write_text('{}')
+        if change == 'stopped':
+            docker.containers[cid]['State']['Running'] = False
+        elif change == 'replaced':
+            docker.containers[cid]['Id'] = 'replacement'
+        else:
+            docker.containers[cid]['State']['Health']['Status'] = 'unhealthy'
+        if interruption == 'keyboard':
+            raise KeyboardInterrupt
+        return interruption
+
+    assert run_deployment('suite', tmp_path, None, docker, invoke) == 130
+    summary = json.loads(next((tmp_path / 'runs').glob('suite-*/suite_summary.json')).read_text())
+    first, second = summary['attempts']
+    assert first['status'] == 'cancelled'
+    assert first['failure_kind'] == 'system_failure'
+    assert first['reason'] == 'service_state_changed'
+    assert second['status'] == 'planned' and second['started_at'] is None
+    evidence = json.loads((tmp_path / 'runs' / first['run_id'] / 'run.json').read_text())[
+        'environment']['experiment_evidence']
+    assert evidence['failure_kind'] == 'system_failure'
+    assert evidence['reason'] == 'service_state_changed' and evidence['state_verified'] is False
+
+
 def test_shared_second_agent_warmup_targets_its_own_container(tmp_path):
     path, raw = fixture_config(tmp_path)
     raw["combinations"][1]["preparation"] = {"warmup": {"enabled": True, "target": "agent", "command": ["warmup"]}}
@@ -122,7 +199,7 @@ def test_shared_second_agent_warmup_targets_its_own_container(tmp_path):
     deploy(path, tmp_path, docker)
     docker.exec_calls.clear()
     assert run_deployment("suite", tmp_path, "worker-common", docker,
-                          lambda argv, *, env, cwd: 0) == 0
+                          _successful_native) == 0
     warmup_calls = [container for container, command in docker.exec_calls if command == ["warmup"]]
     assert len(warmup_calls) == 1
     assert warmup_calls[0].endswith("agent_worker_common")
@@ -147,7 +224,7 @@ def test_pooled_run_uses_pool_url_and_detects_restart(tmp_path, monkeypatch):
 
     def invoke(argv, *, env, cwd):
         seen.append(env.copy())
-        return 0
+        return _successful_native(argv, env=env, cwd=cwd)
 
     assert run_deployment("suite", tmp_path, "claw-common", docker, invoke) == 0
     assert seen[0]["OPENCLAW_GATEWAY_URL"] == "http://127.0.0.1:49789"
@@ -181,7 +258,7 @@ def test_pooled_run_imports_cannot_override_mandatory_routing(tmp_path, monkeypa
     deploy(path, tmp_path, docker)
     seen = []
     assert run_deployment("suite", tmp_path, "claw-common", docker,
-                          lambda argv, *, env, cwd: seen.append(env.copy()) or 0) == 0
+                          lambda argv, *, env, cwd: seen.append(env.copy()) or _successful_native(argv, env=env, cwd=cwd)) == 0
     assert seen[0]["OPENCLAW_POOL_ENABLED"] == "1"
     assert seen[0]["OPENCLAW_TRANSPORT"] == "http"
     assert seen[0]["OPENCLAW_GATEWAY_URL"] == "http://127.0.0.1:49789"
@@ -220,6 +297,7 @@ def test_experiment_state_order_and_final_evidence(tmp_path, monkeypatch, policy
         assert 'round' not in context['protocol']['state']
         (run_dir/'run.json').write_text(json.dumps({'environment':{}}))
         (run_dir/'reports').mkdir(); (run_dir/'reports'/'summary.json').write_text('{}')
+        (run_dir/'reports'/'case_results.json').write_text('[]')
         events.append('run')
         return 0
     rc=run_deployment('suite',tmp_path,'claw-common',docker,invoke)
@@ -252,7 +330,8 @@ def test_review_incomplete_native_archive_does_not_abort_remaining_combinations(
     assert run_deployment('suite',tmp_path,None,docker,invoke)==1
     assert len(calls)==2
     summary=json.loads(next((tmp_path/'runs').glob('*/suite_summary.json')).read_text())
-    assert all(c['experiment_evidence']['failure_kind']=='harness_failure' for c in summary['combinations'])
+    # A secondary archive error must not erase the native unknown failure.
+    assert all(c['experiment_evidence']['failure_kind']=='unknown_failure' for c in summary['combinations'])
 
 
 def test_owned_proxy_audit_uses_memory_mount_and_respects_explicit_source(tmp_path):
@@ -322,3 +401,85 @@ def test_state_is_checked_after_warmup_before_invoking_child(tmp_path, policy, p
     assert context['protocol_status'] == 'planned'
     assert context['preparation_result']['state_verified'] is False
     assert 'private' not in json.dumps(summary)
+
+
+def test_single_suite_manifest_keeps_round_and_complete_failure_denominator(tmp_path):
+    from memory_bench_platform.flywheel.compare import resolve_inputs, compare_groups, CompareOptions
+    from memory_bench_platform.flywheel.schema import validate_definition
+    from memory_bench_platform.deployment_run import planned_attempt
+    suite = tmp_path / 'runs/suite-synthetic'; suite.mkdir(parents=True)
+    rows = [planned_attempt('r2-failed', 'combo', 2), planned_attempt('r2-pending', 'other', 2)]
+    rows[0].update(status='failed', failure_kind='system_failure',
+                   started_at='2026-01-01T00:00:00Z', ended_at='2026-01-01T00:00:01Z')
+    for row in rows: validate_definition(row, 'deployment-context.schema.json', 'attempt')
+    (suite / 'suite_summary.json').write_text(json.dumps({
+        'schema': 'deployment-suite/2', 'attempts': rows,
+        'combinations': [{'combination': r['combination'], 'run_id': r['run_id'],
+                          'status': 'failed' if r['status'] == 'failed' else 'pending'} for r in rows]}))
+    groups = resolve_inputs([suite], cwd=tmp_path)
+    assert groups['combo'].planned_count == 1
+    assert groups['combo'].attempts[0]['round'] == 2
+    result = compare_groups(groups, groups, options=CompareOptions())
+    assert result['combinations']['combo']['reliability_gate']['candidate']['system_failures'] == 1
+    assert result['combinations']['other']['reliability_gate']['candidate']['attempted'] == 0
+
+
+@pytest.mark.parametrize('bad', ['duplicate_id', 'mixed_rounds'])
+def test_deployment_rejects_inconsistent_attempt_plan_before_child(tmp_path, bad):
+    from memory_bench_platform.deployment_run import planned_attempt, run_deployment
+    from memory_bench_platform.deployment_lifecycle import deploy
+    path, _ = fixture_config(tmp_path); docker = RecordingDocker(); deploy(path, tmp_path, docker)
+    rows = [planned_attempt('first', 'claw-common', 1), planned_attempt('second', 'worker-common', 1)]
+    if bad == 'duplicate_id': rows[1]['run_id'] = 'first'
+    else: rows[1]['round'] = 2
+    with pytest.raises(ValueError, match='attempt_plan'):
+        run_deployment('suite', tmp_path, None, docker, attempts=rows,
+                       invoke=lambda *a, **kw: pytest.fail('invalid plan must not start'))
+
+
+def test_suite_freezes_policy_for_attempt_without_run_directory(tmp_path):
+    from memory_bench_platform.flywheel.compare import resolve_inputs
+    from memory_bench_platform.deployment_run import run_deployment
+    from memory_bench_platform.deployment_lifecycle import deploy
+    from test_flywheel_compare import options
+    path, raw = fixture_config(tmp_path)
+    raw['experiment'] = {'comparison_policy': options().policy(), 'state_policy': 'reset_each_run'}
+    path.write_text(yaml.safe_dump(raw))
+    docker = RecordingDocker(); deploy(path, tmp_path, docker)
+    assert run_deployment('suite', tmp_path, None, docker) == 1
+    suite = next((tmp_path / 'runs').glob('suite-*/suite_summary.json')).parent
+    groups = resolve_inputs([suite], cwd=tmp_path)
+    assert {g.comparison_policy['quality_margin'] for g in groups.values()} == {.01}
+    assert all(g.attempts[0]['failure_kind'] == 'system_failure' for g in groups.values())
+
+
+def test_suite_remains_readable_while_attempt_is_running(tmp_path):
+    from memory_bench_platform.deployment_run import run_deployment
+    from memory_bench_platform.deployment_lifecycle import deploy
+    from memory_bench_platform.flywheel.compare import resolve_inputs
+    path, _ = fixture_config(tmp_path); docker = RecordingDocker(); deploy(path, tmp_path, docker)
+    def invoke(argv, *, env, cwd):
+        suite = next((cwd / 'runs').glob('suite-*/suite_summary.json')).parent
+        groups = resolve_inputs([suite], cwd=cwd)
+        run_id = argv[argv.index('--run-id') + 1]
+        assert next(a for g in groups.values() for a in g.attempts if a['run_id'] == run_id)['status'] == 'running'
+        return _successful_native(argv, env=env, cwd=cwd)
+    assert run_deployment('suite', tmp_path, None, docker, invoke=invoke) == 0
+
+
+@pytest.mark.parametrize('collision', ['directory', 'symlink'])
+def test_attempt_plan_never_overwrites_existing_run(tmp_path, collision):
+    from memory_bench_platform.deployment_run import planned_attempt
+    path, _ = fixture_config(tmp_path); docker = RecordingDocker(); deploy(path, tmp_path, docker)
+    target = tmp_path / 'outside'; target.mkdir()
+    old = tmp_path / 'runs/old'; old.parent.mkdir()
+    if collision == 'symlink': old.symlink_to(target, target_is_directory=True)
+    else: old.mkdir()
+    context = old / 'records/deployment_context.json'; context.parent.mkdir()
+    context.write_text('original evidence')
+    rows = [planned_attempt('new', 'claw-common', 1), planned_attempt('old', 'worker-common', 1)]
+    with pytest.raises((ValueError, FileExistsError)):
+        run_deployment('suite', tmp_path, None, docker, attempts=rows,
+                       invoke=lambda *a, **kw: pytest.fail('all IDs must be reserved before any child'))
+    assert context.read_text() == 'original evidence'
+    assert not (tmp_path / 'runs/new').exists()

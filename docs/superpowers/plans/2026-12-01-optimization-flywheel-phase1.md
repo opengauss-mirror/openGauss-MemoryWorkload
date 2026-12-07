@@ -10,7 +10,7 @@
 
 **Spec:** [2026-12-01-optimization-flywheel-phase1-design.md](../specs/2026-12-01-optimization-flywheel-phase1-design.md)，以 2026-12-02 修订后的 §5–7 为准。
 
-**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1–8 的实现与验证记录见 §6；Task 9–10 尚未实现，未进行真实性能测量。
+**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1–9 的实现与验证记录见 §6；Task 10 尚未实现，未进行真实性能测量。
 
 ## Global Constraints
 
@@ -28,7 +28,7 @@
 - 五份 schema 对嵌套对象及动态映射值做明确约束，写前校验；不复制业务内容、日志、凭据、endpoint、主机身份或绝对路径，baseline 的 git user.name 为明确例外，不含邮箱。
 - compare.inputs 包含完整不可变快照及原注册表文件；基线更新/原 run 删除后仍可重算。注册表锁内复核 SHA，以唯一临时文件 + os.replace 写入。
 - 保留原模块布局、两份 package 注册和旧 experiment/1 读取兼容；不新增调参、tunables、外部 timing 提取器、多用户提取器、自动确认、自动晋升、CI 或告警。
-- 当前实现范围为 Task 1–8；不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
+- 当前实现范围为 Task 1–9；不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
 
 ## Review Focus
 
@@ -187,15 +187,15 @@
 
 ### Task 9：接入协议驱动 repeat、attempt 清单与自动比较
 
-**Files:** 修改 `deployment_config.py`、`deployment_run.py`、`profiling_experiment.py`、`cli.py`；扩展 `memory_bench_platform/tests/test_deployment_config.py`、`test_deployment_run.py`、`test_profiling_experiment.py`、`test_flywheel_compare.py`、`test_flywheel_cli.py`。
+**Files:** 修改 `deployment_config.py`、`deployment_run.py`、`profiling_experiment.py`、`cli.py`、`deployment_store.py`、`deployment_lifecycle.py`（轮间及清理的原部署身份保护）；扩展 `memory_bench_platform/tests/test_deployment_config.py`、`test_deployment_run.py`、`test_profiling_experiment.py`、`test_flywheel_compare.py`、`test_flywheel_cli.py`。
 
 **Interfaces:** 任务2定义的配置模型继续使用；`run_experiment(..., repeat: int | None = None, compare_baseline: bool | None = None, confirm_of: Path | None = None)`；ExperimentResult 保留原字段与 suite_dir，增加 `suite_dirs: tuple[Path,...]=()`。/2 文件新增 attempts 与冻结的 comparison_policy/policy_sha256；suite_summary 的每组合记录也增加 failure_kind、准备结果与时间，不能仅记录成功run。
 
-- [ ] **Step 1: 写失败测试。** repeat=2只deploy/verify一次，逐组合逐轮调用状态准备，产生两suite与不同run ID；预定attempt清单先写，子进程未启动/无run目录也保留失败记录；attempted从准备开始计，reset失败计入分母。第二轮system failure使experiment failed且比较计入分母；harness/unknown不能自动变completed。YAML/CLI可空覆盖，repeat≤0拒绝；未声明policy的旧YAML可跑但不可晋升。compare_baseline/confirm_of透传且不自动启动下一实验或promote；no_baseline不改变workload status，compare错误独立记录。/1可读但缺证据unknown，suite_dir仍指第一轮。
-- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_profiling_experiment.py memory_bench_platform/tests/test_deployment_config.py memory_bench_platform/tests/test_deployment_run.py memory_bench_platform/tests/test_flywheel_compare.py memory_bench_platform/tests/test_flywheel_cli.py -q`。
-- [ ] **Step 3: 实现循环。** 启动任何candidate前加载registry/discovery冻结policy并校验声明，写组合×轮次计划。每轮由现有suite发现机制定位唯一suite，立即归档路径与attempts；普通非零run记故障并继续预定轮次，中断/结构异常保留未完成项并走原owned cleanup。每run仍analyze。结束对整个experiment比较，比较异常与运行status分开写，避免通用record(failed)污染workload状态。是否reset由任务2协议执行，不再复用“preparation自动清理”的假设。
-- [ ] **Step 4: 验证 green。** 运行同一命令；已有fresh/existing deployment/owned cleanup/分析次数不回退。确认事件顺序及预声明时间早于每个candidate workload，confirm_of仅在自动基线比较模式有效。
-- [ ] **Step 5: 提交。** 建议 `feat: preserve complete repeat attempts and predeclared comparison policies`。
+- [x] **Step 1: 写失败测试。** repeat=2只deploy/verify一次，逐组合逐轮调用状态准备，产生两suite与不同run ID；预定attempt清单先写，子进程未启动/无run目录也保留失败记录；attempted从准备开始计，reset失败计入分母。第二轮system failure使experiment failed且比较计入分母；harness/unknown不能自动变completed。YAML/CLI可空覆盖，repeat≤0拒绝；未声明policy的旧YAML可跑但不可晋升。compare_baseline/confirm_of透传且不自动启动下一实验或promote；no_baseline不改变workload status，compare错误独立记录。/1可读但缺证据unknown，suite_dir仍指第一轮。
+- [x] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_profiling_experiment.py memory_bench_platform/tests/test_deployment_config.py memory_bench_platform/tests/test_deployment_run.py memory_bench_platform/tests/test_flywheel_compare.py memory_bench_platform/tests/test_flywheel_cli.py -q`。
+- [x] **Step 3: 实现循环。** 启动任何candidate前加载registry/discovery冻结policy并校验声明，写组合×轮次计划。每轮由现有suite发现机制定位唯一suite，立即归档路径与attempts；普通非零run记故障并继续预定轮次，中断/结构异常保留未完成项并走原owned cleanup。每run仍analyze。结束对整个experiment比较，比较异常与运行status分开写，避免通用record(failed)污染workload状态。是否reset由任务2协议执行，不再复用“preparation自动清理”的假设。
+- [x] **Step 4: 验证 green。** 运行同一命令；已有fresh/existing deployment/owned cleanup/分析次数不回退。确认事件顺序及预声明时间早于每个candidate workload，confirm_of仅在自动基线比较模式有效。
+- [x] **Step 5: 提交。** 建议 `feat: preserve complete repeat attempts and predeclared comparison policies`。
 
 ### Task 10：闭环反例、隐私与真实验收
 
@@ -488,3 +488,40 @@ force 仅作初始化或明确重置，要求非空 reason，记录 `initializat
 最终本地扩大验证 840 passed、1 项 Docker 环境 skip；注册表专项 70 passed。与起始 fd4057d 的 native/invalid/legacy/profiling 四类归档对照，分析 API、JSON、完整 Markdown/HTML（含既有结论区）完全一致；此前 improved/mixed/inconclusive 三份 Task7 归档重算不变。Mac Python 3.11 / ARM Python 3.13 的完整注册表周期验证向量均为 `2c825b6841cdea6b5375aa46c1a1dc4fa06163ec304494d9dbf67742ee88922c`，旧比较向量仍为 `a60c47723417ad6f5f4772aa8d3aa220cd28159bb291b11980ab1fc4d9b19d4b`。功能成功路径来自确定性 fixture，不代表真实优化测量通过。
 
 最终两个安装入口分别构建并隔离安装 wheel，各 754 passed，全部 5 份 Schema 可加载校验；安装后的相关模块与最终源码逐字节一致。openGauss237 全量 2324 passed、3 项既有 CLI `argv` NameError、1 项既有 SyntaxWarning、无 skip，耗时 611.79 秒；失败节点及异常类型与起始 fd4057d（树同已测 96dc691）的 2254 passed/同 3 项失败完全一致，新增 70 项均通过，实际 Docker reset/probe 已执行。425 个源码/数据文件在测试后与本地哈希一致，其中平台文件 350 个；测试后仅更新本计划验证记录。
+
+### Task 9：协议驱动重复实验与自动比较（2026-12-07）
+
+新增严格正整数 repeat 和可空 API/CLI 覆盖、逐组合×轮次预定清单、每轮独立 suite、逐轮状态准备与固定策略自动比较。默认仍运行一轮，原有 run/评分/分析入口保持；suite_dir 及 ExperimentResult.suite_dir 指向第一轮，新增 suite_dirs。/2 清单保留 planned/running/终态、完整故障分类、准备结果和 UTC 时间，suite 同步提供完整 attempts，/1 继续按历史未知证据读取。
+
+策略在任何候选工作负载开始前固定：普通比较复制可能匹配 workload 的原注册表字节；确认复制 discovery 已验证 manifest 的固定输入。完整协议/key 须在原生 CLI 冻结实际题集与 judge 后才能确定，因此先按 benchmark/dataset/hardware/model/integration/topology 预选所有可能策略，歧义时拒绝猜测，结束后按完整 key 查找。不同组合分别存策略及哈希；无基线或比较错误独立归档，不改变 workload 状态，不自动启动确认或晋升。实验 /2 的 suite_dirs 采用 cwd 相对路径以支持复制整棵 runs 树，旧 suite_dir 接口保持。
+
+独立检视复现两项 Critical 和三项 Important，均通过失败用例后集中修复：固定原部署配置路径/哈希与容器等不可变身份，逐轮在原锁内核对，日志读取及清理也有同一身份和锁保护；一次排他保留完整计划的所有 run 目录，拒绝目录/链接冲突，仅回收本调用仍为空的目录；环境绑定及启动器错误先记账并结构性停止；保留原始 system/unknown 故障，二次归档错误不降级；130/-SIGINT/KeyboardInterrupt 即使伴随后置 probe 失败也停止剩余计划。普通 run_deployment/undeploy 的新增身份参数默认关闭，既有调用保留原行为。仍保留原生每轮漂移检查，编排层只部署及验证一次，代价为重复就绪读取。
+
+功能 fixture 已覆盖三轮初始化、完整 discovery、全新 confirmation、人工晋升及跨目录读取；第二轮 reset 失败保留 planned=3/attempted=3/completed=2/system_failures=1，结论 regressed；旧 YAML 无策略仍可运行但不能晋升。新故障分类较旧行为保守，未知故障将明确阻止晋升；同名替换或身份变化要求重新开始实验，不静默复用。
+
+本地检视后重点回归 340 passed；初轮全量 Mac 的 11 项失败已全部在干净起始 3b6a0e1 复现。最终 openGauss237 全量 2371 passed、3 项既有 CLI argv NameError、1 项既有 SyntaxWarning、无 skip，714.29 秒；失败节点与全部三个异常类型均与干净起始 3b6a0e1（树同已测 249a863）的 2327 passed/同 3 项失败一致，新增 44 项通过，实际 Docker reset/probe 已执行。完整 Mac 2362 passed/同 11 项基线失败/1 项 Docker 环境 skip，两个安装入口 wheel 各 925 passed/1 项 Docker 环境 skip，全部 5 份 Schema 可加载校验且相关模块与最终源码逐字节一致。测试后 539 个文件哈希保持一致，随后仅刷新本计划验证文字。四类旧分析 API/JSON/完整 Markdown/HTML 与干净起始提交一致；Mac/ARM 重复实验清单向量 `aa27e59c831a45d901c06b0c58ad860cf5d7c86d4f2aae5fd6cd20171574be09` 一致，旧基线周期向量 `2c825b6841cdea6b5375aa46c1a1dc4fa06163ec304494d9dbf67742ee88922c` 不变。唯一延期 Minor 是新增测试中的冗余 monkeypatch 设置和空行，仅影响可读性。无快照时保留清单并独立记录比较失败，不猜基线 key；不重评未变更统计算法，不宣称真实模型优化或跨机真实验收，Task10 继续待做。跨 clone 协调、恶意整体改写的外部认证不属于本地锁/哈希保证；归档分析失败的后续处理已按 PR #42 检视修复调整，见下文。
+
+
+### PR #42 第一轮检视修复（2026-12-07）
+
+针对起始提交 `4075f74` 的四项检视意见：运行层记录独立的 `analysis_error_type`，编排层不重试该失败归档，保留原故障分类并继续后续轮次及自动比较；摘要先按本轮计划 run ID 匹配，再检查唯一性，排除同部署的其他运行及无效摘要；中断清理只在尚无故障分类时推断，保留已确认的 `system_failure/service_state_changed`。
+
+新建部署、结束后清理且 repeat > 1 的实验，在部署锁内持有代理审计根目录的实验级独占认领，并创建各 run 的单次认领视图；视图链接同一代理的实时数值审计文件，按各自起止偏移采集。独立运行、其他实验及相同 run 的重复认领均不允许，已有认领不删除。普通运行、已有部署及显式外部采集来源保持原行为。视图建立失败时通过现有 best_effort 记录诊断并禁用本轮代理采集，继续工作负载，不退回可能属于其他 run 的审计窗口。
+
+补丁中的 12 项失败用例及补齐的重复代理采集用例，共 13 项，已在干净 `4075f74` 上实际复现；新增统计故障不阻断工作负载的用例也经过 RED → GREEN。最终新增 16 项覆盖上述问题、真实 HTTP 代理逐轮 LLM/Embedding 隔离、独立运行与其他实验的认领保护。四类旧分析返回值、analysis.json、完整 Markdown/HTML 报告与干净起始版本相同。
+
+Mac 最终全量：2378 passed、11 项既有失败、1 项 Docker 环境 skip、5 项既有 /proc 相关告警，295.70 秒；11 项失败已全部在干净 `4075f74` 上逐项重跑复现，最终失败集合完全一致：
+
+- `tests/test_e2e_stub_run.py::test_stub_run_creates_run_json_and_summary`
+- `tests/test_external_entrypoints.py::test_external_runner_missing_output_becomes_failed_summary`
+- `tests/test_external_entrypoints.py::test_cli_run_openclaw_import_entrypoint_copy_mode_builds_platform_report`
+- `tests/test_external_entrypoints.py::test_external_runner_receives_version_override_env`
+- `tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected`
+- `tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes`
+- `tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user`
+- `tests/test_resource_monitor.py::test_resource_monitor_prepares_clusterbench_style_csv_files`
+- `tests/test_resource_monitor.py::test_resource_monitor_background_sampling_writes_multiple_rows`
+- `tests/test_resource_monitor.py::test_resource_monitor_cpu_sampling_uses_delta_between_snapshots`
+- `tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_use_deltas`
+
+openGauss237 最终全量：2387 passed、3 项既有 CLI `NameError: name 'argv' is not defined`、无 skip，714.72 秒；失败节点及三个异常均与干净 `4075f74` 上重跑的上述三个 `test_multi_user_replay.py` 用例完全一致，新增 16 项通过。运行时启用了 `MEMORY_BENCH_TEST_DOCKER_IMAGE=workload-mem0-http:4b61c5d-mem0ai2.2.1`，实际 Docker reset/probe 验证未跳过。539 个文件在两端均按冻结清单校验，测试后仅补充本开发计划的验证文字；默认单轮、独立运行和既有分析/晋升门槛无新增回归。本次未重新构建 wheel，未修改打包配置、依赖、Schema 或评分/比较公式。
