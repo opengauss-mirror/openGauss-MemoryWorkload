@@ -6,7 +6,6 @@ from collections.abc import Sequence
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 from fractions import Fraction
-import fcntl
 import os
 from pathlib import Path
 import re
@@ -236,6 +235,8 @@ def list_baselines(directory: Path) -> list[dict]:
 
 @contextmanager
 def _lock(directory, key):
+    import fcntl
+
     directory = Path(directory).resolve()
     _file(directory, key)
     directory.mkdir(parents=True, exist_ok=True)

@@ -1135,3 +1135,87 @@ def test_force_same_key_merge_preserves_original_combination_and_round(
         "reliability_gate"
     ]["baseline"]
     assert counts["planned"] == counts["attempted"] == counts["completed"] == 6
+
+
+def test_registry_api_and_cli_reads_without_fcntl(tmp_path, template):
+    directory = tmp_path / "baselines"
+    path = force(tmp_path, template, directory)
+    before = path.read_bytes()
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import contextlib, io, json, sys
+from pathlib import Path
+sys.modules['fcntl'] = None
+from memory_bench_platform.flywheel.baseline import load_baseline, list_baselines
+from memory_bench_platform.cli import main
+path = Path(sys.argv[1])
+expected = json.loads(path.read_text())
+assert expected['current']['source_run_ids'] == ['seed-0', 'seed-1', 'seed-2']
+assert load_baseline(path.parent, path.stem) == expected
+assert list_baselines(path.parent) == [expected]
+for action in ('show', 'list'):
+    args = ['baseline', action, '--baseline-dir', str(path.parent)]
+    if action == 'show':
+        args += ['--key', path.stem]
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        main(args)
+    assert json.loads(output.getvalue()) == (expected if action == 'show' else [expected])
+""", str(path)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert path.read_bytes() == before
+
+
+def test_registry_archives_recompute_without_fcntl_or_original_inputs(
+    tmp_path, template
+):
+    root = tmp_path / "source"
+    _, confirmation = chain(root, template, directory=root / "baselines")
+    portable = tmp_path / "portable"
+    shutil.copytree(confirmation, portable)
+    shutil.rmtree(root)
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import json, sys
+from pathlib import Path
+sys.modules['fcntl'] = None
+from memory_bench_platform.flywheel.compare import recompute_comparison
+root = Path(sys.argv[1])
+for path in (root / 'inputs/discovery', root):
+    saved = json.loads((path / 'compare.json').read_text())
+    assert saved['total_verdict'] == 'improved'
+    assert saved['inputs']['baseline_registry']
+    assert recompute_comparison(path) == saved
+""", str(portable)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_promotion_without_fcntl_fails_before_registry_writes(tmp_path, template):
+    source = experiment(tmp_path / "seed", template, "seed")
+    directory = tmp_path / "baselines"
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import sys
+from pathlib import Path
+sys.modules['fcntl'] = None
+from memory_bench_platform.flywheel.baseline import force_promote
+source, directory = map(Path, sys.argv[1:])
+try:
+    force_promote([source], cwd=source.parent, directory=directory, reason='reference')
+except ModuleNotFoundError as error:
+    assert error.name == 'fcntl'
+else:
+    raise AssertionError('promotion must not write without the required lock')
+assert not directory.exists()
+""", str(source), str(directory)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not directory.exists()
