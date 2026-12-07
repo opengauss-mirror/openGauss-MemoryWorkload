@@ -11,6 +11,7 @@ from memory_bench_platform.deployment_run import run_deployment
 from memory_bench_platform.deployment_plugins import deployment_adapter, runtime_issues
 from test_deployment_config import fixture_config
 from test_deployment_lifecycle import RecordingDocker
+from test_deployment_run import _successful_native
 from test_ogmemory_plugin import upstream
 
 
@@ -66,7 +67,7 @@ def test_deploy_bind_repeat_and_cleanup(tmp_path, provider):
         assert env['OGMEM_API_URL' if provider == 'ogmemory' else 'MEM0_GATEWAY_CONTAINER']
         cid = state.containers[binding['group']][binding['service']]
         docker.containers[cid]['State']['StartedAt'] = 'after native phase restart'
-        return 0
+        return _successful_native(argv, env=env, cwd=cwd)
     for _ in range(2):
         assert run_deployment('suite', tmp_path, None, docker, invoke) == 0
         assert status('suite', tmp_path, docker).ready
@@ -225,7 +226,7 @@ def test_managed_gateway_preparation_and_qa_budget(tmp_path, monkeypatch):
         assert spec.judge_concurrency == 4
         for cid in ids:
             docker.containers[cid]["State"]["Health"]["Status"] = "starting"
-        return 0
+        return _successful_native(argv, env=env, cwd=cwd)
     def sleep(seconds):
         elapsed[0] += seconds
         if elapsed[0] >= 90:

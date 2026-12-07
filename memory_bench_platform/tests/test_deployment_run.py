@@ -11,6 +11,21 @@ from test_deployment_lifecycle import RecordingDocker
 from test_deployment_compose import pooled_fixture
 
 
+def _successful_native(argv, *, env, cwd):
+    run_id = argv[argv.index('--run-id') + 1]
+    run_dir = cwd / 'runs' / run_id
+    (run_dir / 'reports').mkdir(exist_ok=True)
+    (run_dir / 'run.json').write_text(json.dumps({
+        'run_id': run_id, 'source_id': argv[argv.index('--benchmark') + 1],
+        'status': 'passed'}))
+    (run_dir / 'reports/summary.json').write_text(json.dumps({
+        'run_id': run_id, 'status': 'passed', 'case_total': 1,
+        'case_passed': 1, 'case_failed': 0}))
+    (run_dir / 'reports/case_results.json').write_text(json.dumps([
+        {'case_id': 'case-1', 'passed': True}]))
+    return 0
+
+
 @pytest.mark.parametrize('shared', [True, False])
 def test_run_deployment_routes_each_combination_and_summarizes(tmp_path, monkeypatch, shared):
     path, raw = fixture_config(tmp_path)
@@ -34,7 +49,7 @@ def test_run_deployment_routes_each_combination_and_summarizes(tmp_path, monkeyp
 
     def invoke(argv, *, env, cwd):
         seen.append((argv, env.copy(), cwd))
-        return 0
+        return _successful_native(argv, env=env, cwd=cwd)
 
     rc = run_deployment("suite", tmp_path, None, docker, invoke, owned_experiment=True)
     assert rc == 0
@@ -72,7 +87,7 @@ def test_deployment_run_forwards_concurrency_per_combination(tmp_path, benchmark
     def invoke(argv, *, env, cwd):
         assert "MEMORY_BENCH_DEPLOYED_SAMPLE_GATEWAYS" not in env
         seen.append(argv)
-        return 0
+        return _successful_native(argv, env=env, cwd=cwd)
 
     assert run_deployment("suite", tmp_path, None, docker, invoke) == 0
     assert len(seen) == 2
@@ -91,7 +106,7 @@ def test_deployment_run_forwards_profile_to_each_child(tmp_path):
     deploy(path, tmp_path, docker)
     seen = []
     run_deployment("suite", tmp_path, None, docker,
-        lambda argv, *, env, cwd: seen.append((argv, env)) or 0, profiling_config=profile)
+        lambda argv, *, env, cwd: seen.append((argv, env)) or _successful_native(argv, env=env, cwd=cwd), profiling_config=profile)
     assert len(seen) == 2
     assert all(argv[-2:] == ["--profiling-config", str(profile)] for argv, _ in seen)
     assert all(len(json.loads(env["MEMORY_BENCH_PROFILE_TARGETS"])) == 1 for _, env in seen)
@@ -128,7 +143,7 @@ def test_repeat_proxy_collection_error_does_not_abort_workload(tmp_path, monkeyp
     seen = []
     # No audit directory: RecordingDocker cannot start the configured proxy.
     rc = run_deployment('suite', tmp_path, None, docker,
-        lambda argv, *, env, cwd: seen.append(env) or 0,
+        lambda argv, *, env, cwd: seen.append(env) or _successful_native(argv, env=env, cwd=cwd),
         owned_experiment=True, usage_scope=tmp_path / 'experiment')
     assert rc == 0 and len(seen) == 1
     assert seen[0]['MEMORY_BENCH_TOKEN_PROXY_EXCLUSIVE'] == '0'
@@ -184,7 +199,7 @@ def test_shared_second_agent_warmup_targets_its_own_container(tmp_path):
     deploy(path, tmp_path, docker)
     docker.exec_calls.clear()
     assert run_deployment("suite", tmp_path, "worker-common", docker,
-                          lambda argv, *, env, cwd: 0) == 0
+                          _successful_native) == 0
     warmup_calls = [container for container, command in docker.exec_calls if command == ["warmup"]]
     assert len(warmup_calls) == 1
     assert warmup_calls[0].endswith("agent_worker_common")
@@ -209,7 +224,7 @@ def test_pooled_run_uses_pool_url_and_detects_restart(tmp_path, monkeypatch):
 
     def invoke(argv, *, env, cwd):
         seen.append(env.copy())
-        return 0
+        return _successful_native(argv, env=env, cwd=cwd)
 
     assert run_deployment("suite", tmp_path, "claw-common", docker, invoke) == 0
     assert seen[0]["OPENCLAW_GATEWAY_URL"] == "http://127.0.0.1:49789"
@@ -243,7 +258,7 @@ def test_pooled_run_imports_cannot_override_mandatory_routing(tmp_path, monkeypa
     deploy(path, tmp_path, docker)
     seen = []
     assert run_deployment("suite", tmp_path, "claw-common", docker,
-                          lambda argv, *, env, cwd: seen.append(env.copy()) or 0) == 0
+                          lambda argv, *, env, cwd: seen.append(env.copy()) or _successful_native(argv, env=env, cwd=cwd)) == 0
     assert seen[0]["OPENCLAW_POOL_ENABLED"] == "1"
     assert seen[0]["OPENCLAW_TRANSPORT"] == "http"
     assert seen[0]["OPENCLAW_GATEWAY_URL"] == "http://127.0.0.1:49789"
@@ -282,6 +297,7 @@ def test_experiment_state_order_and_final_evidence(tmp_path, monkeypatch, policy
         assert 'round' not in context['protocol']['state']
         (run_dir/'run.json').write_text(json.dumps({'environment':{}}))
         (run_dir/'reports').mkdir(); (run_dir/'reports'/'summary.json').write_text('{}')
+        (run_dir/'reports'/'case_results.json').write_text('[]')
         events.append('run')
         return 0
     rc=run_deployment('suite',tmp_path,'claw-common',docker,invoke)
@@ -447,7 +463,7 @@ def test_suite_remains_readable_while_attempt_is_running(tmp_path):
         groups = resolve_inputs([suite], cwd=cwd)
         run_id = argv[argv.index('--run-id') + 1]
         assert next(a for g in groups.values() for a in g.attempts if a['run_id'] == run_id)['status'] == 'running'
-        return 0
+        return _successful_native(argv, env=env, cwd=cwd)
     assert run_deployment('suite', tmp_path, None, docker, invoke=invoke) == 0
 
 

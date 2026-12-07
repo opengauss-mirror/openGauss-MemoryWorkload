@@ -10,6 +10,7 @@ from memory_bench_platform.deployment_run import run_deployment
 from memory_bench_platform.deployment_plugins import deployment_adapter
 from test_deployment_config import fixture_config
 from test_deployment_lifecycle import RecordingDocker
+from test_deployment_run import _successful_native
 
 SAMPLE = {'sample_id':'s1','conversation':{'speaker_a':'Alice','speaker_b':'Bob',
     'session_1_date_time':'2024-01-01','session_1':[{'speaker':'Alice','text':'I live in Paris.','dia_id':'D1:1'}]},
@@ -57,7 +58,7 @@ def test_real_adapter_prepare_bind_drift_cleanup(tmp_path, provider):
     def invoke(argv,*,env,cwd):
         seen.append(env)
         assert env['OPENCLAW_GATEWAY_URL']=='http://127.0.0.1:28080'
-        return 0
+        return _successful_native(argv, env=env, cwd=cwd)
     assert run_deployment('suite',tmp_path,None,docker,invoke)==0
     if provider=='memos':
         assert 'memory' not in state.containers[binding['group']]

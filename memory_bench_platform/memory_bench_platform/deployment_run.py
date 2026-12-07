@@ -454,6 +454,9 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                 finally:
                     try:
                         record_execution_evidence(run_dir, evidence=evidence)
+                        if record["status"] == "passed" and not all((run_dir / name).is_file() for name in
+                                ("run.json", "reports/summary.json", "reports/case_results.json")):
+                            raise FileNotFoundError("completed combination has no run archive")
                         if (run_dir / "reports" / "summary.json").exists():
                             from .result_analysis import analyze_run
                             analyze_run(run_dir)

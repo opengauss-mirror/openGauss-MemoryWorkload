@@ -261,7 +261,7 @@ def test_preparation_failure_with_planned_context_preserves_failed_experiment(tm
     assert result.status=='failed'
 
 
-def _repeated_native(tmp_path, monkeypatch, *, failure=None):
+def _repeated_native(tmp_path, monkeypatch, *, failure=None, missing_files=()):
     from memory_bench_platform import profiling_experiment as module
     from memory_bench_platform import deployment_run, result_analysis
     config, raw = fixture_config(tmp_path)
@@ -309,6 +309,8 @@ def _repeated_native(tmp_path, monkeypatch, *, failure=None):
         child = cwd / 'runs' / argv[argv.index('--run-id') + 1]
         (child / 'reports').mkdir(exist_ok=True)
         for name in ('run.json', 'reports/summary.json', 'reports/case_results.json'):
+            if events[-1] == ('run', 1, 'claw-common') and name in missing_files:
+                continue
             (child / name).write_text('{}')
         return rc
     monkeypatch.setattr(module, 'run_deployment', lambda *a, **kw:
@@ -454,6 +456,49 @@ def test_failed_archive_analysis_is_not_retried_and_repeat_still_compares(tmp_pa
     assert data['comparison']['status'] == 'completed'
     assert any(s['step'] == 'analyze' and s['state'] == 'unavailable'
                and s['run_id'] == analyzed[0].name for s in data['steps'])
+
+
+@pytest.mark.parametrize('missing_files', [
+    ('run.json',), ('reports/summary.json',), ('reports/case_results.json',),
+    ('run.json', 'reports/summary.json', 'reports/case_results.json'),
+])
+def test_success_without_complete_archive_fails_attempt_and_repeat_still_compares(tmp_path, monkeypatch, missing_files):
+    module, config, profile, docker, events, analyzed = _repeated_native(
+        tmp_path, monkeypatch, missing_files=missing_files)
+    raw = yaml.safe_load(config.read_text())
+    raw['hardware_profile'] = 'arm237'
+    config.write_text(yaml.safe_dump(raw))
+    compared = []
+
+    def compare(baselines, candidates, **kwargs):
+        data = json.loads((candidates[0] / 'experiment.json').read_text())
+        assert data['status'] == 'failed' and len(data['suite_dirs']) == 2
+        assert all(a['ended_at'] for a in data['attempts'])
+        compared.append(True)
+        output = tmp_path / 'compared'
+        output.mkdir()
+        (output / 'compare.json').write_text(json.dumps({'total_verdict': 'inconclusive'}))
+        return output
+
+    monkeypatch.setattr(module, 'run_compare', compare)
+    result = module.run_experiment(config, profile, tmp_path, docker, compare_baseline=True)
+    data = json.loads((result.archive_dir / 'experiment.json').read_text())
+    first = data['attempts'][0]
+    assert result.status == 'failed' and compared == [True]
+    assert first['status'] == 'failed' and first['failure_kind'] == 'harness_failure'
+    assert first['reason'] == 'archive_analysis_failed'
+    assert first['preparation']['state_verified'] is False
+    assert all(a['status'] == 'completed' for a in data['attempts'][1:])
+    assert len([e for e in events if isinstance(e, tuple)]) == 4
+    suite = json.loads((result.suite_dirs[0] / 'suite_summary.json').read_text())
+    combination = suite['combinations'][0]
+    assert combination['return_code'] == 0 and combination['status'] == 'failed'
+    assert combination['analysis_error_type'] == 'FileNotFoundError'
+    assert suite['attempts'][0] == first
+    assert len(analyzed) == 3 and all(p.name != first['run_id'] for p in analyzed)
+    assert any(s['step'] == 'analyze' and s['state'] == 'unavailable'
+               and s['run_id'] == first['run_id'] for s in data['steps'])
+    assert data['comparison']['status'] == 'completed'
 
 
 def test_repeat_interruption_preserves_not_started_plan_and_stops(tmp_path, monkeypatch):
