@@ -290,6 +290,8 @@ class ModelControl(StrictModel):
 class ExperimentOptions(StrictModel):
     fresh: bool = False
     cleanup_owned_deployment: bool = False
+    repeat: int = Field(default=1, ge=1, strict=True)
+    compare_baseline: bool = False
     state_policy: Literal["reset_each_run", "read_only_seeded", "carry_over"] = "carry_over"
     optimization_target: list[str] = Field(default_factory=lambda: ["memory"], min_length=1)
     required_metrics: list[str] = Field(default_factory=list)

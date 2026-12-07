@@ -1514,3 +1514,38 @@ def test_primary_metric_override_keeps_unspecified_required_guardrails(template)
     assert row["policy_sha256"] == sha256_json(policy)
     assert row["required_gate"]["missing_metrics"] == ["step:memory:ingest.p95_ms"]
     assert row["verdict"] == "inconclusive" and row["policy_predeclared"] is True
+
+
+@pytest.mark.parametrize('bad_hash', [False, True])
+def test_experiment_reader_preserves_combination_policies_even_without_runs(tmp_path, bad_hash):
+    from memory_bench_platform.flywheel.compare import resolve_inputs
+    from memory_bench_platform.flywheel.schema import sha256_json
+    from memory_bench_platform.deployment_run import planned_attempt
+    from test_flywheel_compare import options
+    source = tmp_path / 'runs/experiments/test'; source.mkdir(parents=True)
+    policies = {'one': options().policy(), 'two': options(quality_margin=.05).policy()}
+    hashes = {k: sha256_json(v) for k, v in policies.items()}
+    if bad_hash: hashes['one'] = '0' * 64
+    (source / 'experiment.json').write_text(json.dumps({
+        'schema': 'profiling-experiment/2', 'repeat': 1, 'comparison_policy': None,
+        'comparison_policies': policies, 'policy_sha256_by_combination': hashes,
+        'attempts': [planned_attempt(k, k, 1) for k in policies]}))
+    if bad_hash:
+        with pytest.raises(ValueError, match='policy_hash'):
+            resolve_inputs([source], cwd=tmp_path)
+    else:
+        groups = resolve_inputs([source], cwd=tmp_path)
+        assert {k: g.comparison_policy for k, g in groups.items()} == policies
+
+
+def test_experiment_policy_summary_hash_is_verified(tmp_path):
+    from memory_bench_platform.deployment_run import planned_attempt
+    from memory_bench_platform.flywheel.compare import resolve_inputs
+    from test_flywheel_compare import options
+    source = tmp_path / 'runs/experiments/test'; source.mkdir(parents=True)
+    (source / 'experiment.json').write_text(json.dumps({
+        'schema': 'profiling-experiment/2', 'repeat': 1,
+        'comparison_policy': options().policy(), 'policy_sha256': '0' * 64,
+        'attempts': [planned_attempt('first', 'combo', 1)]}))
+    with pytest.raises(ValueError, match='policy_hash'):
+        resolve_inputs([source], cwd=tmp_path)

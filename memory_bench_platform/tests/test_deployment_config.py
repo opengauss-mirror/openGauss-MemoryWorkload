@@ -331,3 +331,22 @@ def test_metric_declarations_fill_policy_and_reject_conflicts(tmp_path):
     raw['experiment']['comparison_policy']['required_metrics']=['drain.p95_ms','ingest.p95_ms']
     path.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError): load_deployment(path)
+
+
+def test_experiment_repeat_defaults_and_yaml_overrides(tmp_path):
+    path, raw = fixture_config(tmp_path)
+    selected = load_deployment(path).experiment
+    assert selected.repeat == 1 and selected.compare_baseline is False
+    raw['experiment'] = {'repeat': 2, 'compare_baseline': True}
+    path.write_text(yaml.safe_dump(raw))
+    selected = load_deployment(path).experiment
+    assert selected.repeat == 2 and selected.compare_baseline is True
+
+
+@pytest.mark.parametrize('value', [0, -1, True, 1.5, '2'])
+def test_experiment_repeat_requires_positive_integer(tmp_path, value):
+    path, raw = fixture_config(tmp_path)
+    raw['experiment'] = {'repeat': value}
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError):
+        load_deployment(path)

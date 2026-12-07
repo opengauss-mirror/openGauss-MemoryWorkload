@@ -529,11 +529,15 @@ def _remove_owned_directory(directory: Path) -> None:
     shutil.rmtree(directory, onerror=retry_readonly_parent)
 
 
-def undeploy(name: str, cwd: Path, docker: DockerClient) -> None:
+def undeploy(name: str, cwd: Path, docker: DockerClient, *, expected_deployment: dict | None = None) -> None:
     store = DeploymentStore(cwd)
     store.acquire_lock(name)
     try:
         state = store.read(name)
+        if expected_deployment is not None:
+            from .deployment_store import deployment_identity
+            if deployment_identity(state) != expected_deployment:
+                raise ValueError("experiment_deployment_changed")
         for group_key, project in state.projects.items():
             compose_file = store.directory(name) / group_key / "compose.yaml"
             for service_name, expected_id in state.containers[group_key].items():
