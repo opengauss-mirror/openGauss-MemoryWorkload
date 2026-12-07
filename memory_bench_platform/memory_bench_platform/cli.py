@@ -228,6 +228,24 @@ def build_parser() -> argparse.ArgumentParser:
         p_compare.add_argument("--" + name, type=float, default=None)
     p_compare.add_argument("--fail-on", default="", help="Comma-separated verdicts that return exit code 3")
 
+    p_baseline = sub.add_parser("baseline", help="Manage controlled team baselines")
+    baseline_actions = p_baseline.add_subparsers(dest="baseline_action", required=True)
+    b_list = baseline_actions.add_parser("list")
+    b_show = baseline_actions.add_parser("show")
+    b_promote = baseline_actions.add_parser("promote")
+    for command in (b_list, b_show, b_promote):
+        command.add_argument("--baseline-dir", type=Path)
+    show_source = b_show.add_mutually_exclusive_group(required=True)
+    show_source.add_argument("--key")
+    show_source.add_argument("--run", type=Path)
+    promote_source = b_promote.add_mutually_exclusive_group(required=True)
+    promote_source.add_argument("--compare", type=Path)
+    promote_source.add_argument("--run", type=Path, action="append")
+    promote_source.add_argument("--experiment", type=Path)
+    b_promote.add_argument("--combination")
+    b_promote.add_argument("--force", action="store_true")
+    b_promote.add_argument("--reason", required=True)
+
     p_analyze = sub.add_parser("analyze-run")
     p_analyze.add_argument("--run-dir", required=True)
 
@@ -1041,6 +1059,40 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def _main(args, parser) -> None:
+    if args.command == "baseline":
+        from .flywheel import baseline
+        from .flywheel.compare import resolve_inputs
+        from .flywheel.schema import canonical_json
+        try:
+            directory = baseline.resolve_baseline_dir(Path.cwd(), args.baseline_dir)
+            if args.baseline_action == "list":
+                print(canonical_json(baseline.list_baselines(directory)))
+            elif args.baseline_action == "show":
+                key = args.key
+                if args.run is not None:
+                    groups = resolve_inputs([args.run], cwd=Path.cwd())
+                    keys = {baseline._lookup_key(group, name) for name, group in groups.items()}
+                    if len(keys) != 1:
+                        raise ValueError("ambiguous_baseline_key")
+                    key = keys.pop()
+                document = baseline.load_baseline(directory, key)
+                if document is None:
+                    raise ValueError("baseline_not_found")
+                print(canonical_json(document))
+            elif args.compare is not None:
+                if args.force:
+                    raise ValueError("force_requires_runs")
+                print(baseline.promote_compare(args.compare, directory=directory, combination=args.combination, reason=args.reason))
+            else:
+                if not args.force or args.combination is not None:
+                    raise ValueError("force_requires_runs")
+                paths = args.run or [args.experiment]
+                for path in baseline.force_promote(paths, cwd=Path.cwd(), directory=directory, reason=args.reason):
+                    print(path)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc) if isinstance(exc, ValueError) else "baseline_operation_failed")
+        return
+
     if args.command == "compare":
         from .flywheel.compare import CompareOptions, run_compare
         try:

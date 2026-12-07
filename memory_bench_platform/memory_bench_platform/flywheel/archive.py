@@ -135,10 +135,18 @@ def _pack_groups(groups):
     }
 
 
-def _unpack_groups(value, snapshots):
+def _unpack_groups(value, snapshots, *, shared_keys=None):
     if not isinstance(value, dict):
         raise ValueError("invalid_group_manifest")
-    groups, assigned, owners = {}, set(), {}
+    groups, assigned, owners = {}, {}, {}
+
+    def shared(previous, name):
+        return previous == name or bool(
+            shared_keys
+            and shared_keys.get(name) is not None
+            and shared_keys.get(previous) == shared_keys[name]
+        )
+
     for name, row in value.items():
         _identifier(name)
         if not isinstance(row, dict) or set(row) != {
@@ -155,9 +163,11 @@ def _unpack_groups(value, snapshots):
             or len(set(ids)) != len(ids)
         ):
             raise ValueError("invalid_group_manifest")
-        if assigned.intersection(ids) or not set(ids) <= snapshots.keys():
+        if not set(ids) <= snapshots.keys() or any(
+            run_id in assigned and not shared(assigned[run_id], name) for run_id in ids
+        ):
             raise ValueError("invalid_group_membership")
-        assigned.update(ids)
+        assigned.update({run_id: name for run_id in ids})
         if (
             type(row["planned_count"]) is not int
             and row["planned_count"] is not None
@@ -169,9 +179,8 @@ def _unpack_groups(value, snapshots):
             raise ValueError("invalid_group_manifest")
         for attempt in row["attempts"]:
             validate_definition(attempt, "deployment-context.schema.json", "attempt")
-            if (
-                attempt["combination"] != name
-                or owners.get(attempt["run_id"], name) != name
+            if attempt["combination"] != name or not shared(
+                owners.get(attempt["run_id"], name), name
             ):
                 raise ValueError("attempt_combination_mismatch")
             owners[attempt["run_id"]] = name
@@ -185,7 +194,7 @@ def _unpack_groups(value, snapshots):
             row["planned_count"],
             deepcopy(row["comparison_policy"]),
         )
-    if assigned != snapshots.keys():
+    if assigned.keys() != snapshots.keys():
         raise ValueError("unassigned_snapshot")
     return groups
 
@@ -312,14 +321,30 @@ def _load_archive(directory):
             _safe_evidence(value, ref["path"], snapshots["candidate"].keys())
     if (
         not isinstance(metadata, dict)
-        or set(metadata) != {"schema", "baseline", "candidate", "options", "identity"}
+        or set(metadata)
+        not in (
+            {"schema", "baseline", "candidate", "options", "identity"},
+            {"schema", "baseline", "candidate", "options", "identity", "lookup"},
+        )
         or metadata["schema"] != "comparison-groups/1"
     ):
         raise ValueError("missing_group_manifest")
     if metadata["identity"] != {k: document[k] for k in _IDENTITY}:
         raise ValueError("comparison_identity_mismatch")
+    lookup = metadata.get("lookup")
+    if lookup is not None and not isinstance(lookup, dict):
+        raise ValueError("invalid_baseline_lookup")
+    shared_keys = {
+        name: document["combinations"][name]["baseline_key"]
+        for name, status in (lookup or {}).items()
+        if status == "found" and name in document["combinations"]
+    }
     groups = {
-        side: _unpack_groups(metadata[side], snapshots[side])
+        side: _unpack_groups(
+            metadata[side],
+            snapshots[side],
+            shared_keys=shared_keys if side == "baseline" else None,
+        )
         for side in ("baseline", "candidate")
     }
     names = groups["baseline"].keys() | groups["candidate"].keys()
@@ -332,6 +357,44 @@ def _load_archive(directory):
     options = {
         name: _unpack_options(value) for name, value in metadata["options"].items()
     }
+    lookup = metadata.get("lookup")
+    if lookup is not None:
+        from .baseline import _validate, _group
+
+        if not isinstance(lookup, dict) or lookup.keys() != groups["candidate"].keys():
+            raise ValueError("invalid_baseline_lookup")
+        used = set()
+        for name, status in lookup.items():
+            row = document["combinations"][name]
+            key = row["baseline_key"]
+            if status not in ("found", "no_baseline") or row["lookup_status"] != status:
+                raise ValueError("invalid_baseline_lookup")
+            if status == "no_baseline":
+                if (
+                    name in groups["baseline"]
+                    or key in document["inputs"]["baseline_registry"]
+                ):
+                    raise ValueError("invalid_baseline_lookup")
+                continue
+            ref = document["inputs"]["baseline_registry"].get(key)
+            if ref is None or name not in groups["baseline"]:
+                raise ValueError("invalid_baseline_lookup")
+            registry = _validate(_json(blobs[ref["path"]]), key)
+            expected = _group(registry, name)
+            if _pack_groups({name: expected}) != _pack_groups(
+                {name: groups["baseline"][name]}
+            ) or sorted(x.snapshot_sha256 for x in expected.inputs) != sorted(
+                x.snapshot_sha256 for x in groups["baseline"][name].inputs
+            ):
+                raise ValueError("baseline_input_mismatch")
+            used.add(key)
+        if used != document["inputs"]["baseline_registry"].keys():
+            raise ValueError("invalid_baseline_lookup")
+    elif any(
+        row["lookup_status"] != "not_requested"
+        for row in document["combinations"].values()
+    ):
+        raise ValueError("missing_baseline_lookup")
     if (
         document["method_versions"]["quality"] != QUALITY_METHOD
         or document["method_versions"]["latency"] != LATENCY_METHOD
@@ -382,12 +445,36 @@ def _load_archive(directory):
     return document, groups, options, blobs
 
 
+def _registry_key(group, name):
+    from .baseline import _lookup_key
+
+    return _lookup_key(group, name)
+
+
+def _apply_lookup(document, lookup):
+    for name, status in (lookup or {}).items():
+        document["combinations"][name]["lookup_status"] = status
+        if status == "no_baseline":
+            row = document["combinations"][name]
+            row["reasons"] = sorted(set(row["reasons"] + ["no_baseline"]))
+    return document
+
+
 def _assert_computed(document, groups, options):
     calculated = compare_groups(
         groups["baseline"],
         groups["candidate"],
         options=CompareOptions(),
         options_by_group=options,
+        _registry_keys={
+            name: row["baseline_key"]
+            for name, row in document["combinations"].items()
+            if row["lookup_status"] == "found"
+        },
+    )
+    _apply_lookup(
+        calculated,
+        {name: row["lookup_status"] for name, row in document["combinations"].items()},
     )
     # Package provenance is retained; the gate algorithm suffix must still match.
     if (
@@ -624,14 +711,17 @@ def run_compare(
     started = _now().isoformat().replace("+00:00", "Z")
     if not candidate_paths:
         raise ValueError("candidate_required")
-    if confirm_of is None and (against_baseline or baseline_dir is not None):
-        raise ValueError("baseline_lookup_unavailable")
+    if confirm_of is None and baseline_dir is not None and not against_baseline:
+        raise ValueError("baseline_dir_requires_lookup")
+    if against_baseline and baseline_paths:
+        raise ValueError("explicit_baseline_with_lookup")
     if confirm_of is not None and (baseline_paths or baseline_dir is not None):
         raise ValueError("confirmation_baseline_fixed")
     candidate = resolve_inputs(candidate_paths, cwd=cwd)
     if not candidate:
         raise ValueError("candidate_required")
     confirmed = None
+    lookup, registry_files = None, {}
     if confirm_of is not None:
         path = Path(confirm_of)
         if not path.is_absolute():
@@ -639,6 +729,18 @@ def run_compare(
         confirmed = validate_confirmation(path, candidate, options=options)
         baseline = confirmed["baseline_groups"]
         selected = confirmed["options_by_group"]
+        old_lookup = {
+            name: row["lookup_status"]
+            for name, row in confirmed["discovery"]["combinations"].items()
+        }
+        if any(status != "not_requested" for status in old_lookup.values()):
+            lookup = old_lookup
+    elif against_baseline:
+        from .baseline import _lookup
+
+        baseline, selected, registry_files, lookup = _lookup(
+            candidate, cwd=cwd, directory=baseline_dir, options=options
+        )
     else:
         if not baseline_paths:
             raise ValueError("baseline_required")
@@ -653,17 +755,32 @@ def run_compare(
             for name in baseline.keys() | candidate.keys()
         }
     computed = compare_groups(
-        baseline, candidate, options=options, options_by_group=selected
+        baseline,
+        candidate,
+        options=options,
+        options_by_group=selected,
+        _registry_keys={
+            name: _registry_key(group, name)
+            for name, group in baseline.items()
+            if lookup and lookup.get(name) == "found"
+        },
     )
+    _apply_lookup(computed, lookup)
     for groups in (baseline, candidate):
         for group in groups.values():
             for item in group.inputs:
                 _safe_snapshot(item.snapshot)
     _persist_missing(candidate)
-    if confirmed is None:
+    if confirmed is None and not against_baseline:
         _persist_missing(baseline)
-    blobs, inputs = {}, dict(
-        baseline_registry={}, baseline=[], candidate=[], evidence=[]
+    blobs, inputs = dict(registry_files), dict(
+        baseline_registry={
+            Path(path).stem: dict(path=path, sha256=_sha(data))
+            for path, data in registry_files.items()
+        },
+        baseline=[],
+        candidate=[],
+        evidence=[],
     )
     for side, groups in (("baseline", baseline), ("candidate", candidate)):
         for name, group in sorted(groups.items()):
@@ -717,6 +834,8 @@ def run_compare(
         candidate=_pack_groups(candidate),
         options={k: _pack_options(v) for k, v in selected.items()},
     )
+    if lookup is not None:
+        metadata["lookup"] = lookup
     blobs[_GROUPS] = _bytes(metadata)
     inputs["evidence"] = [
         dict(path=path, sha256=_sha(data))

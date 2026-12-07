@@ -10,7 +10,7 @@
 
 **Spec:** [2026-12-01-optimization-flywheel-phase1-design.md](../specs/2026-12-01-optimization-flywheel-phase1-design.md)，以 2026-12-02 修订后的 §5–7 为准。
 
-**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1–7 的实现与验证记录见 §6；Task 8–10 尚未实现，未进行真实性能测量。
+**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1–8 的实现与验证记录见 §6；Task 9–10 尚未实现，未进行真实性能测量。
 
 ## Global Constraints
 
@@ -28,7 +28,7 @@
 - 五份 schema 对嵌套对象及动态映射值做明确约束，写前校验；不复制业务内容、日志、凭据、endpoint、主机身份或绝对路径，baseline 的 git user.name 为明确例外，不含邮箱。
 - compare.inputs 包含完整不可变快照及原注册表文件；基线更新/原 run 删除后仍可重算。注册表锁内复核 SHA，以唯一临时文件 + os.replace 写入。
 - 保留原模块布局、两份 package 注册和旧 experiment/1 读取兼容；不新增调参、tunables、外部 timing 提取器、多用户提取器、自动确认、自动晋升、CI 或告警。
-- 当前实现范围为 Task 1–7；不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
+- 当前实现范围为 Task 1–8；不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
 
 ## Review Focus
 
@@ -175,15 +175,15 @@
 
 ### Task 8：固定策略注册表与确认后晋升
 
-**Files:** 创建 `flywheel/baseline.py`、`memory_bench_platform/tests/test_flywheel_baseline.py`；扩展 compare.py、cli.py 与 test_flywheel_cli.py。
+**Files:** 创建 `flywheel/baseline.py`、`memory_bench_platform/tests/test_flywheel_baseline.py`；扩展 archive.py、compare.py、cli.py 与 test_flywheel_cli.py。
 
 **Interfaces:** `resolve_baseline_dir(cwd: Path, explicit: Path | None = None) -> Path`；`load_baseline(directory: Path, key: str) -> dict | None`；`list_baselines(directory: Path) -> list[dict]`；`promote_compare(compare_dir: Path, *, directory: Path, combination: str | None, reason: str) -> Path`；`force_promote(paths: Sequence[Path], *, cwd: Path, directory: Path, reason: str) -> list[Path]`。统一复用 workload_key 和 CompareOptions；current 保存 confirmation 候选，baseline 顶层固定 comparison_policy/policy_sha256，current.attempts保留候选完整清单及排除项。
 
-- [ ] **Step 1: 写失败测试。** discovery 即使 improved 仍拒绝晋升；至少三次完整的新候选 confirmation 两次gates均通过才成功。force 初建/重置必须reason，仍拒绝单run、无context/profile/facts、carry_over、mock、质量不完整、模型控制unverified、系统/未知失败。已有key要求against-baseline和当前SHA一致；空key直接discovery+confirmation可初建，但锁内出现key则拒绝。候选/输入篡改、同key不同variant/policy、双进程同时更新均拒绝过期写；history删samples并保留替换前comparison_policy/policy_sha256；策略重置后缺任一历史策略字段须拒绝，current/history的confirmed_improvement遇任何非improved verdict或非replicated strength均拒绝。原比较仍可重算。路径优先级、重复--run参数、show/list、用户名unknown且无邮箱保持。
-- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_baseline.py memory_bench_platform/tests/test_flywheel_cli.py -q`。
-- [ ] **Step 3: 实现注册表。** 初次force写 promotion_kind=initialization，重置为reset，不能伪称proved improvement；两者仍核对完整性/状态/min_runs/可靠性，所有required有样本与成功率且满足绝对成功率下限。常规晋升锁内验证 discovery/confirmation 不可变输入、选中组合全部 gates、候选新鲜度及 policy 预声明，再核对registry SHA，以唯一临时文件+os.replace 写入。已有key的policy变化必须force reset。确认使用同一baseline快照；current仅取确认候选，保留完整attempts，不从成功快照数推断原始分母；记双方compare IDs。缺profile的against-baseline报声明错误，有profile但无key才lookup_status=no_baseline。注册表不加入gitignore，不把本地锁称为跨clone事务。
-- [ ] **Step 4: 验证 green。** 运行同一命令；完整执行“force参考基线→discovery→fresh confirmation→promote→history”，复制baseline目录后仍可无原run参与比较。检查旧比较inputs不受晋升影响。
-- [ ] **Step 5: 提交。** 建议 `feat: require controlled fresh-candidate confirmation for baseline promotion`。
+- [x] **Step 1: 写失败测试。** discovery 即使 improved 仍拒绝晋升；至少三次完整的新候选 confirmation 两次gates均通过才成功。force 初建/重置必须reason，仍拒绝单run、无context/profile/facts、carry_over、mock、质量不完整、模型控制unverified、系统/未知失败。已有key要求against-baseline和当前SHA一致；空key直接discovery+confirmation可初建，但锁内出现key则拒绝。候选/输入篡改、同key不同variant/policy、双进程同时更新均拒绝过期写；history删samples并保留替换前comparison_policy/policy_sha256；策略重置后缺任一历史策略字段须拒绝，current/history的confirmed_improvement遇任何非improved verdict或非replicated strength均拒绝。原比较仍可重算。路径优先级、重复--run参数、show/list、用户名unknown且无邮箱保持。
+- [x] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_baseline.py memory_bench_platform/tests/test_flywheel_cli.py -q`。
+- [x] **Step 3: 实现注册表。** 初次force写 promotion_kind=initialization，重置为reset，不能伪称proved improvement；两者仍核对完整性/状态/min_runs/可靠性，所有required有样本与成功率且满足绝对成功率下限。常规晋升锁内验证 discovery/confirmation 不可变输入、选中组合全部 gates、候选新鲜度及 policy 预声明，再核对registry SHA，以唯一临时文件+os.replace 写入。已有key的policy变化必须force reset。确认使用同一baseline快照；current仅取确认候选，保留完整attempts，不从成功快照数推断原始分母；记双方compare IDs。缺profile的against-baseline报声明错误，有profile但无key才lookup_status=no_baseline。注册表不加入gitignore，不把本地锁称为跨clone事务。
+- [x] **Step 4: 验证 green。** 运行同一命令；完整执行“force参考基线→discovery→fresh confirmation→promote→history”，复制baseline目录后仍可无原run参与比较。检查旧比较inputs不受晋升影响。
+- [x] **Step 5: 提交。** 建议 `feat: require controlled fresh-candidate confirmation for baseline promotion`。
 
 ### Task 9：接入协议驱动 repeat、attempt 清单与自动比较
 
@@ -469,3 +469,22 @@ openGauss237（aarch64 / Python 3.13）最终平台全量：2242 passed、3 项�
 新增 12 项用例，覆盖非默认归档阈值下重申指标的策略/hash/verdict 一致、显式默认阈值覆盖、保留其他必需指标，以及失败快照未来/逆序/缺失/合法结束时间的创建与重放。首次 RED 为 8 failed / 4 passed；补强的“结束仍晚于 discovery、却早于自身启动”两项用例也在隔离的旧 `7bed505` 源码上确认失败。最终本地扩大测试 770 passed、1 项 Docker 环境 skip；两个 wheel 各 684 passed，全部五份 Schema 可加载并校验，安装源码等于测试源码。四类旧归档的分析 API、JSON 和原报告内容兼容验证通过；Mac/ARM 归档重算向量仍为 `a60c47723417ad6f5f4772aa8d3aa220cd28159bb291b11980ab1fc4d9b19d4b`。
 
 本轮 openGauss237 最终平台全量：2254 passed、3 项基线既有 CLI `argv` NameError 失败、1 项既有 SyntaxWarning、无 skip，355.04s。与 `7bed505` 的 2242 passed / 同样三项失败比较，新增 12 项用例全部通过，失败名称及类型一致。三项既有失败为 `tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected`、`tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes`、`tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user`。实际 Docker reset/probe 已执行；423 个源码/数据文件（348 个平台文件）在测试后与本地匹配。远端日志：`/home/fangt/flywheel-pr40-review/platform-final.log`。此前生成的 improved/mixed/inconclusive 三份 Task7 归档用修复后代码重算，结果与原记录完全一致。最终测试后只补充验证记录，业务源码和测试未再修改。
+
+
+### Task 8：固定策略注册表与确认后晋升（2026-12-07）
+
+新增 `flywheel/baseline.py` 与注册表测试，接通 `compare --against-baseline` 和 `baseline promote/show/list`。注册表路径按显式参数、`MEMORY_BENCH_BASELINE_DIR`、`<cwd>/baselines` 顺序解析；文件可随仓库共享，不新增 gitignore 条目。读取时验证 Schema、key、当前/历史策略哈希、快照身份及当前完整受控证据。普通运行、评分、重试、部署及单 run 分析逻辑不变。
+
+force 仅作初始化或明确重置，要求非空 reason，记录 `initialization/reset`、`forced=true`、`compare=null`。仍要求冻结上下文、硬件标签和 facts、相同固定条件和 variant、可核验模型及状态、完整质量/正确性证据、每个必需指标完整样本与成功率、至少 min_runs 和零 system/unknown failure。成功率沿用现有按完整请求计数加权的 cohort 语义，每个参与 run 的数据均须完整。质量完整性复用现有 helper 的已验证 bounds/正确性检查，不把自比较的统计判定当作优化证明。mock-fixed 拒绝；可验证的其他模式按各自 workload key 管理，不把重放结果解释为 live-model 性能。
+
+普通晋升只接受 confirmation，逐组合核对 discovery 与 confirmation 均 improved/replicated、预声明策略及全部门槛。每一期输入的起止证据以该比较冻结的 completed_at 为上界，不能靠更晚的晋升时间补救提前确认；初始化/重置以当前时间为上界。额外核对 protocol 与快照归档执行并发一致、依赖模型证据非空、明确采集来源与实际来源一致。这些新增晋升条件在注册表层执行，保留旧比较与归档重算行为；比较 improved 本身不保证晋升资格。
+
+基线查找按 workload key 缓存一次原文件读取，逐 key 固定原始字节/SHA 和完整快照；缺硬件声明报输入错误，声明完整但没有文件记 `no_baseline/inconclusive`。可选的内部 lookup 元数据受 group manifest 哈希保护；重算时核对状态与原注册表文件、快照、完整 attempts 的绑定。有效的 Task7 旧格式继续读取。相同 workload 的多个组合可共享一份基线输入及原文件，借助私有 registry-key 绑定允许基线别名；候选及普通显式比较仍保留原组合归属约束。多组合晋升须显式选择，force 同 key 不同 variant/policy 在写入前拒绝。
+
+每 key 使用本地 POSIX 文件锁，在锁内重新读取当前 SHA、确认归档及 gates，再以独有临时文件、fsync、os.replace 更新。多 key force 按 key 顺序取锁，并在任何写入前完成预检；每个文件原子替换，不宣称跨 key 崩溃事务或跨 clone/git 并发事务。当前记录只含确认候选的完整快照与完整源清单，组合/round 原样保存，计算时才映射到所查组合。旧 current 进入 history，保留旧策略及哈希，按历史清单决定参与/排除项；去掉 samples_ms 和现有历史 Schema 未定义的可选 duration_count，完整证据仍在旧 comparison.inputs。用户名只读取 git user.name，无效或取不到则 unknown，不读取邮箱。
+
+一次独立只读检视发现四项 Important，已用 10 个失败用例复现并集中修复：固定条件矛盾、冻结时间上界、清单单独标记故障的历史身份、同 key 合并后组合来源丢失。没有 Critical 或延期的 Minor，不进行二次检视。Task9 repeat/lifecycle、Task10 真实性能闭环验收以及设计排除的外部 timing/专用多用户提取器不在本次范围；哈希校验不代替对恶意整体改写的外部认证。
+
+最终本地扩大验证 840 passed、1 项 Docker 环境 skip；注册表专项 70 passed。与起始 fd4057d 的 native/invalid/legacy/profiling 四类归档对照，分析 API、JSON、完整 Markdown/HTML（含既有结论区）完全一致；此前 improved/mixed/inconclusive 三份 Task7 归档重算不变。Mac Python 3.11 / ARM Python 3.13 的完整注册表周期验证向量均为 `2c825b6841cdea6b5375aa46c1a1dc4fa06163ec304494d9dbf67742ee88922c`，旧比较向量仍为 `a60c47723417ad6f5f4772aa8d3aa220cd28159bb291b11980ab1fc4d9b19d4b`。功能成功路径来自确定性 fixture，不代表真实优化测量通过。
+
+最终两个安装入口分别构建并隔离安装 wheel，各 754 passed，全部 5 份 Schema 可加载校验；安装后的相关模块与最终源码逐字节一致。openGauss237 全量 2324 passed、3 项既有 CLI `argv` NameError、1 项既有 SyntaxWarning、无 skip，耗时 611.79 秒；失败节点及异常类型与起始 fd4057d（树同已测 96dc691）的 2254 passed/同 3 项失败完全一致，新增 70 项均通过，实际 Docker reset/probe 已执行。425 个源码/数据文件在测试后与本地哈希一致，其中平台文件 350 个；测试后仅更新本计划验证记录。
