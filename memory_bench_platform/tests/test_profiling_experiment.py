@@ -43,7 +43,8 @@ def _fake_run(tmp_path, *, return_code=0):
 
 
 def test_experiment_deploy_verify_run_analyze_order(tmp_path, monkeypatch):
-    from memory_bench_platform import profiling_experiment as module
+    from memory_bench_platform import profiling_experiment as module, deployment_run, result_analysis
+    from test_deployment_run import _successful_native
     config, profile = _files(tmp_path)
     docker = RecordingDocker()
     calls = []
@@ -52,9 +53,9 @@ def test_experiment_deploy_verify_run_analyze_order(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "status", lambda *args: calls.append("verify") or real_status(*args))
     def fake_run(*args, **kwargs):
         calls.append("run")
-        return _fake_run(tmp_path)(*args, **kwargs)
+        return deployment_run.run_deployment(*args, invoke=_successful_native, **kwargs)
     monkeypatch.setattr(module, "run_deployment", fake_run)
-    monkeypatch.setattr(module, "analyze_run", lambda *_args: calls.append("analyze"))
+    monkeypatch.setattr(result_analysis, "analyze_run", lambda *_args: calls.append("analyze"))
     result = module.run_experiment(config, profile, tmp_path, docker)
     assert calls == ["deploy", "verify", "run", "analyze"]
     assert result.status == "completed"
@@ -67,7 +68,6 @@ def test_existing_deployment_is_never_cleaned(tmp_path, monkeypatch):
     docker = RecordingDocker()
     module.deploy(config, tmp_path, docker)
     monkeypatch.setattr(module, "run_deployment", _fake_run(tmp_path))
-    monkeypatch.setattr(module, "analyze_run", lambda *_args: None)
     removed = []
     monkeypatch.setattr(module, "undeploy", lambda *args: removed.append(args))
     result = module.run_experiment(config, profile, tmp_path, docker,
@@ -98,7 +98,6 @@ def test_owned_cleanup_only_when_requested(tmp_path, monkeypatch):
     config, profile = _files(tmp_path)
     docker = RecordingDocker()
     monkeypatch.setattr(module, "run_deployment", _fake_run(tmp_path))
-    monkeypatch.setattr(module, "analyze_run", lambda *_args: None)
     result = module.run_experiment(config, profile, tmp_path, docker,
                                    cleanup_owned_deployment=True)
     assert result.owned_deployment is True
@@ -140,7 +139,6 @@ def test_run_failure_retains_experiment_archive(tmp_path, monkeypatch):
     from memory_bench_platform import profiling_experiment as module
     config, profile = _files(tmp_path)
     monkeypatch.setattr(module, "run_deployment", _fake_run(tmp_path, return_code=1))
-    monkeypatch.setattr(module, "analyze_run", lambda *_args: None)
     result = module.run_experiment(config, profile, tmp_path, RecordingDocker())
     assert result.status == "failed"
     assert json.loads((result.archive_dir / "experiment.json").read_text())["status"] == "failed"
@@ -172,7 +170,6 @@ def test_experiment_selects_planned_suite_when_another_summary_appears(tmp_path,
         return native(*args, **kwargs)
 
     monkeypatch.setattr(module, 'run_deployment', run)
-    monkeypatch.setattr(module, 'analyze_run', lambda *_: None)
     result = module.run_experiment(config, profile, tmp_path, RecordingDocker(), repeat=2)
     assert result.status == 'completed'
     assert [p.name for p in result.suite_dirs] == ['suite-sample-1', 'suite-sample-2']
@@ -196,7 +193,6 @@ def test_plain_experiment_honors_cleanup_config_without_profiling(tmp_path, monk
         assert kwargs['profiling_config'] is None
         return _fake_run(tmp_path)(*args, **kwargs)
     monkeypatch.setattr(module, 'run_deployment', run)
-    monkeypatch.setattr(module, 'analyze_run', lambda *_: None)
     result = module.run_experiment(config, None, tmp_path, RecordingDocker())
     assert result.status == 'completed'
     assert not module.DeploymentStore(tmp_path).directory('suite').exists()
@@ -299,8 +295,7 @@ def _repeated_native(tmp_path, monkeypatch, *, failure=None, missing_files=()):
 
     monkeypatch.setattr(module, 'run_deployment', lambda *a, **kw:
                         deployment_run.run_deployment(*a, invoke=invoke, **kw))
-    monkeypatch.setattr(module, 'analyze_run', lambda p: analyzed.append(p))
-    monkeypatch.setattr(result_analysis, 'analyze_run', lambda p: None)
+    monkeypatch.setattr(result_analysis, 'analyze_run', lambda p: analyzed.append(p))
     # No child archive is needed for a reset failure; successful calls write the
     # same minimal archive contract used by existing orchestration tests.
     original = invoke
@@ -351,7 +346,6 @@ def test_owned_repeat_collects_disjoint_proxy_windows(tmp_path, monkeypatch):
     monkeypatch.setenv('TEST_LLM_BASE_URL', 'http://model.invalid/v1')
     config.write_text(yaml.safe_dump(raw))
     monkeypatch.setattr(result_analysis, 'analyze_run', lambda _: None)
-    monkeypatch.setattr(module, 'analyze_run', lambda _: None)
     collected, roots = [], []
     real_deploy = module.deploy
 
@@ -417,6 +411,55 @@ def test_repeat_reset_failure_counts_without_a_native_run_and_continues(tmp_path
     assert len([e for e in events if isinstance(e, tuple)]) == 3
 
 
+@pytest.mark.parametrize('archive_file', [
+    'run.json', 'reports/summary.json', 'reports/case_results.json',
+])
+def test_successful_archive_analysis_is_not_repeated_and_repeat_still_compares(tmp_path, monkeypatch, archive_file):
+    from memory_bench_platform import profiling_experiment as module, deployment_run, result_analysis
+    from test_deployment_run import _successful_native
+    config, raw = fixture_config(tmp_path)
+    raw['hardware_profile'] = 'arm237'
+    raw['experiment'] = {'repeat': 2}
+    config.write_text(yaml.safe_dump(raw))
+    reads = []
+    load_json = result_analysis._load_json
+
+    def read_once(path):
+        if path.relative_to(tmp_path / 'runs').as_posix().endswith('/' + archive_file):
+            if path in reads:
+                raise OSError('archive unavailable on second analysis')
+            reads.append(path)
+        return load_json(path)
+
+    monkeypatch.setattr(result_analysis, '_load_json', read_once)
+    monkeypatch.setattr(module, 'run_deployment', lambda *a, **kw:
+                        deployment_run.run_deployment(*a, invoke=_successful_native, **kw))
+    compared = []
+
+    def compare(baselines, candidates, **kwargs):
+        data = json.loads((candidates[0] / 'experiment.json').read_text())
+        assert data['status'] == 'completed' and len(data['suite_dirs']) == 2
+        assert all(a['status'] == 'completed' and a['failure_kind'] is None
+                   and a['ended_at'] for a in data['attempts'])
+        compared.append(True)
+        output = tmp_path / 'compared'
+        output.mkdir()
+        (output / 'compare.json').write_text(json.dumps({'total_verdict': 'inconclusive'}))
+        return output
+
+    monkeypatch.setattr(module, 'run_compare', compare)
+    result = module.run_experiment(config, None, tmp_path, RecordingDocker(), compare_baseline=True)
+    data = json.loads((result.archive_dir / 'experiment.json').read_text())
+    assert result.status == 'completed' and compared == [True]
+    assert len(reads) == len(data['attempts']) == 4
+    assert {p for p in reads} == {tmp_path / 'runs' / a['run_id'] / archive_file
+                                 for a in data['attempts']}
+    assert all((tmp_path / 'runs' / a['run_id'] / 'reports/analysis.json').is_file()
+               for a in data['attempts'])
+    assert len([s for s in data['steps'] if s['step'] == 'analyze' and s['state'] == 'completed']) == 4
+    assert data['comparison']['status'] == 'completed'
+
+
 def test_failed_archive_analysis_is_not_retried_and_repeat_still_compares(tmp_path, monkeypatch):
     from memory_bench_platform import result_analysis
     module, config, profile, docker, events, _ = _repeated_native(tmp_path, monkeypatch)
@@ -431,7 +474,6 @@ def test_failed_archive_analysis_is_not_retried_and_repeat_still_compares(tmp_pa
             raise RuntimeError('archive unavailable')
 
     monkeypatch.setattr(result_analysis, 'analyze_run', analyze)
-    monkeypatch.setattr(module, 'analyze_run', analyze)
     compared = []
 
     def compare(baselines, candidates, **kwargs):
@@ -548,7 +590,6 @@ def test_automatic_compare_result_never_changes_workload_status(tmp_path, monkey
     from memory_bench_platform import profiling_experiment as module
     config, profile = _files(tmp_path)
     monkeypatch.setattr(module, 'run_deployment', _fake_run(tmp_path))
-    monkeypatch.setattr(module, 'analyze_run', lambda *_: None)
     def compare(baseline, candidates, **kwargs):
         data = json.loads((candidates[0] / 'experiment.json').read_text())
         assert data['status'] == 'completed' and len(data['attempts']) == 1
@@ -606,7 +647,6 @@ def test_registry_policy_and_bytes_frozen_before_candidate(tmp_path, monkeypatch
         raise ValueError('comparison_test_stop')
     monkeypatch.setattr(module, 'run_deployment', run)
     monkeypatch.setattr(module, 'run_compare', compare)
-    monkeypatch.setattr(module, 'analyze_run', lambda *_: None)
     assert module.run_experiment(config, profile, tmp_path, RecordingDocker(), compare_baseline=True).status == 'completed'
 
 
@@ -657,7 +697,6 @@ def test_repeat_api_can_override_yaml_without_enabling_comparison(tmp_path, monk
     raw['experiment'] = {'repeat': 2, 'compare_baseline': True}
     config.write_text(yaml.safe_dump(raw))
     monkeypatch.setattr(module, 'run_deployment', _fake_run(tmp_path))
-    monkeypatch.setattr(module, 'analyze_run', lambda *_: None)
     monkeypatch.setattr(module, 'run_compare', lambda *a, **kw: pytest.fail('explicit False must win'))
     result = module.run_experiment(config, profile, tmp_path, RecordingDocker(), repeat=1, compare_baseline=False)
     assert len(result.suite_dirs) == 1 and result.status == 'completed'
@@ -803,7 +842,6 @@ def test_preflight_preserves_distinct_policies_for_distinct_combinations(tmp_pat
             'claw-common': .01, 'worker-common': .05}
         return _fake_run(tmp_path)(*args, **kwargs)
     monkeypatch.setattr(module, 'run_deployment', run)
-    monkeypatch.setattr(module, 'analyze_run', lambda *_: None)
     def compare(*args, **kwargs):
         raise ValueError('separate comparison outcome')
     monkeypatch.setattr(module, 'run_compare', compare)
@@ -837,12 +875,15 @@ def test_replaced_deployment_is_not_used_or_removed_by_repeat(tmp_path, monkeypa
     raw = yaml.safe_load(config.read_text()); raw['experiment']['state_policy'] = 'carry_over'
     other.write_text(yaml.safe_dump(raw))
     replaced = []
-    def analyze(_):
+    run = module.run_deployment
+    def replace_after_run(*args, **kwargs):
+        rc = run(*args, **kwargs)
         if not replaced:
             replaced.append(True)
             undeploy('suite', tmp_path, docker)
             deploy(other, tmp_path, docker)
-    monkeypatch.setattr(module, 'analyze_run', analyze)
+        return rc
+    monkeypatch.setattr(module, 'run_deployment', replace_after_run)
     with pytest.raises(ValueError, match='deployment_changed'):
         module.run_experiment(config, profile, tmp_path, docker, cleanup_owned_deployment=True)
     assert len([e for e in events if isinstance(e, tuple)]) == 2

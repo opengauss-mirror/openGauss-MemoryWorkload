@@ -18,7 +18,6 @@ from .deployment_run import (run_deployment, planned_attempt, reserve_run_direct
                              release_run_directories)
 from .deployment_store import DeploymentStore, deployment_identity
 from .profiling_config import load_profiling_config
-from .result_analysis import analyze_run
 from .flywheel.compare import CompareOptions, run_compare
 from .flywheel.schema import sha256_json
 
@@ -234,7 +233,7 @@ def run_experiment(config_path: Path, profiling_path: Path | None, cwd: Path, do
                     record("analyze", "unavailable", run_id=combination["run_id"], reason="archive_analysis_failed")
                 elif all((child / name).is_file() for name in
                        ("run.json", "reports/summary.json", "reports/case_results.json")):
-                    analyze_run(child)
+                    # run_deployment already analyzed this archive and recorded failures.
                     record("analyze", "completed", run_id=combination["run_id"])
                 elif combination.get("status") == "passed":
                     raise RuntimeError("completed combination has no run archive")
