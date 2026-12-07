@@ -60,7 +60,7 @@ experiment:
 
 模型标识只接受安全的逻辑名称和已知语义字段；缺少配置、非空 settings 或 revision 时保持 unverified。service 可为 agent/memory，config 为渲染配置的逻辑名称（无扩展名），支持 `memos/config`。OpenClaw 的生成 token 不进入固定配置摘要，所选 memory 插件配置及其渲染的 memory 配置单独记在 memory 键下；模型控制摘要仍属于固定协议。硬件缺值保留 null；配置、模型 settings、数据集和评分内容仅保存哈希，不复制凭据、endpoint 或主机身份。当前组合使用的模型代理镜像及其有效 PROXY_CONFIG 的规范化 JSON 摘要也进入归档，并始终作为固定采集条件；切换代理镜像或 LLM/Embedding 上游会改变固定协议摘要。代理配置仅保存摘要，不保存上游地址原文。OpenClaw 的实际 HTTP/CLI 传输方式复用运行器解析规则，包含 trace 注入及样本/Gateway 环境覆盖，同样进入固定摘要；不归档端点地址或环境原文。
 
-本阶段尚未提供 benchmark 聚合适配及晋升判定，quality capability/aggregation 和总 controls_status 保持 unknown/null/unverified。归档完成不代表已满足晋升条件，也不代表完成真实性能测量。
+原生 benchmark 通过受限聚合契约提取质量，未知或缺失证据仍保持 unknown/unverified。归档完成不代表已满足晋升条件，也不代表完成真实性能测量。重复实验、预声明必需指标、E0 初始化 → E1 discovery → E2 新候选确认 → 人工晋升，以及离线复算的完整操作见[性能优化飞轮第一阶段指南](optimization-flywheel-phase1.md)。
 
 ## 配置 QA 和 Judge 并发
 

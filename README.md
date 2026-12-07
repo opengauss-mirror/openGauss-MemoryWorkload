@@ -648,6 +648,8 @@ memory-bench analyze-run --run-dir runs/<run-id>
 
 `experiment` 顺序执行部署/既有部署校验、组合运行、离线分析，状态保存在 `runs/experiments/<id>/experiment.json`；每个组合仍写入自己的 `runs/<run-id>/`。其中 `phase_events.jsonl`、`target_registry.json`、`profiling/collector_status.json` 和 `reports/profiling_analysis.*` 可用于复核；原始 perf 数据仅在本地私有目录。`analyze-run` 不连接目标系统，可用原归档重新计算。缺少可验证阶段边界的 runner 会明确记为 `phase_boundary_unavailable`，不会把整轮耗时伪装成单个阶段。
 
+受控重复实验与团队基线的完整用法见[性能优化飞轮第一阶段指南](docs/optimization-flywheel-phase1.md)：先固定状态准备、模型及指标策略，再按 E0 参考 → E1 发现 → E2 全新候选确认 → 人工晋升运行。`--repeat 3 --compare-baseline` 只做重复和比较，不自动确认或晋升；缺少完整质量、可靠性或必需指标证据时不能认定优化成功。comparison 归档可脱离原 run 和当前注册表离线复算。
+
 硬件采集需要 Linux、`perf`、相应 PMU/容器 cgroup 权限；`best_effort` 在 macOS 或权限不足时保留客户端阶段指标并标记硬件 `skipped`，`required` 会在正式请求前拒绝。工具不会执行 `sudo` 或修改内核权限。`--pressure-test` 仍需独立的多 Agent 压测实现，目前不能与 `experiment` 使用。
 
 ## 记忆准备与召回失败后的 QA

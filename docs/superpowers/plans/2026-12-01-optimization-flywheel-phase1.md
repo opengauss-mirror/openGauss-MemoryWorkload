@@ -10,7 +10,7 @@
 
 **Spec:** [2026-12-01-optimization-flywheel-phase1-design.md](../specs/2026-12-01-optimization-flywheel-phase1-design.md)，以 2026-12-02 修订后的 §5–7 为准。
 
-**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1–9 的实现与验证记录见 §6；Task 10 尚未实现，未进行真实性能测量。
+**Revision:** 2026-12-02。保留独立 flywheel 架构；更新非劣效门槛、固定实验协议、必需指标、可靠性与确认晋升，并固化离线输入。Task 1–10 的工程实现与自动化验证记录见 §6；真实模型优化收益、真实晋升与跨机实测仍待验收。
 
 ## Global Constraints
 
@@ -28,7 +28,7 @@
 - 五份 schema 对嵌套对象及动态映射值做明确约束，写前校验；不复制业务内容、日志、凭据、endpoint、主机身份或绝对路径，baseline 的 git user.name 为明确例外，不含邮箱。
 - compare.inputs 包含完整不可变快照及原注册表文件；基线更新/原 run 删除后仍可重算。注册表锁内复核 SHA，以唯一临时文件 + os.replace 写入。
 - 保留原模块布局、两份 package 注册和旧 experiment/1 读取兼容；不新增调参、tunables、外部 timing 提取器、多用户提取器、自动确认、自动晋升、CI 或告警。
-- 当前实现范围为 Task 1–9；不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
+- 当前实现范围为 Task 1–10（Task 10 仅测试与文档）；不包含已有的 .gitignore、CLAUDE.md、outputs/ 等无关改动。
 
 ## Review Focus
 
@@ -203,11 +203,11 @@
 
 **Interfaces:** 无新公共接口，使用任务2–9 CLI与不可变归档完成验收。
 
-- [ ] **Step 1: 写失败集成验收。** 固定三批完整受控run：E0参考、E1发现、E2新候选确认；只有完整链可promote。分别注入四题新增错、连续质量大幅下降、缺recall、九次系统失败、状态digest变化、judge/资源漂移、candidate重用和事后改policy，断言拒绝并有对应gate原因。晋升后删除原run和registry，仅inputs可重算；夹带唯一业务文本/凭据/URL/文本ID，五类JSON及新增HTML中均不出现，git user.name例外受控。
-- [ ] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_e2e.py -q`。
-- [ ] **Step 3: 补齐衔接与指南。** 文档提供显式state_policy/reset/probe、模型控制、required/primary策略、E0初始化→E1 discovery→E2 confirmation→promote示例，解释单侧质量界、固定题集范围、carry_over/未知控制仅探索、force限制与共享baseline噪声。不添加自动调参/确认/晋升。
-- [ ] **Step 4: 验证 green。** 先运行下节聚焦与一次平台回归，再做真实验收；缺真实improved/第二台机器时记录待验收，不能把fixture成功等同实测成功。
-- [ ] **Step 5: 提交。** 建议 `test: validate controlled discovery confirmation and offline reproducibility`。只提交本任务测试与文档。
+- [x] **Step 1: 写失败集成验收。** 固定三批完整受控run：E0参考、E1发现、E2新候选确认；只有完整链可promote。分别注入四题新增错、连续质量大幅下降、缺recall、九次系统失败、状态digest变化、judge/资源漂移、candidate重用和事后改policy，断言拒绝并有对应gate原因。晋升后删除原run和registry，仅inputs可重算；夹带唯一业务文本/凭据/URL/文本ID，五类JSON及新增HTML中均不出现，git user.name例外受控。
+- [x] **Step 2: 验证 red。** `PYTHONPATH=memory_bench_platform python3 -m pytest memory_bench_platform/tests/test_flywheel_e2e.py -q`。
+- [x] **Step 3: 补齐衔接与指南。** 文档提供显式state_policy/reset/probe、模型控制、required/primary策略、E0初始化→E1 discovery→E2 confirmation→promote示例，解释单侧质量界、固定题集范围、carry_over/未知控制仅探索、force限制与共享baseline噪声。不添加自动调参/确认/晋升。
+- [x] **Step 4: 验证 green。** 先运行下节聚焦与一次平台回归，再做真实验收；缺真实improved/第二台机器时记录待验收，不能把fixture成功等同实测成功。
+- [x] **Step 5: 提交。** 建议 `test: validate controlled discovery confirmation and offline reproducibility`。只提交本任务测试与文档。
 
 ## 4. 验证命令与放行标准
 
@@ -525,3 +525,38 @@ Mac 最终全量：2378 passed、11 项既有失败、1 项 Docker 环境 skip�
 - `tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_use_deltas`
 
 openGauss237 最终全量：2387 passed、3 项既有 CLI `NameError: name 'argv' is not defined`、无 skip，714.72 秒；失败节点及三个异常均与干净 `4075f74` 上重跑的上述三个 `test_multi_user_replay.py` 用例完全一致，新增 16 项通过。运行时启用了 `MEMORY_BENCH_TEST_DOCKER_IMAGE=workload-mem0-http:4b61c5d-mem0ai2.2.1`，实际 Docker reset/probe 验证未跳过。539 个文件在两端均按冻结清单校验，测试后仅补充本开发计划的验证文字；默认单轮、独立运行和既有分析/晋升门槛无新增回归。本次未重新构建 wheel，未修改打包配置、依赖、Schema 或评分/比较公式。
+
+
+### Task 10 实现与验证（2026-12-07）
+
+基于已合入 PR #42 的 `24d4ac826ff14b8c0d56403138ad536b5caf4c7f`，分支 `codex/optimization-flywheel-task10`。仅新增 `test_flywheel_e2e.py` 和[操作指南](../../optimization-flywheel-phase1.md)，更新 README、部署说明与本计划。业务模块、公共接口、Schema、依赖和打包配置与起始提交完全相同，不提交 runs 或团队 baseline。
+
+13 项新增集成验收全部通过：9 次原生归档分析串联 CLI E0 force 初始化、E1 discovery、全新 E2 confirmation 和人工晋升；确认 current 仅含 E2、历史样本裁剪且旧策略保留。四题新增错（McNemar p=.0625）、连续分数净降 .041、缺 recall、十轮九次系统失败、digest/judge/资源/facts 漂移、事后策略、候选复用及失败 E2 均被对应门槛拒绝，注册表不变。五类 Schema、比较的输入元数据和新增 HTML 结论区均扫描唯一业务文本/凭据/URL/文本 case ID/邮箱标记；署名例外使用受控安全 Git name。reason 与 git user.name 不自动进行敏感内容识别，指南明确共享及历史副本须人工确认可公开。
+
+晋升后删除原 run、registry、原 discovery/confirmation 目录，复制的 confirmation 只依赖 inputs 重算，并在切换 cwd 后与原结果完全相同。功能耗时、模型和评分均为 fixture，不能当作真实优化测量。
+
+针对已有实现的验收不为制造 RED 改业务：仅在隔离源码副本中强制放行质量门槛，3 项质量反例实际失败。一次独立只读检视（gpt-6.2-astra）指出候选复用先被时间门槛拒绝、digest 同时带 unverified 两项测试归因问题；集中收紧后，绕过 ID/digest 检查时旧两项通过、修正后的两项均失败，正常实现 13 项通过（22.45 秒）。隐私文案因潜在误共享风险重评为 Important 并修正；没有修改生产实现，也未做二次检视。
+
+聚焦回归 914 passed、1 项 Docker 环境 skip（220.48 秒），修正后的新增文件另行 13 passed。Mac 最终全量 2396 passed、13 项既有失败、1 项 Docker 环境 skip、5 项既有 /proc 告警（324.53 秒）。openGauss237 最终全量 2405 passed、5 项既有失败、1 项既有 SyntaxWarning、无 skip（736.83 秒）；实际启用 `MEMORY_BENCH_TEST_DOCKER_IMAGE=workload-mem0-http:4b61c5d-mem0ai2.2.1`，Docker reset/probe 已执行。全部失败节点已在干净 `24d4ac8` 逐项重跑复现，集合相同；ARM 三项为既有 CLI argv NameError，两项为部署 CLI SystemExit(1)，不能将两项额外失败说成 /proc 问题。节点如下（ARM 为其中部署 CLI 与 multi_user_replay 共 5 项，Mac 为全部 13 项）：
+
+- `tests/test_deployment_cli_integration.py::test_deploy_status_run_undeploy_commands`
+- `tests/test_deployment_cli_integration.py::test_pooled_deploy_run_and_undeploy_commands`
+- `tests/test_e2e_stub_run.py::test_stub_run_creates_run_json_and_summary`
+- `tests/test_external_entrypoints.py::test_cli_run_openclaw_import_entrypoint_copy_mode_builds_platform_report`
+- `tests/test_external_entrypoints.py::test_external_runner_missing_output_becomes_failed_summary`
+- `tests/test_external_entrypoints.py::test_external_runner_receives_version_override_env`
+- `tests/test_multi_user_replay.py::test_abbreviated_explicit_integration_conflict_is_rejected`
+- `tests/test_multi_user_replay.py::test_cli_workload_config_runs_and_analyzes`
+- `tests/test_multi_user_replay.py::test_run_cli_accepts_profiling_config_for_multi_user`
+- `tests/test_resource_monitor.py::test_resource_monitor_background_sampling_writes_multiple_rows`
+- `tests/test_resource_monitor.py::test_resource_monitor_cpu_sampling_uses_delta_between_snapshots`
+- `tests/test_resource_monitor.py::test_resource_monitor_disk_and_network_sampling_use_deltas`
+- `tests/test_resource_monitor.py::test_resource_monitor_prepares_clusterbench_style_csv_files`
+
+两端完整 541 个文件按冻结 SHA-256 清单核对，测试后源码无变化，随后仅补充本计划验收文字。不重新构建 wheel，打包及运行模块无任何改动。
+
+执行裁定：judge/资源的固定协议改变会生成新 registry key，lookup 无原 key 时为 no_baseline；本次用显式 E0/E1 对照检验 precise fixed_conditions_mismatch/incomparable，不强行沿用旧 key。按 §4 放行标准区分、复现并披露既有失败，不借 Task10 修改无关实现。统计/部署/注册表契约不变；本地锁不提供跨 clone 事务，哈希不认证恶意整体重写。保留共享工作区供 PR 反馈和既有证据复核，不清理其他任务产物，代价是本地忽略目录占用。
+
+延期 Minor：缺 recall 验收未同时展示 ingest 提升且两个指标均 required 的完整场景（既有 test_flywheel_compare 已覆盖；代价为本次集成案例较窄）；指南未显式列出 mock-fixed 连 force 也拒绝及逐服务 CPU/内存完整性清单（既有硬门槛仍拒绝，代价为操作预检提示不够完整）。无延期的 Important/Critical。
+
+真实验收状态：已在 openGauss237 做能力预检及隔离 Docker/自动化验收，未重用、重置或修改其他 live 部署。检查的 12 份内置部署示例中，没有同时声明硬件标签、受控状态、完整 policy 和模型控制的现成配置；本次未指定已核实的真实候选改动或机器 B。因此真实模型 E0/E1/E2 收益、真实 improved/晋升及同规格第二台机器验收明确仍待验收，符合 Step4。工程闭环与自动化测试完成不等于实测收益成立，后续必须按指南提供真实证据再晋升。
