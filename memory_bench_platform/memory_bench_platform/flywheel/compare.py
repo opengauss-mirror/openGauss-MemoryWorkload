@@ -36,6 +36,7 @@ class CompareOptions:
     bootstrap_iterations: int = 2000
     required_metrics: tuple[str, ...] = ()
     primary_metrics: tuple[str, ...] = ()
+    allow_unrevisioned_models: bool = False
     method_version: str = "compare/v1"
 
     _explicit_fields: frozenset[str] = field(
@@ -57,6 +58,7 @@ class CompareOptions:
         required_metrics=(),
         primary_metrics=(),
         method_version="compare/v1",
+        allow_unrevisioned_models=_UNSET,
     ):
         # Keep effective defaults numeric while remembering explicit default-valued overrides.
         supplied = locals()
@@ -96,6 +98,8 @@ class CompareOptions:
             self.primary_metrics
         ) <= set(self.required_metrics):
             raise ValueError("invalid_metric_policy")
+        if type(self.allow_unrevisioned_models) is not bool:
+            raise ValueError("invalid_revision_policy")
         if self.max_system_failure_rate != 0 or type(
             self.max_system_failure_rate
         ) not in (int, float):
@@ -118,8 +122,7 @@ class CompareOptions:
         return {
             k: v
             for k, v in asdict(self).items()
-            if k
-            not in (
+            if (k != "allow_unrevisioned_models" or v) and k not in (
                 "method_version",
                 "required_metrics",
                 "primary_metrics",
@@ -660,7 +663,7 @@ def _account(group, side, name):
     )
 
 
-def _controlled(snapshot):
+def _controlled(snapshot, policy=None):
     p = snapshot["protocol"]
     if (
         not p
@@ -683,6 +686,17 @@ def _controlled(snapshot):
     models = list(p["models"].values())
     if p["quality"]["capability"] != "performance_only":
         models.append(p["quality"]["judge"])
+    if any(m and "source" in m for m in models):
+        from ..model_identity import controls_status
+        from .snapshot import control_gaps
+
+        if control_gaps(snapshot):
+            return False
+
+        allow = bool(policy and policy.get("allow_unrevisioned_models")
+                     and sha256_json(policy) == snapshot["execution"]["declared_policy_sha256"])
+        if controls_status(p["models"], p["quality"]["judge"], allow_unrevisioned=allow) != "verified":
+            return False
     if not models or any(
         not m
         or m["status"] != "verified"
@@ -1064,7 +1078,7 @@ def _compare(a_group, b_group, name, opt):
         and not overlap
         and a["preparation_verified"]
         and b["preparation_verified"]
-        and all(_controlled(s) for s in a["runs"] + b["runs"])
+        and all(_controlled(s, policy) for s in a["runs"] + b["runs"])
     )
     predeclared = (
         bool(policy)
@@ -1077,6 +1091,12 @@ def _compare(a_group, b_group, name, opt):
     for g in (a_group, b_group):
         if g.comparison_policy is not None and g.comparison_policy != policy:
             predeclared = False
+    for snapshot in a["runs"] + b["runs"]:
+        protocol = snapshot.get("protocol")
+        if protocol and any(m and m.get("revision_status") == "model_revision_unverifiable"
+                            for m in [*protocol["models"].values(), protocol["quality"]["judge"]]):
+            reasons.append("model_revision_unverifiable")
+            break
     if not predeclared:
         reasons.append("policy_not_predeclared")
     if not controlled:

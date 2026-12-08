@@ -112,7 +112,7 @@ def _pack_options(options):
 def _unpack_options(value):
     if (
         not isinstance(value, dict)
-        or value.keys() != _pack_options(CompareOptions()).keys()
+        or value.keys() - {"allow_unrevisioned_models"} != _pack_options(CompareOptions()).keys()
     ):
         raise ValueError("invalid_archived_options")
     value = deepcopy(value)
@@ -534,7 +534,7 @@ def _confirmation_constraints(
             or not a["preparation_verified"]
             or not b["preparation_verified"]
             or not a["runs"]
-            or not all(_controlled(s) for s in a["runs"] + b["runs"])
+            or not all(_controlled(s, policy) for s in a["runs"] + b["runs"])
         ):
             raise ValueError("confirmation_controls_unverified")
         for snapshot in a["runs"] + b["runs"]:

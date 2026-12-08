@@ -997,6 +997,7 @@
           "type": "integer",
           "minimum": 3
         },
+        "allow_unrevisioned_models": {"type": "boolean"},
         "bootstrap_iterations": {
           "const": 2000
         },

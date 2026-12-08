@@ -315,6 +315,8 @@ class ExperimentOptions(StrictModel):
         if self.comparison_policy is not None:
             from .flywheel.schema import validate_definition
             validate_definition(self.comparison_policy, "compare-result.schema.json", "policy")
+            if self.comparison_policy.get("allow_unrevisioned_models") is False:
+                self.comparison_policy.pop("allow_unrevisioned_models")
         return self
 
 

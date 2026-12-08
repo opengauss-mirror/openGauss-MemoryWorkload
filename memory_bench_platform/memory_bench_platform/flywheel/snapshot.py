@@ -21,6 +21,7 @@ from .schema import canonical_json, sha256_json, validate_document, validate_def
 from .stats import percentile, sample_durations
 
 EXTRACTOR_VERSION = "snapshot/1.2"
+TIMING_CONTRACT_VERSION = "attempt/1"
 CONTEXT = "records/deployment_context.json"
 
 
@@ -913,6 +914,9 @@ def build_snapshot(run_dir: Path) -> dict:
         resources=resources,
         extractors=extractors,
     )
+    if protocol and any("source" in m for m in protocol["models"].values()):
+        for gap in control_gaps(snapshot):
+            extractors.append(dict(id="control_" + gap, state="unavailable", reason=gap))
     validate_document(snapshot, "metric-snapshot.schema.json")
     return snapshot
 
@@ -931,3 +935,35 @@ def write_snapshot(run_dir: Path) -> dict:
     finally:
         Path(temporary).unlink(missing_ok=True)
     return snapshot
+
+
+def control_gaps(snapshot):
+    """Report observed gaps without treating incomplete measurements as evidence."""
+    from ..model_identity import ROLES
+
+    protocol = snapshot["protocol"]
+    gaps = []
+    for role in ROLES:
+        if protocol["models"].get(role, {}).get("status") != "verified":
+            gaps.append("unverified_" + role)
+    if protocol["quality"]["capability"] != "performance_only":
+        if (protocol["quality"]["judge"] or {}).get("status") != "verified":
+            gaps.append("judge_unverified")
+        if snapshot["quality"]["expected_case_set_sha256"] != protocol["expected_case_set_sha256"]:
+            gaps.append("expected_case_set_mismatch")
+        if snapshot["quality"]["evaluation_coverage"] != 1:
+            gaps.append("grading_incomplete")
+    for name, value in protocol["measurement"].items():
+        if value is None:
+            gaps.append("missing_" + name)
+    if not protocol["resource_limits"] or any(
+        not item["cpus"] or not item["memory_mb"] for item in protocol["resource_limits"].values()
+    ):
+        gaps.append("resources_unverified")
+    if not snapshot["execution"]["state_verified"] or not protocol["state"]["expected_digest"]:
+        gaps.append("state_unverified")
+    if snapshot["performance"]["source"] != protocol["measurement"]["source_policy"]:
+        gaps.append("timing_source_mismatch")
+    if not all(snapshot["hardware"]["facts"].values()):
+        gaps.append("hardware_unverified")
+    return gaps

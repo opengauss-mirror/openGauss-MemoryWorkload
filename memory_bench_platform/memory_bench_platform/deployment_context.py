@@ -250,7 +250,7 @@ def _models(controls, combo, rendered):
 
 
 def build_deployment_context(
-    state, config, group, combination, *, execution, model_mode, declared_policy
+    state, config, group, combination, *, execution, model_mode, declared_policy, docker=None
 ):
     resolve_model_mode(group, combination, model_mode)
     if declared_policy is not None:
@@ -312,6 +312,32 @@ def build_deployment_context(
         "optimization_target": experiment.optimization_target,
         "controls_status": "unverified",
     }
+    if docker is not None and experiment.model_controls:
+        from .model_identity import identity_from_verify
+
+        observed = {}
+        for role, control in experiment.model_controls.items():
+            names = combination.agent_services() if control.service == "agent" else ["memory"]
+            identities = []
+            for name in names:
+                if name not in observed:
+                    cid = state.containers[group.project_key][name]
+                    check = services[name].verify
+                    result = docker.exec_json(cid, check.command)
+                    if result.get("version") != check.expected_version:
+                        raise ValueError("verify_version_changed")
+                    observed[name] = result.get("effective_parameters", {})
+                identities.append(identity_from_verify(observed[name], control))
+            if any(identity != identities[0] for identity in identities):
+                raise ValueError("replica_model_mismatch")
+            protocol["models"][role] = identities[0]
+        for name, kind, service in [(combination.agent_services()[0], "agents", group.agents[combination.id]),
+                                    ("memory", "memories", group.memory_template)]:
+            root = SKILLS_ROOT / kind / service.skill
+            config_hashes[name + "/adapter"] = sha256_json({
+                f.relative_to(root).as_posix(): hash_dataset(f)
+                for f in root.rglob("*.py") if "__pycache__" not in f.parts
+            })
     context = dict(
         schema="deployment-context/1",
         deployment=config.name,
@@ -509,9 +535,57 @@ def _agent_transports(run_contract, environments, trace=None):
     return [resolve_transport({**environment, **env}) for env in environments or [{}]]
 
 
+# New sources must be classified. Mixed execution/reporting modules stay in the key.
+_EXECUTION = frozenset("""
+__init__.py adapters/__init__.py adapters/locomo/__init__.py adapters/locomo/artifacts.py
+adapters/locomo/diagnostics.py adapters/locomo/metrics_bridge.py adapters/locomo/report_bridge.py adapters/locomo/runtime.py
+adapters/locomo/timing.py answer_prompts.py backends.py benchmark_scenario.py
+cli.py compatibility.py composer.py deployment_compose.py
+deployment_config.py deployment_config_files.py deployment_context.py deployment_docker.py
+deployment_env.py deployment_golden.py deployment_lifecycle.py deployment_plugin_package.py
+deployment_plugins.py deployment_run.py deployment_store.py deployment_volume_digest.py
+evaluation.py evaluation_profiles.py evaluation_targets.py executor.py
+experiment_config.py flywheel/__init__.py flywheel/schema.py flywheel/snapshot.py
+flywheel/stats.py integration.py judge_handlers.py judges.py
+loader.py locomo_test_artifacts.py locomo_test_metrics_bridge.py locomo_test_runtime_bridge.py
+locomo_test_timing.py manifests.py memory_probe.py model_identity.py
+multi_user_cli.py multi_user_config.py multi_user_replay.py multi_user_runtime.py
+official_small_timing.py paths.py planner.py profiling_archive.py
+profiling_config.py profiling_experiment.py profiling_perf.py profiling_phase.py
+profiling_run.py profiling_targets.py profiling_trace_import.py protocol.py
+resource_monitor.py storage.py token_collectors.py token_proxy.py
+token_proxy_audit.py token_usage.py trace_runtime/__init__.py trace_runtime/bundle.py
+trace_runtime/matching.py trace_runtime/openclaw_importer.py trace_runtime/platform.py trace_runtime/protocol.py
+trace_runtime/redaction.py trace_runtime/runtime.py versioning.py workflow.py
+workflow_inputs.py workflow_operators.py
+""".split())
+_OFFLINE = frozenset("""
+external_report_import.py flywheel/archive.py flywheel/baseline.py flywheel/compare.py
+flywheel/findings.py flywheel/report.py locomo_test_diagnostics.py locomo_test_report_bridge.py
+multi_user_report.py official_small_diagnostics.py profiling_analysis.py profiling_report.py
+profiling_trace_analysis.py reporter.py result_analysis.py
+""".split())
+
+
+def implementation_digest(package):
+    paths = {f.relative_to(package).as_posix(): f for f in package.rglob("*.py")
+             if "__pycache__" not in f.parts}
+    if paths.keys() - _EXECUTION - _OFFLINE:
+        raise ValueError("unclassified_execution_dependency")
+    return sha256_json({k: hash_dataset(paths[k]) for k in paths.keys() & _EXECUTION})
+
+
+def write_build_identity(run_dir):
+    package = Path(__file__).parent
+    _atomic_json(run_dir / "records/build_identity.json", {
+        f.relative_to(package).as_posix(): hash_dataset(f)
+        for f in package.rglob("*.py") if "__pycache__" not in f.parts
+    })
+
+
 def native_execution_protocol(
     context, *, cases, steps, execution, run_contract, entrypoint, profiling, trace,
-    client_environments=None,
+    client_environments=None, declared_policy=None,
 ):
     if trace and trace.get("mode") in (
         "mock-fixed",
@@ -544,13 +618,7 @@ def native_execution_protocol(
         if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
     }
     package = Path(__file__).parent
-    implementations.update(
-        {
-            "platform/" + p.relative_to(package).as_posix(): hash_dataset(p)
-            for p in sorted(package.rglob("*.py"))
-            if "__pycache__" not in p.parts
-        }
-    )
+    implementations["platform/execution-v2"] = implementation_digest(package)
     protocol["benchmark_implementation_sha256"] = sha256_json(implementations)
     quality = protocol["quality"]
     judge_runtime = {
@@ -575,36 +643,24 @@ def native_execution_protocol(
     quality["primary_metric"] = run_contract.get("evaluation", {}).get(
         "primary_metric"
     ) or judge_runtime.get("primary_metric")
-    if judge_runtime:
-        from .judges import _judge_env
+    from .model_identity import judge_identity, controls_status
+    from .flywheel.snapshot import EXTRACTOR_VERSION, TIMING_CONTRACT_VERSION
 
-        _, model = _judge_env(judge_runtime, "model", "MEMORY_BENCH_JUDGE_MODEL")
-        _, endpoint = _judge_env(
-            judge_runtime, "base_url", "MEMORY_BENCH_JUDGE_BASE_URL"
-        )
-        settings = dict(
-            api_format=judge_runtime.get("api_format") or "openai",
-            max_tokens=int(
-                judge_runtime.get("max_tokens")
-                or os.environ.get("MEMORY_BENCH_JUDGE_MAX_TOKENS", "256")
-            ),
-            endpoint_sha256=sha256_json(endpoint) if endpoint else None,
-        )
-        judge = dict(
-            provider_class=settings["api_format"],
-            model_id=model or None,
-            revision=None,
-            settings_sha256=sha256_json(settings),
-            status="unverified",
-        )
-        if model and not _model_identifier(model):
-            judge["model_id"] = None
-        try:
-            validate_definition(judge, SCHEMA, "model")
-        except ValueError:
-            judge.update(provider_class=None, model_id=None)
-        quality["judge"] = judge
+    if judge_runtime:
+        quality["judge"] = judge_identity(judge_runtime)
+    allow = bool(declared_policy and declared_policy.get("allow_unrevisioned_models") is True
+                 and context["declared_policy_sha256"] == sha256_json(declared_policy))
+    judge = quality["judge"]
+    models = protocol["models"]
+    if allow:
+        for item in [*models.values(), judge]:
+            if item and item.get("revision_status") == "model_revision_unverifiable":
+                item["status"] = "verified"
+    if judge or quality["capability"] == "performance_only":
+        protocol["controls_status"] = controls_status(models, judge, allow_unrevisioned=allow)
     measurement = protocol["measurement"]
+    measurement.update(timing_contract_version=TIMING_CONTRACT_VERSION,
+                       extractor_version=EXTRACTOR_VERSION)
     measurement["source_policy"] = (
         "profiling" if profiling is not None else "step_timing"
     )
@@ -628,7 +684,11 @@ def native_execution_protocol(
         | {
             "fixed_configs": fixed_configs,
             "fixed_images": fixed_images,
-            "execution": execution.model_dump(mode="json"),
+            "execution": {k: getattr(execution, k) for k in (
+                "case_mode", "max_parallel_steps", "sample_concurrency", "qa_concurrency",
+                "qa_per_sample", "judge_concurrency", "fail_fast", "default_retry_limit",
+                "default_timeout_seconds",
+            )},
             "agent_transports": _agent_transports(run_contract, client_environments, trace),
         }
     )
@@ -693,3 +753,43 @@ def record_execution_evidence(run_dir: Path, *, evidence: dict) -> None:
         record = json.loads(path.read_text())
         record.setdefault("environment", {})["experiment_evidence"] = evidence.copy()
         _atomic_json(path, record)
+
+
+def preflight_controls(config):
+    """Only deployments opting into runtime model controls require this gate."""
+    from .deployment_config import resolve_groups
+    from .model_identity import ROLES, valid_selectors
+
+    exp = config.experiment
+    gaps = set()
+    if not config.hardware_profile:
+        gaps.add("hardware_profile")
+    if not exp.comparison_policy:
+        gaps.add("comparison_policy")
+    if exp.state_policy == "carry_over":
+        gaps.add("state_policy")
+    for group in resolve_groups(config):
+        for combo in group.combinations:
+            if not (group.source_root / combo.data_path).exists():
+                gaps.add("dataset")
+            prep = _preparation(group, combo)
+            for key in ("state_probe", "reset_before_run"):
+                if key == "reset_before_run" and exp.state_policy != "reset_each_run":
+                    continue
+                step = getattr(prep, key)
+                if not step.enabled or not step.command:
+                    gaps.add(key)
+            services = _services(group, combo)
+            for name, service in services.items():
+                limits = service.resources
+                if not limits or not limits.cpus or not limits.memory_mb:
+                    gaps.add("resources/" + name)
+            for role in ROLES:
+                control = exp.model_controls.get(role)
+                agent = role == "agent_llm"
+                svc = services.get(combo.agent_services()[0] if agent else "memory")
+                if (not control or control.service != ("agent" if agent else "memory")
+                        or not svc or not svc.verify or not svc.verify.command
+                        or control.config not in svc.config_files or not valid_selectors(control)):
+                    gaps.add("selector/" + role)
+    return sorted(gaps)

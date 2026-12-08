@@ -106,6 +106,11 @@ def run_experiment(config_path: Path, profiling_path: Path | None, cwd: Path, do
     config_path = config_path.resolve()
     profiling_path = profiling_path.resolve() if profiling_path else None
     config = load_deployment(config_path)
+    if config.experiment.model_controls:
+        from .deployment_context import preflight_controls
+        gaps = preflight_controls(config)
+        if gaps:
+            raise ValueError("pre_deploy: " + ", ".join(gaps))
     repeat = config.experiment.repeat if repeat is None else repeat
     compare_baseline = config.experiment.compare_baseline if compare_baseline is None else compare_baseline
     if type(repeat) is not int or repeat < 1:

@@ -315,7 +315,15 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                     policy = (comparison_policies[combo.id] if comparison_policies is not None
                               else config.experiment.comparison_policy)
                     context = build_deployment_context(state, config, group, combo, execution=execution,
-                        model_mode=resolve_model_mode(group, combo, config.experiment.model_mode), declared_policy=policy)
+                        model_mode=resolve_model_mode(group, combo, config.experiment.model_mode), declared_policy=policy, docker=docker)
+                    if config.experiment.model_controls:
+                        from .model_identity import controls_status
+                        allow = bool(policy and policy.get("allow_unrevisioned_models"))
+                        if controls_status(context["protocol"]["models"], None,
+                                           allow_unrevisioned=allow) != "verified":
+                            raise ValueError("post_deploy: model_unverified")
+                        if not all(context["hardware"]["facts"].values()):
+                            raise ValueError("post_deploy: hardware_unverified")
                     context["preparation_result"]["round"] = attempt["round"]
                     write_document(run_dir / CONTEXT, context, "deployment-context.schema.json")
                     if policy is not None:

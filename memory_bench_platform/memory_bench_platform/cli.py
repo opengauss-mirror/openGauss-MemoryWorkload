@@ -1706,7 +1706,11 @@ def _main(args, parser) -> None:
         from .deployment_context import CONTEXT, finalize_deployment_context, native_execution_protocol
         if (run_dir / CONTEXT).exists():
             context = json.loads((run_dir / CONTEXT).read_text())
+            from .deployment_context import write_build_identity
+            write_build_identity(run_dir)
+            policy_path = run_dir / "records/declared_policy.json"
             protocol = native_execution_protocol(context, cases=cases, steps=steps,
+                declared_policy=json.loads(policy_path.read_text()) if policy_path.exists() else None,
                 execution=execution_spec, run_contract=run_contract, entrypoint=entrypoint.entrypoint_id,
                 profiling=profiling_config.model_dump(mode="json") if profiling_config else None,
                 trace=trace_config.model_dump(mode="json") if trace_config else None,
