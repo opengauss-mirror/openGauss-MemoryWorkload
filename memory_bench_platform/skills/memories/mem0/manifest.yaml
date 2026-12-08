@@ -1,5 +1,6 @@
 kind: memory
 id: mem0
+behavior_env: [MEM0_TOP_K, MEM0_HTTP_PROFILE, MEM0_HTTP_TIMEOUT_SECONDS]
 version: 0.1.0
 version_policy:
   default_selection: latest_official_release_tag

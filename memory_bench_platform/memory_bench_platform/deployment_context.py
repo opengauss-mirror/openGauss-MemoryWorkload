@@ -249,8 +249,25 @@ def _models(controls, combo, rendered):
     return result
 
 
+def adapter_env_digest(names, env):
+    return sha256_json({name: env.get(name) for name in sorted(names)})
+
+
+def _adapter_hashes(group, combo, env):
+    from .loader import load_agent_skill, load_memory_skill, load_all_skills
+
+    agent = load_agent_skill(SKILLS_ROOT, group.agents[combo.id].skill)
+    memory = load_memory_skill(SKILLS_ROOT, group.memory_template.skill)
+    if combo.memory_integration == "agent_plugin":
+        memory = next((item for item in load_all_skills(SKILLS_ROOT)["memory_plugins"]
+                       if item.agent == agent.id and item.memory == memory.id), None)
+    return {name + "/adapter-env": adapter_env_digest(skill.behavior_env, env)
+            for name, skill in [(combo.agent_services()[0], agent), ("memory", memory)]
+            if skill and skill.behavior_env}
+
+
 def build_deployment_context(
-    state, config, group, combination, *, execution, model_mode, declared_policy, docker=None
+    state, config, group, combination, *, execution, model_mode, declared_policy, docker=None, child_env=None
 ):
     resolve_model_mode(group, combination, model_mode)
     if declared_policy is not None:
@@ -258,6 +275,8 @@ def build_deployment_context(
     services = _services(group, combination)
     rendered = _rendered_configs(state, group, services)
     config_hashes = {key: digest for key, (_, digest) in rendered.items()}
+    if child_env is not None:
+        config_hashes.update(_adapter_hashes(group, combination, child_env))
     if proxy := services.get(TOKEN_PROXY_SERVICE):
         config_hashes[TOKEN_PROXY_SERVICE + "/upstream.json"] = sha256_json(
             json.loads(proxy.environment["PROXY_CONFIG"])

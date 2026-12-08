@@ -23,3 +23,16 @@ M0 未放行。以下区分本地合成测试与真实环境验证。未执行�
 新增键采用 execution-v2 依赖集合。报告文件和目标 memory/adapter 变化保留工作负载键，改变固定 agent/adapter、执行并发、评分提示或采集配置会换键。新增未分类模块拒绝运行。完整构建摘要独立存放在 records/build_identity.json。原基线保留，迁移后需要独立初始化。
 
 本地使用 RecordingDocker 和 native_run 合成输入走到 build_snapshot。部署、实验和模型相关回归 132 通过、1 跳过。真实证据待 T3。
+
+T0 模型、指纹、比较、基线及旧归档回归共 219 通过。
+
+## 1.5-T1 · 适配器行为（本地）
+
+RecordingDocker 子进程环境快照摘录。未设置其他声明项，两个预算的协议和策略均相同，compare 仅识别 memory/adapter-env 一项允许变更。改动固定 agent 的摘要后拒绝比较。凭据标记未进入上下文。
+
+| OGMEM_COMPOSE_TOKEN_BUDGET | memory/adapter-env |
+| --- | --- |
+| 128000 | `ef244638f168d8c3a6bfce33354c9cf53a3691990ba11cc32bfafb9801150077` |
+| 64000 | `ff001def0abbb4b4c2d2dd78c4bb67d0b12ba257c0c836fb37e68c217eafc209` |
+
+行为、部署、上下文与兼容测试共 83 通过、1 跳过。真实子进程待 T3。

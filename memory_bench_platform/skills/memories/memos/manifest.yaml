@@ -1,5 +1,6 @@
 kind: memory
 id: memos
+behavior_env: [MEMOS_TOP_K, MEMOS_HTTP_TIMEOUT_SECONDS]
 version: 0.1.0
 version_policy:
   default_selection: latest_official_release_tag
