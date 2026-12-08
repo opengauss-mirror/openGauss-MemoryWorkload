@@ -64,17 +64,26 @@ def test_misplaced_preparation_and_missing_limits(reference):
         load_deployment(reference)
 
 
-@pytest.mark.parametrize("empty", [False, True])
-def test_owned_reference_lifecycle(reference, tmp_path, monkeypatch, empty):
+@pytest.mark.parametrize("scenario", ["normal", "empty", "weights", "image", "cpus", "memory", "repeat"])
+def test_owned_reference_lifecycle(reference, tmp_path, monkeypatch, scenario):
+    empty = scenario == "empty"
     from test_deployment_lifecycle import RecordingDocker
     from test_deployment_run import _successful_native
     from memory_bench_platform import profiling_experiment as experiment, deployment_run
 
     events = []
     contexts = []
+    proof = dict(weights="a"*64, image="sha256:"+"b"*64, cpus=1000000000, memory=1024**3)
+
     class Docker(RecordingDocker):
         def tei_identity(self, container, endpoint):
-            return {"weights":"a"*64}
+            if scenario in proof and "run" in events:
+                return proof | {scenario: 2 * 1024**3 if scenario in ("cpus", "memory") else "c"*64}
+            return proof.copy()
+
+        def container_logs(self, cid):
+            events.append("logs")
+            return f"round {events.count('up')}"
 
         def info(self):
             return dict(NCPU=64, MemTotal=128 * 1024**3)
@@ -107,7 +116,8 @@ def test_owned_reference_lifecycle(reference, tmp_path, monkeypatch, empty):
         argv = args[0]
         run = kwargs["cwd"] / "runs" / argv[argv.index("--run-id") + 1]
         contexts.append(json.loads((run / "records/deployment_context.json").read_text()))
-        return _successful_native(*args, **kwargs)
+        rc = _successful_native(*args, **kwargs)
+        return 1 if scenario == "repeat" and len(contexts) == 1 else rc
     monkeypatch.setattr(experiment, "run_deployment",
                         lambda *a, **kw: deployment_run.run_deployment(*a, invoke=native, **kw))
     with deployment_environment(reference):
@@ -116,12 +126,32 @@ def test_owned_reference_lifecycle(reference, tmp_path, monkeypatch, empty):
                 experiment.run_experiment(reference, None, tmp_path, Docker())
             assert "run" not in events
             return
+        if scenario in proof:
+            result = experiment.run_experiment(reference, None, tmp_path, Docker())
+            assert result.status == "failed"
+            row, = json.loads((result.suite_dir / "suite_summary.json").read_text())["combinations"]
+            assert row["reason"] == "embedding_runtime_changed"
+            assert row["failure_kind"] == "system_failure"
+            assert not row["experiment_evidence"]["state_verified"]
+            assert row["tei_runtime"]["before"] == proof
+            assert row["tei_runtime"]["after"][scenario] != proof[scenario]
+            return
+        if scenario == "repeat":
+            result = experiment.run_experiment(reference, None, tmp_path, Docker(), repeat=2)
+            assert result.status == "failed"
+            assert [e for e in events if e in ("up", "logs", "down")] == ["up", "logs", "logs", "logs", "down"] * 2
+            for number in (1, 2):
+                logs = list((result.archive_dir / f"round-{number}").glob("*.log"))
+                assert len(logs) == 3
+                assert all(p.read_text() == f"round {number}" and p.stat().st_mode & 0o777 == 0o600 for p in logs)
+            return
         for budget in ("128000", "64000"):
             monkeypatch.setenv("OGMEM_COMPOSE_TOKEN_BUDGET", budget)
             result = experiment.run_experiment(reference, None, tmp_path, Docker())
             assert result.status == "completed"
             assert (result.archive_dir / "experiment.json").is_file()
-    assert events == ["up", "reset", "probe", "probe", "run", "probe", "down"] * 2
+            assert len(list(result.archive_dir.glob("*.log"))) == 3
+    assert [e for e in events if e != "logs"] == ["up", "reset", "probe", "probe", "run", "probe", "down"] * 2
     a, b = contexts
     assert a["declared_policy_sha256"] == b["declared_policy_sha256"]
     assert a["protocol"] == b["protocol"]
@@ -134,11 +164,51 @@ def test_tei_revision_comes_from_served_weights():
     docker = DockerClient()
     info = {"Id":"b"*64, "Config":{"Cmd":["--model-id","/opt/models/bge-m3","--port","9181"]},
             "Image":"sha256:"+"f"*64, "HostConfig":{"NanoCpus":1000000000,"Memory":1000000000},
-            "State":{"Health":{"Status":"healthy"}}, "NetworkSettings":{"Ports":{
+            "State":{"StartedAt":"2026-12-08T04:02:45Z", "Health":{"Status":"healthy"}}, "NetworkSettings":{"Ports":{
                 "9181/tcp":[{"HostIp":"172.17.0.1","HostPort":"19181"}]}}}
     docker.inspect = lambda name: info
-    docker._run = lambda args: "d"*64 + "  /opt/models/bge-m3/pytorch_model.bin"
-    assert docker.tei_identity("bge", "http://172.17.0.1:19181/v1")["weights"] == "d"*64
+    endpoint = "http://172.17.0.1:19181/v1"
+    root = "/opt/models/bge-m3/"
+    mapped = "model.safetensors"
+    files = {"model.safetensors": "d"*64, "pytorch_model.bin": "e"*64,
+             "onnx/model.onnx": "a"*64, "onnx/model.onnx_data": "b"*64,
+             "onnx/Constant_7_attr__value": "c"*64}
+
+    inode = "123"
+    extra = ""
+
+    def run(args):
+        if args[3] == "sha256sum":
+            return "".join(f"{files[name.removeprefix(root)]}  {name}\n" for name in args[4:])
+        if args[3] == "cat":
+            return f"1000-2000 r--p 00000000 00:01 123 {root}{mapped}\n" if mapped else ""
+        if args[3] == "readlink":
+            return "/usr/local/bin/text-embeddings-router\n"
+        if args[3] == "stat":
+            return f"{inode} 1700000000\n" * len(args[6:])
+        if args[3] == "find":
+            return "".join("f " + root + name + "\0" for name in files) + extra
+        raise AssertionError(args)
+
+    docker._run = run
+    assert docker.tei_identity("bge", endpoint)["weights"] == "d"*64
+    mapped = "onnx/model.onnx_data"
+    initial = docker.tei_identity("bge", endpoint)["weights"]
+    for name in ("onnx/model.onnx", "onnx/model.onnx_data", "onnx/Constant_7_attr__value"):
+        files[name] = "f"*64
+        assert docker.tei_identity("bge", endpoint)["weights"] != initial
+        initial = docker.tei_identity("bge", endpoint)["weights"]
+    inode = "456"
+    with pytest.raises(ValueError, match="unverified_embedding_weights"):
+        docker.tei_identity("bge", endpoint)
+    inode = "123"
+    for extra in (f"f {root}model.onnx\0", f"l {root}onnx/another_tensor\0"):
+        with pytest.raises(ValueError, match="unverified_embedding_weights"):
+            docker.tei_identity("bge", endpoint)
+    extra = ""
+    for mapped in ("", "model.safetensors (deleted)", "unknown.bin", "pytorch_model.bin"):
+        with pytest.raises(ValueError, match="unverified_embedding_weights"):
+            docker.tei_identity("bge", endpoint)
     with pytest.raises(ValueError):
         docker.tei_identity("bge", "http://172.17.0.1:19180/v1")
 

@@ -101,8 +101,12 @@ def _read(root, relative):
 
 
 def _pack_options(options):
+    fields = options._fields()
+    # Policy hashes omit false, but replay must distinguish denial from inheritance.
+    if "allow_unrevisioned_models" in options._explicit_fields:
+        fields["allow_unrevisioned_models"] = options.allow_unrevisioned_models
     return {
-        **options._fields(),
+        **fields,
         "required_metrics": list(options.required_metrics),
         "primary_metrics": list(options.primary_metrics),
         "method_version": options.method_version,

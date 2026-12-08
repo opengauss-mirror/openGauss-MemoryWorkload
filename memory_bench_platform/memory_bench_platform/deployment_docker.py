@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -67,11 +68,52 @@ class DockerClient:
                 or not any(b["HostIp"] == url.hostname and int(b["HostPort"]) == url.port
                            for b in bindings)):
             raise ValueError("unverified_embedding_endpoint")
-        weights = self._run(["docker", "exec", info["Id"], "sha256sum",
-                             path + "/pytorch_model.bin"]).split()[0]
-        if not re.fullmatch("[a-f0-9]{64}", weights):
-            raise ValueError("unverified_embedding_weights")
+        weights = self._tei_weights(info, path)
         return dict(weights=weights, image=info["Image"], cpus=limits["NanoCpus"], memory=limits["Memory"])
+
+    def _tei_weights(self, info, path):
+        """Trust only files mapped by the running router, never a fallback by filename."""
+        cmd = ["docker", "exec", info["Id"]]
+        if Path(self._run([*cmd, "readlink", "/proc/1/exe"]).strip()).name != "text-embeddings-router":
+            raise ValueError("unverified_embedding_weights")
+        maps = self._run([*cmd, "cat", "/proc/1/maps"])
+        mapped = {(row[5], row[4]) for line in maps.splitlines()
+                  if len(row := line.split(maxsplit=5)) == 6 and row[5].startswith(path + "/")}
+        if len(mapped) != 1:
+            raise ValueError("unverified_embedding_weights")
+        source, inode = mapped.pop()
+        if source == path + "/model.safetensors":
+            files = [source]
+        elif source == path + "/onnx/model.onnx_data":
+            # ORT prefers a root graph. Only accept the unambiguous, self-contained
+            # reference bundle, including its external tensors and constants.
+            entries = self._run([*cmd, "find", path, "-maxdepth", "2", "-printf", r"%y %p\0"])
+            files = []
+            for entry in entries.split("\0"):
+                name = entry[2:]
+                if name == path + "/model.onnx":
+                    raise ValueError("unverified_embedding_weights")
+                if name.startswith(path + "/onnx/"):
+                    if not entry.startswith("f "):
+                        raise ValueError("unverified_embedding_weights")
+                    files.append(name)
+            files.sort()
+            if path + "/onnx/model.onnx" not in files or source not in files:
+                raise ValueError("unverified_embedding_weights")
+        else:
+            raise ValueError("unverified_embedding_weights")
+        started = datetime.fromisoformat(info["State"]["StartedAt"]).timestamp()
+        stats = self._run([*cmd, "stat", "-c", "%i %Z", *files]).splitlines()
+        if (len(stats) != len(files) or stats[files.index(source)].split()[0] != inode
+                or any(int(row.split()[1]) >= int(started) for row in stats)):
+            raise ValueError("unverified_embedding_weights")
+        hashes = self._run([*cmd, "sha256sum", *files]).splitlines()
+        if len(hashes) != len(files) or any(not re.fullmatch("[a-f0-9]{64}  " + re.escape(f), row)
+                                           for f, row in zip(files, hashes)):
+            raise ValueError("unverified_embedding_weights")
+        if len(files) == 1:
+            return hashes[0][:64]
+        return hashlib.sha256("\n".join(hashes).encode()).hexdigest()
 
     def exec_json(self, container: str, command: list[str], input_data: object | None = None,
                   *, timeout_seconds: int = 300) -> dict:

@@ -316,8 +316,12 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                                      judge_concurrency=combo.execution.judge_concurrency)
                     policy = (comparison_policies[combo.id] if comparison_policies is not None
                               else config.experiment.comparison_policy)
+                    tei_runtime = {}
                     context = build_deployment_context(state, config, group, combo, execution=execution,
-                        model_mode=resolve_model_mode(group, combo, config.experiment.model_mode), declared_policy=policy, docker=docker, child_env=env)
+                        model_mode=resolve_model_mode(group, combo, config.experiment.model_mode), declared_policy=policy,
+                        docker=docker, child_env=env, tei_runtime=tei_runtime)
+                    if tei_runtime:
+                        record["tei_runtime"] = tei_runtime
                     if config.experiment.model_controls:
                         from .model_identity import controls_status
                         allow = bool(policy and policy.get("allow_unrevisioned_models"))
@@ -394,8 +398,10 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                             if "BENCH_TEI_CONTAINER" in memory.environment:
                                 actual = docker.tei_identity(memory.environment["BENCH_TEI_CONTAINER"],
                                                              os.environ["EMBEDDING_BASE_URL"])
-                                if actual["weights"] != context["protocol"]["models"]["memory_embedding"]["revision"]:
-                                    raise ValueError("embedding_changed")
+                                tei_runtime["after"] = actual
+                                if actual != tei_runtime.get("before"):
+                                    evidence.update(failure_kind="system_failure", reason="embedding_runtime_changed")
+                                    raise ValueError("embedding_runtime_changed")
                             if config.experiment.state_policy != "carry_over":
                                 post = probe_run_state(group, combo, docker=docker,
                                                        containers=state.containers[group.project_key])

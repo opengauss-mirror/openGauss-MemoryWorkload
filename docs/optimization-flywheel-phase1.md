@@ -151,7 +151,9 @@ python3 -m pytest tests -q
 
 [受控配置](../examples/ogmemory-openclaw/deployment-direct-flywheel.yaml) 只用于专属 Docker 环境。每轮新建 openGauss、oGMemory 和 OpenClaw，使用容器可写层，关闭 warmup，结束时核对归属并清理。原示例不变。硬件标签须与实机相符。
 
-在示例目录准备权限为 0600 的私有 `.env`，沿用 direct 部署的镜像、端口、数据库和网关凭据。设置 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL 和 LOCOMO_BASE_URL、LOCOMO_API_KEY、LOCOMO_METRIC_MODEL。Judge 上限用 MEMORY_BENCH_JUDGE_MAX_TOKENS 冻结。OGMEM_RUNTIME_VERSION 记录实际镜像版本，OGMEM_COMPOSE_TOKEN_BUDGET 首轮为 128000。向量服务使用隔离网络可达的 EMBEDDING_BASE_URL（以 /v1 结尾）、EMBEDDING_MODEL、EMBEDDING_DIMENSION 和 EMBEDDING_API_KEY。先从实际模型镜像核对 MODEL_INFO.txt 和权重 SHA-256，再设 EMBEDDING_CONTAINER 为实际 TEI 容器名。平台核对宿主端口映射、健康状态和资源限制，并在运行前后读取容器模型文件的 SHA-256。实际权重摘要作为 revision。
+在示例目录准备权限为 0600 的私有 `.env`，沿用 direct 部署的镜像、端口、数据库和网关凭据。设置 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL 和 LOCOMO_BASE_URL、LOCOMO_API_KEY、LOCOMO_METRIC_MODEL。Judge 上限用 MEMORY_BENCH_JUDGE_MAX_TOKENS 冻结。OGMEM_RUNTIME_VERSION 记录实际镜像版本，OGMEM_COMPOSE_TOKEN_BUDGET 首轮为 128000。向量服务使用隔离网络可达的 EMBEDDING_BASE_URL（以 /v1 结尾）、EMBEDDING_MODEL、EMBEDDING_DIMENSION 和 EMBEDDING_API_KEY。将 EMBEDDING_CONTAINER 设为实际 TEI 容器名。平台核对端口和健康状态，通过容器内 PID 1 的 text-embeddings-router 文件映射确认权重来源。若映射 model.safetensors，使用该文件 SHA-256。若映射 onnx/model.onnx_data，使用参考镜像 onnx 目录中按路径排序的文件摘要清单计算 revision，覆盖计算图、外部张量和常量。只有 pytorch_model.bin 文件或 MODEL_INFO.txt 声明无法确认加载来源。无法核实的布局不通过受控检查。
+
+每个组合的 suite_summary.json 在 tei_runtime 中保存运行前后权重摘要、镜像 ID、CPU 和内存限额。任一变化均标记为 embedding_runtime_changed。多轮重建实例时，平台在每次卸载前核对归属，将服务日志写入实验目录下的 round-1、round-2 等私有目录。单轮日志仍在实验目录根部。
 
 本次先使用现有 locomo_small.json，SHA-256 为 `85ef7d7bbf41c0a40105030d1ef075ccd64d14c295daba1ff73e3d3a573141d8`。该文件包含 conv-26 的 4 段历史、50 题，过滤第 5 类后计分 35 题。将 DATA_PATH 指向该文件绝对路径，在项目根目录执行以下命令。
 

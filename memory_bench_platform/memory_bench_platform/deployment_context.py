@@ -267,7 +267,8 @@ def _adapter_hashes(group, combo, env):
 
 
 def build_deployment_context(
-    state, config, group, combination, *, execution, model_mode, declared_policy, docker=None, child_env=None
+    state, config, group, combination, *, execution, model_mode, declared_policy, docker=None, child_env=None,
+    tei_runtime=None,
 ):
     resolve_model_mode(group, combination, model_mode)
     if declared_policy is not None:
@@ -366,6 +367,8 @@ def build_deployment_context(
                     emb = observed[name].get("embedding", {})
                     proof = docker.tei_identity(services[name].environment["BENCH_TEI_CONTAINER"],
                                                 emb["settings"]["endpoint"])
+                    if tei_runtime is not None:
+                        tei_runtime["before"] = proof.copy()
                     emb["revision"] = proof["weights"]
                     emb["settings"]["runtime"] = proof
                 identities.append(identity_from_verify(observed[name], control))

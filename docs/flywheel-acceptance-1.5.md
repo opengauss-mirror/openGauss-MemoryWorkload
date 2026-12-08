@@ -62,7 +62,7 @@ AGFS 使用 localfs，CacheFS 关闭，进程缓存随实例替换，Chroma 未�
 | OpenClaw | 2026.6.9，`32998cafc0f046ff8179c479fcb602fed16055dbb7a3d82d047e6dc04f466844` |
 | oGMemory | dev-9eeeb069880acc9da38cea79623821d5f1687922，`828978ecfa0c90f4bf2d41118b472f120eee3a85fc56be498f5ec31df603a181` |
 | openGauss | 0328，`b0bfe6dfe76100a614b6790c9a6e11fdcc85284e9cb6349c2dd13b7277a33867` |
-| Embedding | BAAI/bge-m3，TEI 1.9.3，1024 维，float32，cls，权重 SHA-256 为 `b5e0ce3470abf5ef3831aa1bd5553b486803e83251590ab7ff35a117cf6aad38` |
+| Embedding | BAAI/bge-m3，TEI 1.9.3，1024 维，float32，cls，原轮记录的 pytorch_model.bin SHA-256 为 `b5e0ce3470abf5ef3831aa1bd5553b486803e83251590ab7ff35a117cf6aad38` |
 | Agent、记忆抽取、Judge | deepseek-flash，预声明 D1。三项均记录 model_revision_unverifiable，不能证明托管模型权重不变 |
 
 服务各 8 CPU / 16 GiB，独立 TEI 为 32 CPU / 48 GiB。机器为 aarch64，CPU part 0xd02，256 逻辑 CPU，1006 GiB 内存。所有远程工件位于 `/data0/fangt`。模板及脚本不包含密钥，原始 run、日志、运行时配置不共享。
@@ -73,7 +73,7 @@ AGFS 使用 localfs，CacheFS 关闭，进程缓存随实例替换，Chroma 未�
 - `experiment-5ddfda4b78c14120-1-ogmemory-openclaw` 为无效运行。4 次 flush 仅 1 次成功，另外 3 次返回 HTTP 200 但语义为 DEGRADED。运行后状态未能核实。镜像实际日志显示 extraction_mode=fast，配置层级不匹配，故新增专用配置并用 OgMemConfig 复核 memory.extraction.mode。
 - 此轮计分 33/35，2 题的 Judge 返回无法解析。对其中 1 题重放同一评分请求，256 token 时 finish_reason=length 且 JSON 不完整，2048 上限下实际用 270 token，finish_reason=stop 且解析成功。复测设 MEMORY_BENCH_JUDGE_MAX_TOKENS=2048。未替换或补记失败轮的任何评分。
 
-### 修正后单轮验收
+### 原单轮测量（TEI 权重来源未核实）
 
 实验 `ogmemory-flywheel-20261208T040957326877Z`，run `experiment-070fcfb9b8254e8e-1-ogmemory-openclaw`。在 183 的 `/data0/fangt/project` 按[操作指南](optimization-flywheel-phase1.md)执行单轮命令。实验清单和 run 分别在 runs/experiments/ 和 runs/ 下。8 个编排阶段全部 completed，含清理。1 次 attempt 完成，无系统或未知失败。原生报告 partial 表示 1 道错题，valid=true，82 次步骤尝试全部通过，实际 score=34/35（97.14%），覆盖 35/35。唯一错题为 conv-26-q7（类别 2）。
 
@@ -88,8 +88,20 @@ AGFS 使用 localfs，CacheFS 关闭，进程缓存随实例替换，Chroma 未�
 
 原生归档明确记录上游没有正式 release tag，原始快照的 benchmark_version 为空。仅在有此项证据、实现摘要及运行时模型来源时，提取器使用带前缀的归档 Skill 版本 skill-0.1.0。原始测量与快照未改动。在 183 的 `/data0/fangt/verification/runs/experiment-070fcfb9b8254e8e-1-ogmemory-openclaw` 副本重新执行 analyze-run，复算键为 `locomo-b7730960e04a0f8f`。build_snapshot 与落盘结果相等，_controlled 为 true，control_gaps 为空。原始和复算协议、计时与评分逐项相同。共享输出中未检出配置凭据。后续批次须使用同一版代码重新采样，此轮不用于注册、校准或晋升。
 
+### PR #44 复核
+
+183 上 TEI 1.9.3 的路由进程实际映射了 `onnx/model.onnx_data`。原核验读取的是同一镜像中的 `pytorch_model.bin`，旧快照的受控标记不能证明实际加载的权重。保留原始归档，不追改协议或评分。修复后两次独立读取的 ONNX 文件集摘要均为 `e9b1ed164c118425d1ac96e0360ca7763efb2f5772a9829375e696a6e47c2a59`。
+
+在 183 上使用相同配置重测，保留两轮独立归档。
+
+- `experiment-cae60464b04f465d-1-ogmemory-openclaw` 的 OpenClaw 在请求模型时发生 IPv6 连接错误 EADDRNOTAVAIL，评分覆盖 14/35。该轮无效，服务日志已归档。
+- `experiment-864c1ed35e174e64-1-ogmemory-openclaw` 在 `/data0/fangt/pr44-retest-AeqNo5` 完成所有 8 个编排阶段，82 个执行步骤全部成功，评分覆盖 35/35，答对 34 题。运行前后 ONNX 摘要、镜像 ID、32 CPU 和 48 GiB 限额一致，3 份服务日志权限均为 0600。离线构建的快照与落盘内容相同。
+- 复测的原生评估有效，但运行时查询 LoCoMo 上游标签超时，版本解析状态为 `resolution_failed`，因此 `benchmark_version` 为空，`_controlled` 返回 false。事后查询返回 0 个标签，未回填运行记录。该轮不用于受控基线或晋升。
+
+183 上将新回归用例放到 `d4da3c6` 后复现 7 个失败场景。修复版专项测试 22 项通过，涵盖权重文件选择、运行条件变化、首轮失败后换实例的日志归档、显式拒绝策略重放和旧归档兼容。故障注入和多轮编排使用模拟 Docker，单轮复测使用实际容器。相同范围扩大回归，原版 1117 项通过，修复版 1123 项通过。两版均跳过 1 项，两项部署 CLI 集成测试失败，失败用例一致。
+
 ### 回归与放行
 
-2-T0 `21fa2ad`，1.5-T0 `55baed1`，T1 `a9a9872`，T2 `736c38b`。T3 单轮按 small 范围通过。飞轮、部署、profiling_experiment、oGMemory 及新测试合计 1117 通过、1 跳过、2 失败。两项 test_deployment_cli_integration.py 用例均在原始 `92fa71b` 独立副本复现，模拟子进程只返回 0 且未生成运行归档。另跑快照、指纹与旧归档 100 通过，参考配置 6 通过。未放宽归档要求。
+2-T0 `21fa2ad`，1.5-T0 `55baed1`，T1 `a9a9872`，T2 `736c38b`。原 T3 单轮仅保留功能与评分结果。飞轮、部署、profiling_experiment、oGMemory 及新测试合计 1117 通过、1 跳过、2 失败。两项 test_deployment_cli_integration.py 用例均在原始 `92fa71b` 独立副本复现，模拟子进程只返回 0 且未生成运行归档。另跑快照、指纹与旧归档 100 通过，参考配置 6 通过。未放宽归档要求。
 
 T4 真实 A/A 与 T5 待验收。单轮无法满足交错 A/A、E0 注册、候选比较或晋升要求。M0 未放行。
