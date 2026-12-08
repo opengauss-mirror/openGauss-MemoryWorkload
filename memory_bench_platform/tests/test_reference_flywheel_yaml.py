@@ -361,8 +361,31 @@ def test_tei_prompt_fingerprint_ignores_docker_launch_values(tei):
         tei.docker.tei_identity("bge", tei.endpoint)
 
 
+@pytest.mark.parametrize("args,env", [
+    ([], []),
+    ([], ["DEFAULT_PROMPT=private prompt\r\n"]),
+    ([], ["DEFAULT_PROMPT_NAME=query"]),
+    (["--default-prompt=private prompt"], ["DEFAULT_PROMPT=ignored"]),
+])
+def test_tei_prompt_fingerprint_ignores_unrelated_non_utf8_environment(tei, args, env):
+    tei.cmdline += args
+    tei.environ = env
+    expected = tei.docker.tei_identity("bge", tei.endpoint)
+    run = tei.docker._run
+
+    def non_utf8_environment(args):
+        result = run(args)
+        if args[3:] == ["base64", "/proc/1/environ"]:
+            unrelated = b"UNRELATED=\xff\0DEFAULT_PROMPT_EXTRA=\xfe\0\xff=value\0"
+            return base64.b64encode(unrelated + base64.b64decode(result)).decode()
+        return result
+
+    tei.docker._run = non_utf8_environment
+    assert tei.docker.tei_identity("bge", tei.endpoint) == expected
+
+
 @pytest.mark.parametrize("procfile", ["/proc/1/cmdline", "/proc/1/environ"])
-@pytest.mark.parametrize("failure", ["unreadable", "truncated"])
+@pytest.mark.parametrize("failure", ["unreadable", "truncated", "non_utf8"])
 def test_tei_prompt_fingerprint_requires_process_evidence(tei, procfile, failure):
     run = tei.docker._run
 
@@ -370,6 +393,8 @@ def test_tei_prompt_fingerprint_requires_process_evidence(tei, procfile, failure
         if args[3:] == ["base64", procfile]:
             if failure == "unreadable":
                 raise RuntimeError("could not read process evidence")
+            if failure == "non_utf8":
+                return base64.b64encode(b"DEFAULT_PROMPT=\xff\0").decode()
             return base64.b64encode(b"incomplete").decode()
         return run(args)
 

@@ -97,12 +97,14 @@ class DockerClient:
             cmdline = base64.b64decode(self._run(
                 ["docker", "exec", info["Id"], "base64", "/proc/1/cmdline"])).decode()
             environ = base64.b64decode(self._run(
-                ["docker", "exec", info["Id"], "base64", "/proc/1/environ"])).decode()
-        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                ["docker", "exec", info["Id"], "base64", "/proc/1/environ"]))
+            if not cmdline.endswith("\0") or (environ and not environ.endswith(b"\0")):
+                raise ValueError("unverified_embedding_prompt")
+            prompt_env = [item.decode() for item in environ.split(b"\0")[:-1]
+                          if item.partition(b"=")[0] in (b"DEFAULT_PROMPT", b"DEFAULT_PROMPT_NAME")]
+        except (RuntimeError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
             raise ValueError("unverified_embedding_prompt") from exc
-        if not cmdline.endswith("\0") or (environ and not environ.endswith("\0")):
-            raise ValueError("unverified_embedding_prompt")
-        prompt = _tei_prompt_digest(cmdline.split("\0")[:-1], environ.split("\0")[:-1])
+        prompt = _tei_prompt_digest(cmdline.split("\0")[:-1], prompt_env)
         proof = dict(weights=weights, model_config=model_config, image=info["Image"],
                      cpus=limits["NanoCpus"], memory=limits["Memory"],
                      container_id=info["Id"], started_at=info["State"]["StartedAt"])
