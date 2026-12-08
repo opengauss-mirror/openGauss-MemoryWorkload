@@ -75,12 +75,15 @@ def run_operation(request):
             output = {"session_id": session_id, "memory_ids": [row["id"] for row in rows]}
         elif request.get("action") == "recall":
             query = inputs.get("query")
-            limit = inputs.get("node_limit", inputs.get("top_k", 10))
             if not isinstance(query, str) or not query.strip():
                 raise ValueError("query required")
-            if isinstance(limit, bool) or not isinstance(limit, (int, str)) or not 1 <= int(limit) <= 1000:
-                raise ValueError("invalid retrieval limit")
-            result = call("search", {"context": {"scope": scope}, "query": query, "top_k": int(limit)}, 60)
+            body = {"context": {"scope": scope}, "query": query}
+            if "node_limit" in inputs or "top_k" in inputs or "JIUWENMEMORY_TOP_K" in os.environ:
+                limit = inputs.get("node_limit", inputs.get("top_k", os.environ.get("JIUWENMEMORY_TOP_K")))
+                if isinstance(limit, bool) or not isinstance(limit, (int, str)) or not 1 <= int(limit) <= 1000:
+                    raise ValueError("invalid retrieval limit")
+                body["top_k"] = int(limit)
+            result = call("search", body, 60)
             rows = result.get("items") if isinstance(result, dict) else None
             if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get("content"), str) or not row["content"].strip() for row in rows):
                 raise ValueError("invalid native search result")

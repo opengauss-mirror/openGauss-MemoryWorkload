@@ -356,6 +356,109 @@ def test_cli_freezes_context_before_starting_workflow(tmp_path, monkeypatch):
         )
 
 
+@pytest.mark.parametrize("sample_override", [False, True])
+def test_deployment_recall_setting_changes_request_archive_and_protocol(tmp_path, monkeypatch, sample_override):
+    import runpy
+    from subprocess import CompletedProcess
+
+    from memory_bench_platform.cli import main
+    from memory_bench_platform.deployment_context import CONTEXT
+    from memory_bench_platform.experiment_config import configured_command
+    from memory_bench_platform.integration import run_memory_task, sample_runtime_environment
+    from memory_bench_platform.protocol import MemoryTaskInput, WorkflowRuntimeContext
+
+    context, *_ = context_fixture(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPENVIKING_RECALL_LIMIT", raising=False)
+    monkeypatch.setenv("OPENVIKING_BIN", "ov")
+    monkeypatch.setattr("memory_bench_platform.cli.build_version_selection", lambda *a, **kw: {})
+    deployment = tmp_path / "recall-deployment.yaml"
+    deployment.write_text("schema: deployment/1\nenv_file: .recall-env\n")
+    experiment = tmp_path / "recall-experiment.yaml"
+    experiment.write_text("schema: experiment/1\ndeployment:\n  config: recall-deployment.yaml\n")
+
+    class BoundaryReached(Exception):
+        pass
+
+    def stop_before_execution(*args, **kwargs):
+        raise BoundaryReached()
+
+    monkeypatch.setattr("memory_bench_platform.cli.ResourceMonitor", stop_before_execution)
+    platform = Path(__file__).resolve().parents[1]
+    recall = runpy.run_path(str(platform / "skills/memories/openviking/scripts/run_operation.py"))["run_operation"]
+    fixture = platform / "tests/fixtures/locomo_minimal.json"
+    fingerprints = set()
+
+    for limit in (None, "12", "56") if sample_override else (None, "10", "50"):
+        global_limit = "10" if sample_override else limit
+        (tmp_path / ".recall-env").write_text(
+            "HINDSIGHT_RECALL_BUDGET=high\n" + (f"OPENVIKING_RECALL_LIMIT={global_limit}\n" if global_limit else "")
+        )
+        commands = []
+        sample = "fixture-sample-1"
+        overrides = {sample: {"HINDSIGHT_RECALL_BUDGET": "low"}}
+        if sample_override and limit is not None:
+            overrides[sample]["OPENVIKING_RECALL_LIMIT"] = limit
+        runtime_path = tmp_path / "sample-runtime.json"
+        runtime_path.write_text(json.dumps(overrides))
+        sample_args = ["--sample-runtime-config", str(runtime_path)] if sample_override else []
+
+        def ov(command, **kwargs):
+            commands.append(command)
+            return CompletedProcess(command, 0, "{}", "")
+
+        run_id = f"recall-{limit or 'default'}"
+        run_dir = tmp_path / "runs" / run_id
+        write_document(run_dir / CONTEXT, context, "deployment-context.schema.json")
+        with configured_command(experiment, "experiment") as argv:
+            assert argv == ["experiment", "--config", str(deployment)]
+            runtime = WorkflowRuntimeContext(
+                run_id=run_id,
+                run_dir=str(run_dir),
+                benchmark_id="locomo",
+                agent_id="openclaw",
+                memory_id="openviking",
+                sample_environments=overrides if sample_override else {},
+            )
+            request = MemoryTaskInput(
+                task_id="recall",
+                action="recall",
+                inputs={"query": "Where does Nora live?"},
+                runtime_context=runtime,
+                idempotency_key="recall",
+            )
+
+            def run_adapter(command, *, input, env, **kwargs):
+                response = recall(json.loads(input), environ=env, command_runner=ov)
+                return CompletedProcess(command, 0, json.dumps(response), "")
+
+            with monkeypatch.context() as patch:
+                patch.setattr("memory_bench_platform.integration.subprocess.run", run_adapter)
+                with sample_runtime_environment(runtime, sample):
+                    result = run_memory_task("openviking", request)
+            with pytest.raises(BoundaryReached):
+                main(["run", "--benchmark", "locomo", "--agent", "openclaw",
+                      "--memory-backend", "openviking", "--data-path", str(fixture), "--run-id", run_id, *sample_args])
+
+        assert result.status == "ok"
+        request_limit = limit or global_limit
+        assert commands[0] == ["ov", "-o", "json", "find", "Where does Nora live?"] + (
+            ["--node-limit", request_limit] if request_limit else []
+        )
+        expected = {"OPENVIKING_RECALL_LIMIT": global_limit}
+        contract = json.loads((run_dir / "records/run_contract.json").read_text())
+        assert contract["memory_runtime"]["recall_config"] == expected
+        config = json.loads((run_dir / "run.json").read_text())["config"]
+        assert config["memory_recall_config"] == expected
+        sample_config = {sample: {"OPENVIKING_RECALL_LIMIT": limit}} if sample_override and limit else None
+        assert contract["memory_runtime"].get("sample_recall_config") == sample_config
+        assert config.get("sample_memory_recall_config") == sample_config
+        frozen = json.loads((run_dir / CONTEXT).read_text())
+        fingerprints.add(frozen["protocol"]["measurement"]["configuration_sha256"])
+
+    assert len(fingerprints) == 3
+
+
 @pytest.mark.parametrize("private", [False, True])
 def test_models_resolve_from_rendered_config_and_withhold_secrets(tmp_path, private):
     path, raw = fixture_config(tmp_path)

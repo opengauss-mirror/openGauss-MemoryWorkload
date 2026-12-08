@@ -623,6 +623,9 @@ def native_execution_protocol(
         if key == TOKEN_PROXY_SERVICE
         or not any(key == target or key.startswith(target + "_") for target in targets)
     }
+    memory_runtime = run_contract.get("memory_runtime", {})
+    recall_config = memory_runtime.get("recall_config")
+    sample_recall_config = memory_runtime.get("sample_recall_config")
     measurement["configuration_sha256"] = sha256_json(
         _measurement_controls(profiling, trace)
         | {
@@ -630,6 +633,8 @@ def native_execution_protocol(
             "fixed_images": fixed_images,
             "execution": execution.model_dump(mode="json"),
             "agent_transports": _agent_transports(run_contract, client_environments, trace),
+            **({"memory_recall_config": recall_config} if recall_config else {}),
+            **({"sample_memory_recall_config": sample_recall_config} if sample_recall_config else {}),
         }
     )
     measurement["retry_sha256"] = sha256_json(

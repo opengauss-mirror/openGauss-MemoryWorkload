@@ -7,6 +7,7 @@ import runpy
 import yaml
 ROOT = Path(__file__).resolve().parent
 C = runpy.run_path(str(ROOT.parent.parent / 'scripts/deployment_openclaw.py'))
+L = runpy.run_path(str(ROOT / 'run_lifecycle.py'))
 MODEL_PROXY = True
 MEMORY_PLACEMENT = 'agent'
 PLUGIN = 'memos-local-plugin'
@@ -17,8 +18,10 @@ def config_digest(config):
 
 
 def prepare(spec, context):
-    if not spec.get('upstream_plugin') or not spec.get('memory_config') or spec.get('options'):
-        raise ValueError('MemOS requires upstream_plugin and memory_config; no extra options')
+    if not spec.get('upstream_plugin') or not spec.get('memory_config'):
+        raise ValueError('MemOS requires upstream_plugin and memory_config')
+    if spec.get('options'):
+        raise ValueError('MemOS uses automatic recall and no longer accepts legacy plugin options')
     if context['memory_port'] != 18799:
         raise ValueError('Official MemOS Local 2.0.8 fixes its HTTP endpoint at container port 18799')
     upstream = Path(spec['upstream_plugin'])
@@ -26,7 +29,8 @@ def prepare(spec, context):
     if (package.get('name'), package.get('version')) != ('@memtensor/memos-local-plugin', '2.0.8'):
         raise ValueError('Use official @memtensor/memos-local-plugin 2.0.8')
     directory, config, service = C['base_runtime'](spec, context, PLUGIN)
-    upstream = Path(next(m['source'] for m in service['volumes'] if m['target'] == '/official'))
+    mount = next(m for m in service['volumes'] if m['target'] == '/official')
+    upstream = Path(mount['source'])
     memory = yaml.safe_load(Path(spec['memory_config']).read_text())
     if not isinstance(memory, dict):
         raise ValueError('MemOS memory_config must contain a YAML mapping')
@@ -42,9 +46,7 @@ def prepare(spec, context):
     config['plugins']['entries'][PLUGIN]['config'] = {'memory_add': {'enabled': False}}
     C['save'](directory / 'openclaw.json', config)
     final = copy.deepcopy(config)
-    final['tools'] = {'allow': ['memos_search','memos_get','memos_timeline','read'], 'fs': {'workspaceOnly': True}}
-    final['agents']['defaults']['workspace'] = '/runtime/qa-workspace'
-    final['agents']['list'] = [{'id': 'main', 'workspace': '/runtime/qa-workspace'}]
+    L['set_phase_config'](final, capture=False)
     info = {'version': '2.0.8', 'plugin_path': str(upstream), 'plugin_hashes': C['file_hashes'](upstream),
             'ingest_recall': 'native_enabled', 'serial_samples': True,
             'memos_config_sha256': hashlib.sha256((directory / 'memos/config.yaml').read_bytes()).hexdigest()}

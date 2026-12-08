@@ -326,3 +326,13 @@ def test_redirect_handler_rejects_downgrade_and_same_origin(code, target):
     with pytest.raises(urllib.error.HTTPError) as error:
         opener.error("http", request, io.BytesIO(), code, "Redirect", {"location": target})
     assert error.value.code == code
+
+
+@pytest.mark.parametrize("env,expected", [({}, None), ({"MEMOS_TOP_K": "7"}, 7)])
+def test_optional_native_limit(env, expected):
+    _, calls = invoke(inputs={"query": "Where?"}, env=env)
+    body = calls[0][1]
+    if expected is None:
+        assert "top_k" not in body
+    else:
+        assert body["top_k"] == expected

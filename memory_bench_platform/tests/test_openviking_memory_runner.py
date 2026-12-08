@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import pytest
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -341,7 +342,12 @@ def test_failed_status_does_not_forward_backend_error_content():
     assert backend_content not in serialized
 
 
-def test_recall_normalizes_memories_and_evidence_text():
+@pytest.mark.parametrize("options,env,expected_flags", [
+    ({}, {}, []),
+    ({}, {"OPENVIKING_RECALL_LIMIT": "50"}, ["--node-limit", "50"]),
+    ({"node_limit": 3}, {"OPENVIKING_RECALL_LIMIT": "50"}, ["--node-limit", "3"]),
+])
+def test_recall_normalizes_memories_and_evidence_text(options, env, expected_flags):
     runner = _load_runner()
     captured = {}
 
@@ -364,8 +370,8 @@ def test_recall_normalizes_memories_and_evidence_text():
         )
 
     result = runner.run_operation(
-        _request("recall", {"query": "preferred systems language", "node_limit": 5}),
-        environ=_environment(),
+        _request("recall", {"query": "preferred systems language", **options}),
+        environ={**_environment(), **env},
         command_runner=fake_command,
     )
 
@@ -375,8 +381,7 @@ def test_recall_normalizes_memories_and_evidence_text():
         "json",
         "find",
         "preferred systems language",
-        "--node-limit",
-        "5",
+        *expected_flags,
     ]
     assert result["status"] == "ok"
     assert result["state"] == "completed"

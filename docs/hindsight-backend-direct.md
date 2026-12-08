@@ -22,10 +22,23 @@
 | `HINDSIGHT_API_URL` | `http://127.0.0.1:8888`，服务根地址 |
 | `HINDSIGHT_API_KEY` | 可选，Bearer 鉴权；所有请求禁止自动重定向 |
 | `HINDSIGHT_RUNTIME_VERSION` | 实际官方版本，写入运行证据 |
-| `HINDSIGHT_RECALL_BUDGET` | `mid`，支持 low/mid/high |
-| `HINDSIGHT_RECALL_MAX_TOKENS` | `4096`，原生召回事实 Token 预算 |
+| `HINDSIGHT_RECALL_BUDGET` | 可选，low/mid/high。省略时使用服务默认。 |
+| `HINDSIGHT_RECALL_MAX_TOKENS` | 可选，召回事实 Token 预算。 |
+| `HINDSIGHT_RECALL_INCLUDE_CHUNKS` | 设为 true 时，证据带事实类型、时间和引用的原文片段，同一 chunk 只拼接一次。 |
+| `HINDSIGHT_RECALL_MAX_CHUNK_TOKENS` | 启用片段时可指定独立的原文 Token 预算。 |
 
-召回结果不调用 reflect，不重排、不额外扩展。原生 max_tokens 与结果条数不同；Workload 的 node_limit 在原生结果上按既有顺序截取（当前标准 QA 为 10）。完整原生返回保留于 backend_result，供审计。空 results 是有效零召回，缺失/损坏 results 是运行失败。
+默认保留服务返回的全部事实。步骤输出的 `returned_count` 和 `selected_count` 分别记录服务返回和进入答题上下文的事实条数。`backend_result` 保留原始返回，空结果是有效零召回。
+
+直连部署示例默认使用 Hindsight 原生召回配置。需要对照 AMB LoCoMo RAG 的召回预算时，可以取消 `.env` 中以下设置的注释，或在直接运行 CLI 前导出这四项。开启片段时，Hindsight 请求会关闭实体返回。回答与 Judge 使用 Workload 的评测流程。
+
+```ini
+HINDSIGHT_RECALL_BUDGET=high
+HINDSIGHT_RECALL_MAX_TOKENS=32768
+HINDSIGHT_RECALL_INCLUDE_CHUNKS=true
+HINDSIGHT_RECALL_MAX_CHUNK_TOKENS=16384
+```
+
+题目日期由 Workload 用于答题和评分，召回请求沿用 Hindsight 的默认时间基准。开启片段且未指定 `node_limit` 或 `top_k` 时，答题上下文包含服务返回的全部原文片段，同一片段只出现一次。该模式支持用 `HINDSIGHT_RECALL_MAX_TOKENS=0` 只取原文。
 
 ## 启动服务
 

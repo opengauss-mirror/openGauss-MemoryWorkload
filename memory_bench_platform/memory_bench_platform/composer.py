@@ -380,7 +380,6 @@ def _compose_backend_direct(
                         inputs={
                             "action": "recall",
                             "query": question.question,
-                            "node_limit": 10,
                             "scope_id": scope_id,
                             "checkpoint_id": event.event_id,
                             "evaluation_at": event.timestamp,

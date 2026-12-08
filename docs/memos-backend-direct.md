@@ -42,7 +42,7 @@ OpenClaw 和 Judge 沿用现有部署配置；上述命令不自动创建服务�
 
 - 每个 scope_id 派生独立 user_id/mem_cube_id；写入/检索限制到同一 Cube。
 - 每个历史 session 原文封装为一条 user message，保留说话人和日期，不重新划分输入。
-- 同步写入使用原生默认 fine 提取；检索使用 fast、context_format=memory、偏好记忆启用且最多6条，工具/技能记忆关闭。文本 top_k 默认20，可由框架 node_limit/top_k 或 MEMOS_TOP_K 指定（1–1000）；额外偏好条数不算在文本 top_k 内。
+- 同步写入使用原生默认 fine 提取；检索使用 fast、context_format=memory、偏好记忆启用且最多6条，工具/技能记忆关闭。未配置时使用服务的文本 top_k 默认值，可由框架 node_limit/top_k 或 MEMOS_TOP_K 指定（1–1000）；额外偏好条数不算在文本 top_k 内。
 - 正常空数组及原生可空结果有效；结果列表的对象、布尔值、空字符串等非法类型报运行失败，不能转换为空召回。错误响应、未知结构、未确认完成不能当空结果。
 - 原始服务返回保留在 backend_result。HTTP 等待默认850秒，框架步骤上限900秒；MEMOS_HTTP_TIMEOUT_SECONDS 只允许 (0,850]。
 - 性能复用现有 profiling 框架。首版采集客户端写入/召回阶段与配置的硬件指标，不声称已有内部阶段归因。MemOS 原生阶段日志可以另行保存，不能直接当作标准 trace。

@@ -61,6 +61,10 @@ PYTHON
 
 Workload 负责写入与检索，OpenClaw 负责回答。各示例的 `DIRECT_GATEWAY_TOKEN` 请填写本次部署使用的随机令牌。
 
+直连评测由各记忆系统的适配器确定召回条数或预算。如需调整，在对应示例的 `.env` 中设置 OpenViking 的 `OPENVIKING_RECALL_LIMIT`、JiuwenMemory 的 `JIUWENMEMORY_TOP_K` 或 MemOS 的 `MEMOS_TOP_K`。Hindsight 使用 `HINDSIGHT_RECALL_BUDGET` 和 `HINDSIGHT_RECALL_MAX_TOKENS`，oGMemory 使用 `OGMEM_COMPOSE_TOKEN_BUDGET` 控制上下文预算。Mem0 示例沿用 HTTP 服务与 SDK 的默认行为。
+
+本轮直连召回配置可在运行目录的 `run.json` 中查看，字段为 `config.memory_recall_config`。值为 `null` 表示该环境变量未设置，适配器使用其默认路径。一键实验将这些配置纳入对比指纹。
+
 ### oGMemory · backend_direct
 
 填写 `OPENGAUSS_IMAGE`、`DB_PASSWORD`、`OGMEM_API_KEY`，openGauss 镜像须已在本机准备好并支持向量扩展。填写 `EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_API_KEY`、`EMBEDDING_DIMENSION`，维度须与模型实际输出一致。
@@ -427,6 +431,8 @@ memory-bench experiment --config "$dir/experiment.yaml"
 
 当前 Workload 的部署和运行校验固定使用 `@memtensor/memos-local-plugin@2.0.8`。npm 正式版 `2.0.21` 要求 Node.js 22 或更高版本。升级前需同步调整 Workload 的版本校验，并验证插件加载、历史写入和 QA 召回。请使用下方固定版本的安装命令。
 
+QA 阶段由 MemOS 插件自动召回并注入上下文，OpenClaw 根据注入的记忆答题。评测禁用 Agent 的显式记忆工具调用，并关闭 QA 阶段的记忆写入。
+
 填写 `EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_API_KEY`、`EMBEDDING_DIMENSION`，维度须与模型实际输出一致。
 
 ```bash
@@ -550,7 +556,7 @@ memory-bench score-run --benchmark beam --run-dir "$run_dir"
 `verified` 表示回执已确认，`unverified` 表示回执缺失或无法关联，
 `violation` 表示已确认违反评测条件。
 例如 Mem0 在本题日志窗口产生多条无法关联的回执时，正常回答仍可评分。
-MemOS 成功读取本题搜索未命中的原文时，评分只用于诊断。
+MemOS 的 QA 禁用 Agent 工具。若回执记录到成功执行的 Agent 工具调用，该题标记为 `violation`，评分只用于诊断。
 
 在 `reports/summary.json` 的 `resource_summary.evaluation.qa_memory_verification`
 中查看已评分题的准确率（`answered`）、通过记忆路径验证的题目准确率（`verified`）
