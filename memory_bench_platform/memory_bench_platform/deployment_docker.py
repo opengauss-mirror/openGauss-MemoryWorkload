@@ -16,14 +16,14 @@ from typing import Callable
 def _tei_prompt_digest(args, env):
     # TEI accepts either a literal prefix or a named prompt. CLI overrides env.
     values = {}
-    for item in env:
-        key, _, value = item.partition("=")
-        if key in ("DEFAULT_PROMPT", "DEFAULT_PROMPT_NAME"):
-            values[key] = value
     for i, arg in enumerate(args):
         flag, sep, value = arg.partition("=")
         if flag in ("--default-prompt", "--default-prompt-name"):
             values[flag[2:].replace("-", "_").upper()] = value if sep else args[i + 1]
+    # Clap only reads the environment fallback for an absent option.
+    for key, raw_value in env.items():
+        if key not in values:
+            values[key] = raw_value.decode()
     if len(values) > 1:
         raise ValueError("unverified_embedding_prompt")
     if values:
@@ -100,11 +100,14 @@ class DockerClient:
                 ["docker", "exec", info["Id"], "base64", "/proc/1/environ"]))
             if not cmdline.endswith("\0") or (environ and not environ.endswith(b"\0")):
                 raise ValueError("unverified_embedding_prompt")
-            prompt_env = [item.decode() for item in environ.split(b"\0")[:-1]
-                          if item.partition(b"=")[0] in (b"DEFAULT_PROMPT", b"DEFAULT_PROMPT_NAME")]
+            prompt_env = {}
+            for item in environ.split(b"\0")[:-1]:
+                key, _, value = item.partition(b"=")
+                if key in (b"DEFAULT_PROMPT", b"DEFAULT_PROMPT_NAME"):
+                    prompt_env[key.decode()] = value
+            prompt = _tei_prompt_digest(cmdline.split("\0")[:-1], prompt_env)
         except (RuntimeError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
             raise ValueError("unverified_embedding_prompt") from exc
-        prompt = _tei_prompt_digest(cmdline.split("\0")[:-1], prompt_env)
         proof = dict(weights=weights, model_config=model_config, image=info["Image"],
                      cpus=limits["NanoCpus"], memory=limits["Memory"],
                      container_id=info["Id"], started_at=info["State"]["StartedAt"])

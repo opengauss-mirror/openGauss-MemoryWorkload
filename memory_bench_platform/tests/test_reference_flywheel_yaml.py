@@ -240,7 +240,8 @@ def tei():
             return f"1000-2000 r--p 00000000 00:01 123 {root}{state.mapped}\n" if state.mapped else ""
         if args[3] == "base64":
             values = state.cmdline if args[4] == "/proc/1/cmdline" else state.environ
-            return base64.b64encode("".join(value + "\0" for value in values).encode()).decode()
+            raw = b"".join((value if isinstance(value, bytes) else value.encode()) + b"\0" for value in values)
+            return base64.b64encode(raw).decode()
         if args[3] == "readlink":
             return "/usr/local/bin/text-embeddings-router\n"
         if args[3] == "stat":
@@ -382,6 +383,28 @@ def test_tei_prompt_fingerprint_ignores_unrelated_non_utf8_environment(tei, args
 
     tei.docker._run = non_utf8_environment
     assert tei.docker.tei_identity("bge", tei.endpoint) == expected
+
+
+@pytest.mark.parametrize("args,key", [
+    (["--default-prompt", "query: "], b"DEFAULT_PROMPT"),
+    (["--default-prompt=prefix=xyz"], b"DEFAULT_PROMPT"),
+    (["--default-prompt-name", "query"], b"DEFAULT_PROMPT_NAME"),
+    (["--default-prompt-name=query"], b"DEFAULT_PROMPT_NAME"),
+])
+def test_tei_cli_skips_decoding_only_the_overridden_environment_value(tei, args, key):
+    tei.cmdline += args
+    expected = tei.docker.tei_identity("bge", tei.endpoint)
+    tei.environ = [key + b"=\xff"]
+    assert tei.docker.tei_identity("bge", tei.endpoint) == expected
+
+    other = b"DEFAULT_PROMPT_NAME" if key == b"DEFAULT_PROMPT" else b"DEFAULT_PROMPT"
+    tei.environ = [other + b"=query"]
+    with pytest.raises(ValueError, match="unverified_embedding_prompt"):
+        tei.docker.tei_identity("bge", tei.endpoint)
+    tei.cmdline = tei.cmdline[:-len(args)]
+    tei.environ = [key + b"=\xff"]
+    with pytest.raises(ValueError, match="unverified_embedding_prompt"):
+        tei.docker.tei_identity("bge", tei.endpoint)
 
 
 @pytest.mark.parametrize("procfile", ["/proc/1/cmdline", "/proc/1/environ"])
