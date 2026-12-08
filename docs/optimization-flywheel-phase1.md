@@ -146,3 +146,36 @@ python3 -m pytest tests -q
 新增集成测试使用合成模型/评分及确定耗时，验证 E0 → E1 → E2 → promote、拒绝反例、五类 Schema、匿名化和搬迁后离线复算；既有部署集成另验证真实 Docker reset/probe。它们均不证明真实模型延迟得到优化。
 
 真实验收需额外指定已核实的原生部署/数据/模型和允许的候选改动：记录机器 A 的 E0、E1 及全部 gates；仅当 E1 improved 才启动 E2 和尝试普通晋升。无真实 improved 或外部依赖不完整时，如实记录未通过/待验收。同规格机器 B 仍须核对 facts、协议与重复波动，不能用 macOS/ARM 的 fixture 一致替代真实跨机验收。当前实现交付的自动化状态和明确未完成的真实验收，见[开发计划的 Task10 记录](superpowers/plans/2026-12-01-optimization-flywheel-phase1.md)。
+
+## Phase 1.5 参考部署
+
+[受控配置](../examples/ogmemory-openclaw/deployment-direct-flywheel.yaml) 只用于专属 Docker 环境。每轮新建 openGauss、oGMemory 和 OpenClaw，使用容器可写层，关闭 warmup，结束时核对归属并清理。原示例不变。硬件标签须与实机相符。
+
+在示例目录准备权限为 0600 的私有 `.env`，沿用 direct 部署的镜像、端口、数据库和网关凭据。设置 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL 和 LOCOMO_BASE_URL、LOCOMO_API_KEY、LOCOMO_METRIC_MODEL。Judge 上限用 MEMORY_BENCH_JUDGE_MAX_TOKENS 冻结。OGMEM_RUNTIME_VERSION 记录实际镜像版本，OGMEM_COMPOSE_TOKEN_BUDGET 首轮为 128000。向量服务使用隔离网络可达的 EMBEDDING_BASE_URL（以 /v1 结尾）、EMBEDDING_MODEL、EMBEDDING_DIMENSION 和 EMBEDDING_API_KEY。先从实际模型镜像核对 MODEL_INFO.txt 和权重 SHA-256，再设 EMBEDDING_CONTAINER 为实际 TEI 容器名。平台核对宿主端口映射、健康状态和资源限制，并在运行前后读取容器模型文件的 SHA-256。实际权重摘要作为 revision。
+
+本次先使用现有 locomo_small.json，SHA-256 为 `85ef7d7bbf41c0a40105030d1ef075ccd64d14c295daba1ff73e3d3a573141d8`。该文件包含 conv-26 的 4 段历史、50 题，过滤第 5 类后计分 35 题。将 DATA_PATH 指向该文件绝对路径，在项目根目录执行以下命令。
+
+```bash
+memory-bench experiment --config examples/ogmemory-openclaw/deployment-direct-flywheel.yaml --repeat 1
+```
+
+正式双会话参考集可从以下固定源生成。前两个完整会话为 conv-26 和 conv-30，后八个保留用于独立验证，禁止按题拆分。小样本与本集合的工作负载键不同，不能混合。原始数据和保留集不入库。
+
+```bash
+python3 - /path/to/locomo10.json /path/to/locomo-two.json <<'PY'
+import hashlib, json, pathlib, sys
+source = pathlib.Path(sys.argv[1]).read_bytes()
+sha = lambda data: hashlib.sha256(data).hexdigest()
+assert sha(source) == "5da1af63b66d5bba1c00e40eecff7a825ba202927f5c1e563670f89d0dfbfad4"
+rows = json.loads(source)
+ids = [s["sample_id"] for s in rows]
+assert len(set(ids)) == len(ids) == 10
+split = json.dumps([ids[:2], ids[2:]], separators=(",", ":")).encode()
+assert sha(split) == "2452829160cc59ef2ec413440d2f1e92c12729de1a069259e368a97f537fd1ed"
+data = json.dumps(rows[:2], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+assert sha(data) == "5e59c8795a6344c1f629b70fe8a5e0292e318bb1135e0ec848476b50781ec7c0"
+assert sum(str(q.get("category")) != "5" for row in rows[:2] for q in row["qa"]) == 233
+with pathlib.Path(sys.argv[2]).open("xb") as out:
+    out.write(data)
+PY
+```

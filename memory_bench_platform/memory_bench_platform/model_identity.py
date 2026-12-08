@@ -15,7 +15,12 @@ SELECTORS = {
 }
 
 
-def valid_selectors(control):
+def valid_selectors(control, role=None):
+    parents = {getattr(control, field).rsplit("/", 1)[0] for field in (*SELECTORS, "settings")}
+    if len(parents) != 1:
+        return False
+    if role in ROLES and parents != ({"/embedding"} if role == "memory_embedding" else {"/llm"}):
+        return False
     return all(
         path.startswith("/") and path.rsplit("/", 1)[-1] in leaves
         and not re.search(r"password|secret|token|api.?key|endpoint|base.?url", path, re.I)
@@ -61,13 +66,17 @@ def judge_identity(judge_runtime: dict) -> dict:
     def value(key):
         return _judge_env(judge_runtime, key, "MEMORY_BENCH_JUDGE_" + key.upper())[1]
 
+    model_env, model = _judge_env(judge_runtime, "model", "MEMORY_BENCH_JUDGE_MODEL")
+    key_env, key = _judge_env(judge_runtime, "api_key", "MEMORY_BENCH_JUDGE_API_KEY")
+    if model_env == key_env or model == key or re.search("KEY|TOKEN|SECRET|PASSWORD", model_env, re.I):
+        model = None
     endpoint = value("base_url")
     provider = str(judge_runtime.get("api_format") or "openai").strip().lower()
     settings = dict(endpoint_sha256=sha256_json(endpoint), temperature=0,
                     max_tokens=int(judge_runtime.get("max_tokens")
                                    or os.environ.get("MEMORY_BENCH_JUDGE_MAX_TOKENS", "256")))
     hosted = urlsplit(endpoint).scheme == "https" and urlsplit(endpoint).hostname == "api.deepseek.com"
-    return _identity(provider, value("model"), None,
+    return _identity(provider, model, None,
                      settings if endpoint and value("api_key") else None, hosted, "judge_runtime")
 
 

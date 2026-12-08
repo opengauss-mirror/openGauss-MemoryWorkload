@@ -331,11 +331,27 @@ def build_deployment_context(
         "optimization_target": experiment.optimization_target,
         "controls_status": "unverified",
     }
+    if group.memory_template.environment.get("OGMEM_STATE_MODE") == "fresh-instance-v1":
+        mounts = {m.target: m.resolve_source(group.source_root) for m in group.memory_template.config_mounts}
+        scripts = {}
+        for key in ("reset_before_run", "state_probe"):
+            action = getattr(prep, key)
+            if (action.target != "memory" or not action.enabled or len(action.command) != 2
+                    or action.command[0] != "python3" or action.command[1] not in mounts):
+                raise ValueError("unverified_state_script")
+            path = mounts[action.command[1]]
+            digest = hash_dataset(path)
+            if state.source_hashes.get(str(path)) != digest:
+                raise ValueError("state_script_changed")
+            scripts[key] = digest
+        protocol["state"]["preparation_sha256"] = sha256_json([protocol["state"]["preparation_sha256"], scripts])
     if docker is not None and experiment.model_controls:
-        from .model_identity import identity_from_verify
+        from .model_identity import identity_from_verify, valid_selectors
 
         observed = {}
         for role, control in experiment.model_controls.items():
+            if not valid_selectors(control, role):
+                raise ValueError("model_selector_mismatch")
             names = combination.agent_services() if control.service == "agent" else ["memory"]
             identities = []
             for name in names:
@@ -346,6 +362,12 @@ def build_deployment_context(
                     if result.get("version") != check.expected_version:
                         raise ValueError("verify_version_changed")
                     observed[name] = result.get("effective_parameters", {})
+                if role == "memory_embedding" and "BENCH_TEI_CONTAINER" in services[name].environment:
+                    emb = observed[name].get("embedding", {})
+                    proof = docker.tei_identity(services[name].environment["BENCH_TEI_CONTAINER"],
+                                                emb["settings"]["endpoint"])
+                    emb["revision"] = proof["weights"]
+                    emb["settings"]["runtime"] = proof
                 identities.append(identity_from_verify(observed[name], control))
             if any(identity != identities[0] for identity in identities):
                 raise ValueError("replica_model_mismatch")
@@ -809,6 +831,6 @@ def preflight_controls(config):
                 svc = services.get(combo.agent_services()[0] if agent else "memory")
                 if (not control or control.service != ("agent" if agent else "memory")
                         or not svc or not svc.verify or not svc.verify.command
-                        or control.config not in svc.config_files or not valid_selectors(control)):
+                        or control.config not in svc.config_files or not valid_selectors(control, role)):
                     gaps.add("selector/" + role)
     return sorted(gaps)

@@ -607,7 +607,8 @@ def _steps(inputs, record):
         )
     if inputs.files["records/step_attempts.json"]:
         by_step = {row["step_id"]: row for row in results}
-        if any(
+        finished = {row["step_id"] for row in final_results if row["status"] in ("passed", "failed")}
+        if attempts.keys() != finished or any(
             row["status"] in ("passed", "failed")
             and (
                 row["step_id"] not in by_step
@@ -786,9 +787,23 @@ def build_snapshot(run_dir: Path) -> dict:
     phases = profiling.get("phases", []) if isinstance(profiling, dict) else []
     if not isinstance(phases, list):
         phases = []
+    version = _label(record.get("benchmark_version"))
+    # LoCoMo has no upstream release tag. Preserve that fact in the raw record,
+    # and identify the frozen implementation by its recorded, namespaced skill version.
+    if (record.get("benchmark_version") is None and benchmark == "locomo" and protocol
+            and protocol["benchmark_implementation_sha256"]
+            and any("source" in m for m in protocol["models"].values())):
+        selection = record.get("version_selection", {}).get("benchmark")
+        targets = selection.get("targets") if isinstance(selection, dict) else None
+        skill = _label(record.get("benchmark_skill_version"))
+        if (skill and isinstance(targets, list) and len(targets) == 1 and isinstance(targets[0], dict)
+                and targets[0].get("scope") == "benchmark_tooling" and not targets[0].get("selected_version")
+                and isinstance(targets[0].get("resolved_default"), dict)
+                and targets[0]["resolved_default"].get("status") == "no_official_release_tag_found"):
+            version = _label("skill-" + skill)
     work = dict(
         benchmark_id=_identifier(record.get("benchmark_id")),
-        benchmark_version=_label(record.get("benchmark_version")),
+        benchmark_version=version,
         dataset_sha256=context["dataset_sha256"] if context else None,
         hardware_profile=hardware["profile"],
         model_mode=context["model_mode"] if context else None,
@@ -962,6 +977,9 @@ def control_gaps(snapshot):
         gaps.append("resources_unverified")
     if not snapshot["execution"]["state_verified"] or not protocol["state"]["expected_digest"]:
         gaps.append("state_unverified")
+    if (protocol["measurement"]["source_policy"] == "step_timing"
+            and not snapshot["created_from"]["files"].get("records/step_attempts.json")):
+        gaps.append("missing_step_attempts")
     if snapshot["performance"]["source"] != protocol["measurement"]["source_policy"]:
         gaps.append("timing_source_mismatch")
     if not all(snapshot["hardware"]["facts"].values()):

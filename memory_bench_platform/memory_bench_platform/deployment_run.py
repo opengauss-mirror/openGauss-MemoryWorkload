@@ -391,6 +391,11 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                                 state.restart_counts[cid] = int(inspect.get("RestartCount", 0))
                                 state.start_times[cid] = inspect.get("State", {}).get("StartedAt", "")
                                 store.write_atomic(state)
+                            if "BENCH_TEI_CONTAINER" in memory.environment:
+                                actual = docker.tei_identity(memory.environment["BENCH_TEI_CONTAINER"],
+                                                             os.environ["EMBEDDING_BASE_URL"])
+                                if actual["weights"] != context["protocol"]["models"]["memory_embedding"]["revision"]:
+                                    raise ValueError("embedding_changed")
                             if config.experiment.state_policy != "carry_over":
                                 post = probe_run_state(group, combo, docker=docker,
                                                        containers=state.containers[group.project_key])

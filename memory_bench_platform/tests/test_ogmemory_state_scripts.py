@@ -86,3 +86,12 @@ def test_fresh_rounds_replace_only_owned_project(tmp_path, monkeypatch):
     path.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match="disposable"):
         experiment.run_experiment(path, None, tmp_path, docker)
+
+
+@pytest.mark.parametrize("override", [dict(hostaddr="127.0.0.1"), dict(port="5433"), dict(user="other"),
+                                      dict(options="-c search_path=other"), dict(service="external")])
+def test_dsn_override_is_never_owned(scripts, override):
+    probe, _ = scripts
+    dsn = dict(host="vector", port="5432", user="gaussdb", dbname="postgres", password="private")
+    assert probe.owned_dsn(dsn)
+    assert not probe.owned_dsn(dsn | override)

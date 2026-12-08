@@ -1048,6 +1048,7 @@ def _options(group_a, group_b, options):
     values = deepcopy(policy)
     overrides = {
         **options._fields(),
+        "allow_unrevisioned_models": options.allow_unrevisioned_models,
         "required_metrics": options.required_metrics,
         "primary_metrics": options.primary_metrics,
     }

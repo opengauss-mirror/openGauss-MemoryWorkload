@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import socket
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -13,6 +14,11 @@ def unsettled(path):
     if ".outbox-done" in path.parts:
         return json.loads(path.read_text()).get("status") != "DONE"
     return any("outbox" in part for part in path.parts)
+
+
+def owned_dsn(dsn):
+    expected = dict(host="vector", port="5432", user="gaussdb", dbname="postgres")
+    return {k: v for k, v in dsn.items() if k != "password"} == expected
 
 
 def observe():
@@ -28,7 +34,7 @@ def observe():
     vector = config["vector_db"]
     dsn = parse_dsn(vector["connection_string"])
     if (vector["type"] != "opengauss" or vector["table_name"] != "vector_index"
-            or dsn["host"] != "vector" or dsn["dbname"] != "postgres"
+            or not owned_dsn(dsn) or any(k in os.environ for k in ("PGHOSTADDR", "PGSERVICE", "PGOPTIONS"))
             or agfs["cachefs"]["enabled"] is not False or local["enabled"] is not True
             or local["config"]["local_dir"] != "/data/agfs" or local["path"] != "/local"
             or config["agfs"]["mount_prefix"] != "/local/plugin"
@@ -40,7 +46,13 @@ def observe():
     if health["status"] != "ok" or health["agfs"] is not True or health["storage_backend"] != "agfs":
         raise ValueError("not_ready")
     with psycopg2.connect(vector["connection_string"], connect_timeout=5) as db:
+        with socket.fromfd(db.fileno(), socket.AF_INET, socket.SOCK_STREAM) as connection:
+            if connection.getpeername() != (socket.gethostbyname("vector"), 5432):
+                raise ValueError("unexpected_database")
         with db.cursor() as cur:
+            cur.execute("SELECT current_schema, current_user, current_database()")
+            if cur.fetchone() != ("gaussdb", "gaussdb", "postgres"):
+                raise ValueError("unexpected_schema")
             cur.execute("SELECT count(*), count(DISTINCT account_id) FROM gaussdb.vector_index")
             rows, scopes = cur.fetchone()
             cur.execute("SELECT count(*) FROM gaussdb.model_usage_events")

@@ -50,6 +50,8 @@ def test_effective_controls_through_snapshot(tmp_path, monkeypatch):
     raw["experiment"] = dict(state_policy="reset_each_run", comparison_policy=policy,
                              model_controls={role: dict(CONTROL.model_dump(), service=(
                                  "agent" if role == "agent_llm" else "memory")) for role in ROLES})
+    raw["experiment"]["model_controls"]["memory_embedding"] = {
+        k: v.replace("/llm/", "/embedding/") for k, v in CONTROL.model_dump().items()}
     path.write_text(yaml.safe_dump(raw))
     gaps = preflight_controls(load_deployment(path))
     assert {"hardware_profile", "reset_before_run", "state_probe", "resources/memory"} <= set(gaps)
@@ -67,7 +69,7 @@ def test_effective_controls_through_snapshot(tmp_path, monkeypatch):
     group = resolve_groups(config)[0]
     combo = group.combinations[0]
     evidence = dict(provider="openai", model="model-v1", revision="r1", settings={"temperature": 0})
-    monkeypatch.setattr(docker, "exec_json", lambda *a: dict(version="1", effective_parameters={"llm": evidence}))
+    monkeypatch.setattr(docker, "exec_json", lambda *a: dict(version="1", effective_parameters={"llm": evidence, "embedding": dict(evidence, model="bge")}))
     for k, v in dict(BASE_URL="https://api.deepseek.com", MODEL="deepseek-flash", API_KEY="never-export").items():
         monkeypatch.setenv("MEMORY_BENCH_JUDGE_" + k, v)
     context = build_deployment_context(state, config, group, combo, docker=docker,
@@ -84,9 +86,21 @@ def test_effective_controls_through_snapshot(tmp_path, monkeypatch):
     protocol = native_protocol(context, cases=cases, run_contract=contract, declared_policy=policy)
     put(run, "records/deployment_context.json", context)
     finalize_deployment_context(run, execution_protocol=protocol)
+    assert not _controlled(build_snapshot(run), policy)
+    put(run, "records/step_attempts.json", json.loads((run/"records/step_results.json").read_text()))
     snapshot = build_snapshot(run)
     assert control_gaps(snapshot) == []
     assert _controlled(snapshot, policy)
+    record = json.loads((run/"run.json").read_text())
+    record.update(benchmark_version=None, benchmark_skill_version="0.1.0")
+    put(run, "run.json", record)
+    assert not _controlled(build_snapshot(run), policy)
+    record["version_selection"] = {"benchmark": {"targets": [
+        {"scope": "benchmark_tooling", "resolved_default": {"status": "no_official_release_tag_found"}}]}}
+    put(run, "run.json", record)
+    untagged = build_snapshot(run)
+    assert untagged["fingerprint"]["workload"]["benchmark_version"] == "skill-0.1.0"
+    assert _controlled(untagged, policy)
     assert not _controlled(snapshot, None)
     assert "never-export" not in json.dumps(snapshot)
     from memory_bench_platform.flywheel.baseline import _key

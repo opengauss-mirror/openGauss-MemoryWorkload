@@ -51,6 +51,28 @@ class DockerClient:
     def inspect(self, container: str) -> dict:
         return json.loads(self._run(["docker", "inspect", container]))[0]
 
+    def tei_identity(self, container, endpoint):
+        """Bind the external TEI listener to the actual model file used by this image."""
+        from urllib.parse import urlsplit
+
+        info = self.inspect(container)
+        url = urlsplit(endpoint)
+        cmd = info["Config"]["Cmd"]
+        path = cmd[cmd.index("--model-id") + 1]
+        port = cmd[cmd.index("--port") + 1]
+        bindings = info["NetworkSettings"]["Ports"][port + "/tcp"]
+        limits = info["HostConfig"]
+        if (path != "/opt/models/bge-m3" or info["State"]["Health"]["Status"] != "healthy"
+                or not limits["NanoCpus"] or not limits["Memory"]
+                or not any(b["HostIp"] == url.hostname and int(b["HostPort"]) == url.port
+                           for b in bindings)):
+            raise ValueError("unverified_embedding_endpoint")
+        weights = self._run(["docker", "exec", info["Id"], "sha256sum",
+                             path + "/pytorch_model.bin"]).split()[0]
+        if not re.fullmatch("[a-f0-9]{64}", weights):
+            raise ValueError("unverified_embedding_weights")
+        return dict(weights=weights, image=info["Image"], cpus=limits["NanoCpus"], memory=limits["Memory"])
+
     def exec_json(self, container: str, command: list[str], input_data: object | None = None,
                   *, timeout_seconds: int = 300) -> dict:
         raw = self._run(["docker", "exec", "-i", container, *command],

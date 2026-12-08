@@ -43,3 +43,19 @@ def test_policy_round_trip_and_default_omission():
         assert _unpack_options(_pack_options(opt)) == opt
     with pytest.raises(ValueError):
         CompareOptions(allow_unrevisioned_models=1)
+
+
+def test_explicit_d1_denial_overrides_true():
+    from types import SimpleNamespace
+    from memory_bench_platform.flywheel.compare import _options
+    group = SimpleNamespace(comparison_policy=CompareOptions(
+        primary_metrics=("recall.p95_ms",), allow_unrevisioned_models=True).policy())
+    assert not _options(group, group, CompareOptions(allow_unrevisioned_models=False)).allow_unrevisioned_models
+
+
+def test_judge_env_cannot_publish_credential(monkeypatch):
+    monkeypatch.setenv("DEMO_API_KEY","never-export")
+    monkeypatch.setenv("DEMO_MODEL","never-export")
+    for name in ["DEMO_API_KEY","DEMO_MODEL"]:
+        result = judge_identity({"env":{"model":name,"api_key":"DEMO_API_KEY"}})
+        assert "never-export" not in json.dumps(result)
