@@ -397,7 +397,7 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                                 store.write_atomic(state)
                             if "BENCH_TEI_CONTAINER" in memory.environment:
                                 actual = docker.tei_identity(memory.environment["BENCH_TEI_CONTAINER"],
-                                                             os.environ["EMBEDDING_BASE_URL"])
+                                                             os.environ["EMBEDDING_BASE_URL"], require_limits=False)
                                 tei_runtime["after"] = actual
                                 if actual != tei_runtime.get("before"):
                                     evidence.update(failure_kind="system_failure", reason="embedding_runtime_changed")

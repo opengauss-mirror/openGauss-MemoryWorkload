@@ -168,14 +168,24 @@ def run_experiment(config_path: Path, profiling_path: Path | None, cwd: Path, do
                     if disposable and repeat > 1:
                         directory = archive / f"round-{owned_round}"
                         directory.mkdir(mode=0o700)
+                    failures = []
                     for group, services in deployed.containers.items():
                         for service, cid in services.items():
+                            try:
+                                contents = docker.container_logs(cid)
+                            except Exception as exc:
+                                failures.append(dict(group=group, service=service, error_type=type(exc).__name__))
+                                continue
                             log = directory / f"{group}-{service}.log"
                             with os.fdopen(os.open(log, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "w") as stream:
-                                stream.write(docker.container_logs(cid))
+                                stream.write(contents)
                 finally:
                     log_store.release_lock(config.name)
-                record("logs", "completed", **details)
+                if failures:
+                    record("logs", "unavailable", error_type=failures[0]["error_type"],
+                           failed_services=failures, **details)
+                else:
+                    record("logs", "completed", **details)
             except Exception as exc:
                 record("logs", "unavailable", error_type=type(exc).__name__, **details)
 

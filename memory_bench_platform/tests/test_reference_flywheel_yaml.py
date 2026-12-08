@@ -64,7 +64,8 @@ def test_misplaced_preparation_and_missing_limits(reference):
         load_deployment(reference)
 
 
-@pytest.mark.parametrize("scenario", ["normal", "empty", "weights", "image", "cpus", "memory", "repeat"])
+@pytest.mark.parametrize("scenario", ["normal", "empty", "weights", "model_config", "image", "cpus", "memory",
+                                      "no_memory", "no_cpus", "container_id", "started_at", "repeat", "log_error"])
 def test_owned_reference_lifecycle(reference, tmp_path, monkeypatch, scenario):
     empty = scenario == "empty"
     from test_deployment_lifecycle import RecordingDocker
@@ -73,16 +74,27 @@ def test_owned_reference_lifecycle(reference, tmp_path, monkeypatch, scenario):
 
     events = []
     contexts = []
-    proof = dict(weights="a"*64, image="sha256:"+"b"*64, cpus=1000000000, memory=1024**3)
+    proof = dict(weights="a"*64, model_config="d"*64, image="sha256:"+"b"*64, cpus=1000000000,
+                 memory=1024**3, container_id="e"*64, started_at="2026-12-08T04:02:45Z")
+    failed_logs = []
 
     class Docker(RecordingDocker):
-        def tei_identity(self, container, endpoint):
+        def tei_identity(self, container, endpoint, *, require_limits=True):
+            if scenario == "normal":
+                number = events.count("up")
+                return proof | dict(container_id=str(number)*64, started_at=f"2026-12-08T04:02:0{number}Z")
+            if scenario in ("no_memory", "no_cpus") and "run" in events:
+                assert not require_limits
+                return proof | {scenario.removeprefix("no_"): 0}
             if scenario in proof and "run" in events:
                 return proof | {scenario: 2 * 1024**3 if scenario in ("cpus", "memory") else "c"*64}
             return proof.copy()
 
         def container_logs(self, cid):
             events.append("logs")
+            if scenario == "log_error" and not failed_logs:
+                failed_logs.append(cid)
+                raise TimeoutError
             return f"round {events.count('up')}"
 
         def info(self):
@@ -126,7 +138,7 @@ def test_owned_reference_lifecycle(reference, tmp_path, monkeypatch, scenario):
                 experiment.run_experiment(reference, None, tmp_path, Docker())
             assert "run" not in events
             return
-        if scenario in proof:
+        if scenario in proof or scenario in ("no_memory", "no_cpus"):
             result = experiment.run_experiment(reference, None, tmp_path, Docker())
             assert result.status == "failed"
             row, = json.loads((result.suite_dir / "suite_summary.json").read_text())["combinations"]
@@ -134,15 +146,27 @@ def test_owned_reference_lifecycle(reference, tmp_path, monkeypatch, scenario):
             assert row["failure_kind"] == "system_failure"
             assert not row["experiment_evidence"]["state_verified"]
             assert row["tei_runtime"]["before"] == proof
-            assert row["tei_runtime"]["after"][scenario] != proof[scenario]
+            field = scenario.removeprefix("no_")
+            assert row["tei_runtime"]["after"][field] != proof[field]
+            if scenario.startswith("no_"):
+                assert row["tei_runtime"]["after"][field] == 0
             return
-        if scenario == "repeat":
+        if scenario in ("repeat", "log_error"):
             result = experiment.run_experiment(reference, None, tmp_path, Docker(), repeat=2)
-            assert result.status == "failed"
+            assert result.status == ("failed" if scenario == "repeat" else "completed")
             assert [e for e in events if e in ("up", "logs", "down")] == ["up", "logs", "logs", "logs", "down"] * 2
             for number in (1, 2):
                 logs = list((result.archive_dir / f"round-{number}").glob("*.log"))
-                assert len(logs) == 3
+                if scenario == "log_error" and number == 1:
+                    steps = json.loads((result.archive_dir / "experiment.json").read_text())["steps"]
+                    step, = [s for s in steps if s["step"] == "logs" and s["round"] == number]
+                    failure, = step["failed_services"]
+                    assert step["state"] == "unavailable" and failure["error_type"] == "TimeoutError"
+                    assert failed_logs[0].endswith("_" + failure["service"])
+                    assert not (result.archive_dir / "round-1" / f"{failure['group']}-{failure['service']}.log").exists()
+                    assert len(logs) == 2
+                else:
+                    assert len(logs) == 3
                 assert all(p.read_text() == f"round {number}" and p.stat().st_mode & 0o777 == 0o600 for p in logs)
             return
         for budget in ("128000", "64000"):
@@ -171,11 +195,14 @@ def test_tei_revision_comes_from_served_weights():
     root = "/opt/models/bge-m3/"
     mapped = "model.safetensors"
     files = {"model.safetensors": "d"*64, "pytorch_model.bin": "e"*64,
+             "tokenizer.json": "a"*64, "config.json": "b"*64, "tokenizer_config.json": "c"*64,
+             "1_Pooling/config.json": "d"*64,
              "onnx/model.onnx": "a"*64, "onnx/model.onnx_data": "b"*64,
              "onnx/Constant_7_attr__value": "c"*64}
 
     inode = "123"
     extra = ""
+    changed = None
 
     def run(args):
         if args[3] == "sha256sum":
@@ -185,14 +212,34 @@ def test_tei_revision_comes_from_served_weights():
         if args[3] == "readlink":
             return "/usr/local/bin/text-embeddings-router\n"
         if args[3] == "stat":
-            return f"{inode} 1700000000\n" * len(args[6:])
+            return "".join(f"{inode} {1800000000 if name == changed else 1700000000}\n" for name in args[6:])
         if args[3] == "find":
-            return "".join("f " + root + name + "\0" for name in files) + extra
+            return ("d " + root.rstrip("/") + "\0d " + root + "onnx\0d " + root + "1_Pooling\0"
+                    + "".join("f " + root + name + "\0" for name in files) + extra)
         raise AssertionError(args)
 
     docker._run = run
-    assert docker.tei_identity("bge", endpoint)["weights"] == "d"*64
+    proof = docker.tei_identity("bge", endpoint)
+    assert proof["weights"] == "d"*64
+    assert proof["container_id"] == info["Id"] and proof["started_at"] == info["State"]["StartedAt"]
+    for limit, field in (("Memory", "memory"), ("NanoCpus", "cpus")):
+        info["HostConfig"][limit] = 0
+        with pytest.raises(ValueError, match="unverified_embedding_endpoint"):
+            docker.tei_identity("bge", endpoint)
+        assert docker.tei_identity("bge", endpoint, require_limits=False)[field] == 0
+        info["HostConfig"][limit] = proof[field]
+    for mapped in ("model.safetensors", "onnx/model.onnx_data"):
+        for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "1_Pooling/config.json"):
+            before = docker.tei_identity("bge", endpoint)
+            files[name] = "e"*64 if files[name] != "e"*64 else "f"*64
+            after = docker.tei_identity("bge", endpoint)
+            assert before["weights"] == after["weights"] and before["model_config"] != after["model_config"]
     mapped = "onnx/model.onnx_data"
+    # A preferred root graph may have been removed before the first observation.
+    for changed in (root.rstrip("/"), root + "onnx", root + "tokenizer.json"):
+        with pytest.raises(ValueError, match="unverified_embedding_weights"):
+            docker.tei_identity("bge", endpoint)
+    changed = None
     initial = docker.tei_identity("bge", endpoint)["weights"]
     for name in ("onnx/model.onnx", "onnx/model.onnx_data", "onnx/Constant_7_attr__value"):
         files[name] = "f"*64

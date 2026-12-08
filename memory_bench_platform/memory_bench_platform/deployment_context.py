@@ -370,7 +370,8 @@ def build_deployment_context(
                     if tei_runtime is not None:
                         tei_runtime["before"] = proof.copy()
                     emb["revision"] = proof["weights"]
-                    emb["settings"]["runtime"] = proof
+                    emb["settings"]["runtime"] = {k: v for k, v in proof.items()
+                                                  if k not in ("container_id", "started_at")}
                 identities.append(identity_from_verify(observed[name], control))
             if any(identity != identities[0] for identity in identities):
                 raise ValueError("replica_model_mismatch")

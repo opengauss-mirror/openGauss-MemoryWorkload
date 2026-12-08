@@ -52,7 +52,7 @@ class DockerClient:
     def inspect(self, container: str) -> dict:
         return json.loads(self._run(["docker", "inspect", container]))[0]
 
-    def tei_identity(self, container, endpoint):
+    def tei_identity(self, container, endpoint, *, require_limits=True):
         """Bind the external TEI listener to the actual model file used by this image."""
         from urllib.parse import urlsplit
 
@@ -64,15 +64,17 @@ class DockerClient:
         bindings = info["NetworkSettings"]["Ports"][port + "/tcp"]
         limits = info["HostConfig"]
         if (path != "/opt/models/bge-m3" or info["State"]["Health"]["Status"] != "healthy"
-                or not limits["NanoCpus"] or not limits["Memory"]
+                or (require_limits and (not limits["NanoCpus"] or not limits["Memory"]))
                 or not any(b["HostIp"] == url.hostname and int(b["HostPort"]) == url.port
                            for b in bindings)):
             raise ValueError("unverified_embedding_endpoint")
-        weights = self._tei_weights(info, path)
-        return dict(weights=weights, image=info["Image"], cpus=limits["NanoCpus"], memory=limits["Memory"])
+        weights, model_config = self._tei_model_digests(info, path)
+        return dict(weights=weights, model_config=model_config, image=info["Image"],
+                    cpus=limits["NanoCpus"], memory=limits["Memory"],
+                    container_id=info["Id"], started_at=info["State"]["StartedAt"])
 
-    def _tei_weights(self, info, path):
-        """Trust only files mapped by the running router, never a fallback by filename."""
+    def _tei_model_digests(self, info, path):
+        """Bind the mapped weights and model inputs to the router's startup layout."""
         cmd = ["docker", "exec", info["Id"]]
         if Path(self._run([*cmd, "readlink", "/proc/1/exe"]).strip()).name != "text-embeddings-router":
             raise ValueError("unverified_embedding_weights")
@@ -82,38 +84,44 @@ class DockerClient:
         if len(mapped) != 1:
             raise ValueError("unverified_embedding_weights")
         source, inode = mapped.pop()
-        if source == path + "/model.safetensors":
-            files = [source]
-        elif source == path + "/onnx/model.onnx_data":
-            # ORT prefers a root graph. Only accept the unambiguous, self-contained
-            # reference bundle, including its external tensors and constants.
-            entries = self._run([*cmd, "find", path, "-maxdepth", "2", "-printf", r"%y %p\0"])
-            files = []
-            for entry in entries.split("\0"):
-                name = entry[2:]
-                if name == path + "/model.onnx":
-                    raise ValueError("unverified_embedding_weights")
-                if name.startswith(path + "/onnx/"):
-                    if not entry.startswith("f "):
-                        raise ValueError("unverified_embedding_weights")
-                    files.append(name)
-            files.sort()
-            if path + "/onnx/model.onnx" not in files or source not in files:
-                raise ValueError("unverified_embedding_weights")
-        else:
+        onnx = source == path + "/onnx/model.onnx_data"
+        if not onnx and source != path + "/model.safetensors":
             raise ValueError("unverified_embedding_weights")
-        started = datetime.fromisoformat(info["State"]["StartedAt"]).timestamp()
-        stats = self._run([*cmd, "stat", "-c", "%i %Z", *files]).splitlines()
-        if (len(stats) != len(files) or stats[files.index(source)].split()[0] != inode
-                or any(int(row.split()[1]) >= int(started) for row in stats)):
+        entries = self._run([*cmd, "find", path, "-maxdepth", "2", "-printf", r"%y %p\0"])
+        file_types = {entry[2:]: entry[0] for entry in entries.split("\0") if entry}
+        configs = {path + "/config.json", path + "/tokenizer.json"}
+        for name in file_types:
+            relative = name.removeprefix(path + "/")
+            if (relative in {"tokenizer_config.json", "config_sentence_transformers.json", "1_Pooling/config.json"}
+                    or re.fullmatch(r"sentence_[^/]+_config\.json", relative)):
+                configs.add(name)
+        directories = [path]
+        if path + "/1_Pooling" in file_types:
+            directories.append(path + "/1_Pooling")
+        weights = [source]
+        if onnx:
+            directories.append(path + "/onnx")
+            weights = sorted(name for name in file_types if name.startswith(path + "/onnx/"))
+            if (path + "/model.onnx" in file_types or path + "/onnx/model.onnx" not in weights
+                    or source not in weights):
+                raise ValueError("unverified_embedding_weights")
+        files = weights + sorted(configs)
+        if (any(file_types.get(name) != "f" for name in files)
+                or any(file_types.get(name) != "d" for name in directories)):
             raise ValueError("unverified_embedding_weights")
         hashes = self._run([*cmd, "sha256sum", *files]).splitlines()
         if len(hashes) != len(files) or any(not re.fullmatch("[a-f0-9]{64}  " + re.escape(f), row)
                                            for f, row in zip(files, hashes)):
             raise ValueError("unverified_embedding_weights")
-        if len(files) == 1:
-            return hashes[0][:64]
-        return hashlib.sha256("\n".join(hashes).encode()).hexdigest()
+        # Directory ctimes also cover removed startup inputs, including a preferred root graph.
+        started = datetime.fromisoformat(info["State"]["StartedAt"]).timestamp()
+        stats = self._run([*cmd, "stat", "-c", "%i %Z", *files, *directories]).splitlines()
+        if (len(stats) != len(files) + len(directories) or stats[files.index(source)].split()[0] != inode
+                or any(int(row.split()[1]) >= int(started) for row in stats)):
+            raise ValueError("unverified_embedding_weights")
+        weights_digest = (hashes[0][:64] if not onnx else
+                          hashlib.sha256("\n".join(hashes[:len(weights)]).encode()).hexdigest())
+        return weights_digest, hashlib.sha256("\n".join(hashes[len(weights):]).encode()).hexdigest()
 
     def exec_json(self, container: str, command: list[str], input_data: object | None = None,
                   *, timeout_seconds: int = 300) -> dict:
