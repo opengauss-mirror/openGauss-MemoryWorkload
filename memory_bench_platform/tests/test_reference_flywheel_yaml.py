@@ -1,3 +1,4 @@
+import base64
 import json
 import shutil
 from pathlib import Path
@@ -229,13 +230,17 @@ def tei():
              "onnx/Constant_7_attr__value": "c"*64}
 
     state = SimpleNamespace(docker=docker, info=info, endpoint=endpoint, root=root, times={}, files=files,
-                            mapped="model.safetensors", inode="123", extra="")
+                            mapped="model.safetensors", inode="123", extra="",
+                            cmdline=["text-embeddings-router", *info["Config"]["Cmd"]], environ=[])
 
     def run(args):
         if args[3] == "sha256sum":
             return "".join(f"{files[name.removeprefix(root)]}  {name}\n" for name in args[4:])
         if args[3] == "cat":
             return f"1000-2000 r--p 00000000 00:01 123 {root}{state.mapped}\n" if state.mapped else ""
+        if args[3] == "base64":
+            values = state.cmdline if args[4] == "/proc/1/cmdline" else state.environ
+            return base64.b64encode("".join(value + "\0" for value in values).encode()).decode()
         if args[3] == "readlink":
             return "/usr/local/bin/text-embeddings-router\n"
         if args[3] == "stat":
@@ -320,11 +325,13 @@ def test_tei_ctime_retains_nanoseconds(tei):
 
 
 def test_tei_prompt_fingerprint_uses_effective_value_and_hides_text(tei):
+    config = json.dumps(tei.info["Config"])
+
     def identity(args=(), env=()):
-        config = tei.info["Config"]
-        config["Cmd"] = config["Cmd"][:4] + list(args)
-        config["Env"] = list(env)
+        tei.cmdline = tei.cmdline[:5] + list(args)
+        tei.environ = list(env)
         result = tei.docker.tei_identity("bge", tei.endpoint)
+        assert json.dumps(tei.info["Config"]) == config
         assert "private prompt" not in json.dumps(result)
         return result
 
@@ -337,3 +344,35 @@ def test_tei_prompt_fingerprint_uses_effective_value_and_hides_text(tei):
     named = identity(["--default-prompt-name=query"])
     assert named != default and named == identity(env=["DEFAULT_PROMPT_NAME=query"])
     assert named != identity(["--default-prompt", "query"])
+    assert identity(env=["DEFAULT_PROMPT=private prompt\r\n"]) != identity(
+        env=["DEFAULT_PROMPT=private prompt\n"])
+
+
+def test_tei_prompt_fingerprint_ignores_docker_launch_values(tei):
+    tei.info["Config"]["Entrypoint"] = ["/start.sh", "--default-prompt=launcher"]
+    tei.info["Config"]["Cmd"] += ["--default-prompt=launch argument"]
+    tei.info["Config"]["Env"] = ["DEFAULT_PROMPT=launch environment"]
+    default = tei.docker.tei_identity("bge", tei.endpoint)
+    assert "default_prompt_sha256" not in default
+    tei.environ = ["DEFAULT_PROMPT=router environment"]
+    assert tei.docker.tei_identity("bge", tei.endpoint) != default
+    tei.environ.append("DEFAULT_PROMPT_NAME=query")
+    with pytest.raises(ValueError, match="unverified_embedding_prompt"):
+        tei.docker.tei_identity("bge", tei.endpoint)
+
+
+@pytest.mark.parametrize("procfile", ["/proc/1/cmdline", "/proc/1/environ"])
+@pytest.mark.parametrize("failure", ["unreadable", "truncated"])
+def test_tei_prompt_fingerprint_requires_process_evidence(tei, procfile, failure):
+    run = tei.docker._run
+
+    def unavailable(args):
+        if args[3:] == ["base64", procfile]:
+            if failure == "unreadable":
+                raise RuntimeError("could not read process evidence")
+            return base64.b64encode(b"incomplete").decode()
+        return run(args)
+
+    tei.docker._run = unavailable
+    with pytest.raises(ValueError, match="unverified_embedding_prompt"):
+        tei.docker.tei_identity("bge", tei.endpoint)

@@ -1,6 +1,7 @@
 """Small injectable Docker CLI boundary for deployment operations."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -12,14 +13,13 @@ from pathlib import Path
 from typing import Callable
 
 
-def _tei_prompt_digest(config):
+def _tei_prompt_digest(args, env):
     # TEI accepts either a literal prefix or a named prompt. CLI overrides env.
     values = {}
-    for item in config.get("Env") or []:
+    for item in env:
         key, _, value = item.partition("=")
         if key in ("DEFAULT_PROMPT", "DEFAULT_PROMPT_NAME"):
             values[key] = value
-    args = (config.get("Entrypoint") or []) + config["Cmd"]
     for i, arg in enumerate(args):
         flag, sep, value = arg.partition("=")
         if flag in ("--default-prompt", "--default-prompt-name"):
@@ -87,11 +87,22 @@ class DockerClient:
                 or not any(b["HostIp"] == url.hostname and int(b["HostPort"]) == url.port
                            for b in bindings)):
             raise ValueError("unverified_embedding_endpoint")
-        prompt = _tei_prompt_digest(info["Config"])
         try:
             weights, model_config = self._tei_model_digests(info, path)
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
             raise ValueError("unverified_embedding_weights") from exc
+        # Entrypoint scripts can change the router's arguments and environment.
+        try:
+            # Encode before crossing the text-mode CLI boundary to preserve CR/LF.
+            cmdline = base64.b64decode(self._run(
+                ["docker", "exec", info["Id"], "base64", "/proc/1/cmdline"])).decode()
+            environ = base64.b64decode(self._run(
+                ["docker", "exec", info["Id"], "base64", "/proc/1/environ"])).decode()
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            raise ValueError("unverified_embedding_prompt") from exc
+        if not cmdline.endswith("\0") or (environ and not environ.endswith("\0")):
+            raise ValueError("unverified_embedding_prompt")
+        prompt = _tei_prompt_digest(cmdline.split("\0")[:-1], environ.split("\0")[:-1])
         proof = dict(weights=weights, model_config=model_config, image=info["Image"],
                      cpus=limits["NanoCpus"], memory=limits["Memory"],
                      container_id=info["Id"], started_at=info["State"]["StartedAt"])
