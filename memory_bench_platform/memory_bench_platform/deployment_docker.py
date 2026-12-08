@@ -7,8 +7,27 @@ import re
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Callable
+
+
+def _tei_prompt_digest(config):
+    # TEI accepts either a literal prefix or a named prompt. CLI overrides env.
+    values = {}
+    for item in config.get("Env") or []:
+        key, _, value = item.partition("=")
+        if key in ("DEFAULT_PROMPT", "DEFAULT_PROMPT_NAME"):
+            values[key] = value
+    args = (config.get("Entrypoint") or []) + config["Cmd"]
+    for i, arg in enumerate(args):
+        flag, sep, value = arg.partition("=")
+        if flag in ("--default-prompt", "--default-prompt-name"):
+            values[flag[2:].replace("-", "_").upper()] = value if sep else args[i + 1]
+    if len(values) > 1:
+        raise ValueError("unverified_embedding_prompt")
+    if values:
+        return hashlib.sha256(json.dumps(values).encode()).hexdigest()
 
 
 class DockerClient:
@@ -68,10 +87,17 @@ class DockerClient:
                 or not any(b["HostIp"] == url.hostname and int(b["HostPort"]) == url.port
                            for b in bindings)):
             raise ValueError("unverified_embedding_endpoint")
-        weights, model_config = self._tei_model_digests(info, path)
-        return dict(weights=weights, model_config=model_config, image=info["Image"],
-                    cpus=limits["NanoCpus"], memory=limits["Memory"],
-                    container_id=info["Id"], started_at=info["State"]["StartedAt"])
+        prompt = _tei_prompt_digest(info["Config"])
+        try:
+            weights, model_config = self._tei_model_digests(info, path)
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            raise ValueError("unverified_embedding_weights") from exc
+        proof = dict(weights=weights, model_config=model_config, image=info["Image"],
+                     cpus=limits["NanoCpus"], memory=limits["Memory"],
+                     container_id=info["Id"], started_at=info["State"]["StartedAt"])
+        if prompt:
+            proof["default_prompt_sha256"] = prompt
+        return proof
 
     def _tei_model_digests(self, info, path):
         """Bind the mapped weights and model inputs to the router's startup layout."""
@@ -114,10 +140,14 @@ class DockerClient:
                                            for f, row in zip(files, hashes)):
             raise ValueError("unverified_embedding_weights")
         # Directory ctimes also cover removed startup inputs, including a preferred root graph.
-        started = datetime.fromisoformat(info["State"]["StartedAt"]).timestamp()
-        stats = self._run([*cmd, "stat", "-c", "%i %Z", *files, *directories]).splitlines()
+        # Docker emits RFC3339Nano. datetime alone truncates the last three digits.
+        stamp = info["State"]["StartedAt"]
+        seconds = datetime.fromisoformat(stamp).replace(microsecond=0).timestamp()
+        fraction = re.search(r"\.\d+", stamp)
+        started = Decimal(int(seconds)) + Decimal(fraction[0] if fraction else "0")
+        stats = self._run([*cmd, "stat", "-c", "%i %.9Z", *files, *directories]).splitlines()
         if (len(stats) != len(files) + len(directories) or stats[files.index(source)].split()[0] != inode
-                or any(int(row.split()[1]) >= int(started) for row in stats)):
+                or any(Decimal(row.split()[1]) >= started for row in stats)):
             raise ValueError("unverified_embedding_weights")
         weights_digest = (hashes[0][:64] if not onnx else
                           hashlib.sha256("\n".join(hashes[:len(weights)]).encode()).hexdigest())

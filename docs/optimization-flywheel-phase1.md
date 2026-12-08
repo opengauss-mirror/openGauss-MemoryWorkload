@@ -153,7 +153,9 @@ python3 -m pytest tests -q
 
 在示例目录准备权限为 0600 的私有 `.env`，沿用 direct 部署的镜像、端口、数据库和网关凭据。设置 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL 和 LOCOMO_BASE_URL、LOCOMO_API_KEY、LOCOMO_METRIC_MODEL。Judge 上限用 MEMORY_BENCH_JUDGE_MAX_TOKENS 冻结。OGMEM_RUNTIME_VERSION 记录实际镜像版本，OGMEM_COMPOSE_TOKEN_BUDGET 首轮为 128000。向量服务使用隔离网络可达的 EMBEDDING_BASE_URL（以 /v1 结尾）、EMBEDDING_MODEL、EMBEDDING_DIMENSION 和 EMBEDDING_API_KEY。将 EMBEDDING_CONTAINER 设为实际 TEI 容器名。平台核对端口和健康状态，通过容器内 PID 1 的 text-embeddings-router 文件映射确认权重来源。若映射 model.safetensors，使用该文件 SHA-256。若映射 onnx/model.onnx_data，使用参考镜像 onnx 目录中按路径排序的文件摘要清单计算 revision，覆盖计算图、外部张量和常量。只有 pytorch_model.bin 文件或 MODEL_INFO.txt 声明无法确认加载来源。无法核实的布局不通过受控检查。
 
-每个组合的 suite_summary.json 在 tei_runtime 中保存运行前后权重摘要、镜像 ID、CPU 和内存限额。任一变化均标记为 embedding_runtime_changed。多轮重建实例时，平台在每次卸载前核对归属，将服务日志写入实验目录下的 round-1、round-2 等私有目录。单轮日志仍在实验目录根部。
+跨轮模型设置摘要包含 TEI `/info` 返回的批处理、并发、截断和分词线程设置，以及默认提示词或提示词名称的 SHA-256。提示词原文不会写入运行证据。容器 ID 和启动时间只用于本轮前后核对。使用新版参考配置重新采样后再比较，旧归档保留原指纹。
+
+每个组合的 suite_summary.json 在 tei_runtime 中保存运行前后权重与配置摘要、镜像 ID、资源限额和实例信息。前后身份不同会标记为 embedding_runtime_changed。文件或目录的 ctime 必须早于容器启动时间，两者按纳秒比较。运行后无法核实模型文件时，tei_runtime.after.error 记录 unverified_embedding_weights。多轮重建实例时，平台在每次卸载前核对归属，将服务日志写入实验目录下的 round-1、round-2 等私有目录。单轮日志仍在实验目录根部。
 
 本次先使用现有 locomo_small.json，SHA-256 为 `85ef7d7bbf41c0a40105030d1ef075ccd64d14c295daba1ff73e3d3a573141d8`。该文件包含 conv-26 的 4 段历史、50 题，过滤第 5 类后计分 35 题。将 DATA_PATH 指向该文件绝对路径，在项目根目录执行以下命令。
 

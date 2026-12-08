@@ -396,8 +396,18 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                                 state.start_times[cid] = inspect.get("State", {}).get("StartedAt", "")
                                 store.write_atomic(state)
                             if "BENCH_TEI_CONTAINER" in memory.environment:
-                                actual = docker.tei_identity(memory.environment["BENCH_TEI_CONTAINER"],
-                                                             os.environ["EMBEDDING_BASE_URL"], require_limits=False)
+                                try:
+                                    actual = docker.tei_identity(memory.environment["BENCH_TEI_CONTAINER"],
+                                                                 os.environ["EMBEDDING_BASE_URL"], require_limits=False)
+                                except ValueError as exc:
+                                    reason = str(exc)
+                                    if reason not in {"unverified_embedding_weights", "unverified_embedding_prompt",
+                                                      "unverified_embedding_endpoint"}:
+                                        raise
+                                    tei_runtime["after"] = {"error": reason}
+                                    if evidence["failure_kind"] is None:
+                                        evidence.update(failure_kind="system_failure", reason=reason)
+                                    raise
                                 tei_runtime["after"] = actual
                                 if actual != tei_runtime.get("before"):
                                     evidence.update(failure_kind="system_failure", reason="embedding_runtime_changed")

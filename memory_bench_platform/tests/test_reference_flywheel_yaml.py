@@ -1,6 +1,7 @@
 import json
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -38,6 +39,10 @@ def test_reference_config(reference):
     runtime = config.memories["ogmemory"].config_files["runtime"]
     data = yaml.safe_load((reference.parent / runtime.source).read_text())
     assert data["memory"]["extraction"]["mode"] == "eager"
+    verify = config.memories["ogmemory"].verify.command[-1]
+    for field in ("max_batch_tokens", "max_batch_requests", "max_client_batch_size",
+                  "max_concurrent_requests", "max_input_length", "auto_truncate", "tokenization_workers"):
+        assert f'"{field}"' in verify
     assert runtime.parameters["extraction_mode"].pointer == "/memory/extraction/mode"
     combo, = config.combinations
     assert combo.memory_integration == "backend_direct"
@@ -65,8 +70,9 @@ def test_misplaced_preparation_and_missing_limits(reference):
 
 
 @pytest.mark.parametrize("scenario", ["normal", "empty", "weights", "model_config", "image", "cpus", "memory",
-                                      "no_memory", "no_cpus", "container_id", "started_at", "repeat", "log_error"])
-def test_owned_reference_lifecycle(reference, tmp_path, monkeypatch, scenario):
+                                      "no_memory", "no_cpus", "container_id", "started_at", "repeat", "log_error",
+                                      "file_changed", "launch_and_file_error"])
+def test_owned_reference_lifecycle(reference, tmp_path, monkeypatch, scenario, tei):
     empty = scenario == "empty"
     from test_deployment_lifecycle import RecordingDocker
     from test_deployment_run import _successful_native
@@ -80,6 +86,10 @@ def test_owned_reference_lifecycle(reference, tmp_path, monkeypatch, scenario):
 
     class Docker(RecordingDocker):
         def tei_identity(self, container, endpoint, *, require_limits=True):
+            if scenario in ("file_changed", "launch_and_file_error"):
+                if "run" in events:
+                    tei.times[tei.root + "tokenizer.json"] = "1800000000.000000000"
+                return tei.docker.tei_identity(container, tei.endpoint, require_limits=require_limits)
             if scenario == "normal":
                 number = events.count("up")
                 return proof | dict(container_id=str(number)*64, started_at=f"2026-12-08T04:02:0{number}Z")
@@ -128,6 +138,8 @@ def test_owned_reference_lifecycle(reference, tmp_path, monkeypatch, scenario):
         argv = args[0]
         run = kwargs["cwd"] / "runs" / argv[argv.index("--run-id") + 1]
         contexts.append(json.loads((run / "records/deployment_context.json").read_text()))
+        if scenario == "launch_and_file_error":
+            raise OSError("launch failed")
         rc = _successful_native(*args, **kwargs)
         return 1 if scenario == "repeat" and len(contexts) == 1 else rc
     monkeypatch.setattr(experiment, "run_deployment",
@@ -137,6 +149,22 @@ def test_owned_reference_lifecycle(reference, tmp_path, monkeypatch, scenario):
             with pytest.raises(RuntimeError, match="parameter changed"):
                 experiment.run_experiment(reference, None, tmp_path, Docker())
             assert "run" not in events
+            return
+        if scenario == "launch_and_file_error":
+            with pytest.raises(ValueError, match="unverified_embedding_weights"):
+                experiment.run_experiment(reference, None, tmp_path, Docker())
+            summary, = (tmp_path / "runs").glob("*/suite_summary.json")
+            row, = json.loads(summary.read_text())["combinations"]
+            assert row["reason"] == "native_launch_failed"
+            assert row["tei_runtime"]["after"]["error"] == "unverified_embedding_weights"
+            return
+        if scenario == "file_changed":
+            result = experiment.run_experiment(reference, None, tmp_path, Docker())
+            row, = json.loads((result.suite_dir / "suite_summary.json").read_text())["combinations"]
+            assert result.status == "failed" and row["failure_kind"] == "system_failure"
+            assert row["reason"] == "unverified_embedding_weights"
+            assert row["tei_runtime"]["after"]["error"] == row["reason"]
+            assert not row["experiment_evidence"]["state_verified"]
             return
         if scenario in proof or scenario in ("no_memory", "no_cpus"):
             result = experiment.run_experiment(reference, None, tmp_path, Docker())
@@ -183,7 +211,8 @@ def test_owned_reference_lifecycle(reference, tmp_path, monkeypatch, scenario):
     assert a["config_hashes"] == b["config_hashes"]
 
 
-def test_tei_revision_comes_from_served_weights():
+@pytest.fixture
+def tei():
     from memory_bench_platform.deployment_docker import DockerClient
     docker = DockerClient()
     info = {"Id":"b"*64, "Config":{"Cmd":["--model-id","/opt/models/bge-m3","--port","9181"]},
@@ -193,32 +222,38 @@ def test_tei_revision_comes_from_served_weights():
     docker.inspect = lambda name: info
     endpoint = "http://172.17.0.1:19181/v1"
     root = "/opt/models/bge-m3/"
-    mapped = "model.safetensors"
     files = {"model.safetensors": "d"*64, "pytorch_model.bin": "e"*64,
              "tokenizer.json": "a"*64, "config.json": "b"*64, "tokenizer_config.json": "c"*64,
              "1_Pooling/config.json": "d"*64,
              "onnx/model.onnx": "a"*64, "onnx/model.onnx_data": "b"*64,
              "onnx/Constant_7_attr__value": "c"*64}
 
-    inode = "123"
-    extra = ""
-    changed = None
+    state = SimpleNamespace(docker=docker, info=info, endpoint=endpoint, root=root, times={}, files=files,
+                            mapped="model.safetensors", inode="123", extra="")
 
     def run(args):
         if args[3] == "sha256sum":
             return "".join(f"{files[name.removeprefix(root)]}  {name}\n" for name in args[4:])
         if args[3] == "cat":
-            return f"1000-2000 r--p 00000000 00:01 123 {root}{mapped}\n" if mapped else ""
+            return f"1000-2000 r--p 00000000 00:01 123 {root}{state.mapped}\n" if state.mapped else ""
         if args[3] == "readlink":
             return "/usr/local/bin/text-embeddings-router\n"
         if args[3] == "stat":
-            return "".join(f"{inode} {1800000000 if name == changed else 1700000000}\n" for name in args[6:])
+            def ctime(name):
+                value = state.times.get(name, "1700000000.000000000")
+                return value if "%.9Z" in args[5] else value.split(".")[0]
+            return "".join(f"{state.inode} {ctime(name)}\n" for name in args[6:])
         if args[3] == "find":
             return ("d " + root.rstrip("/") + "\0d " + root + "onnx\0d " + root + "1_Pooling\0"
-                    + "".join("f " + root + name + "\0" for name in files) + extra)
+                    + "".join("f " + root + name + "\0" for name in files) + state.extra)
         raise AssertionError(args)
 
     docker._run = run
+    return state
+
+
+def test_tei_revision_comes_from_served_weights(tei):
+    docker, info, endpoint, root, files = tei.docker, tei.info, tei.endpoint, tei.root, tei.files
     proof = docker.tei_identity("bge", endpoint)
     assert proof["weights"] == "d"*64
     assert proof["container_id"] == info["Id"] and proof["started_at"] == info["State"]["StartedAt"]
@@ -229,31 +264,35 @@ def test_tei_revision_comes_from_served_weights():
         assert docker.tei_identity("bge", endpoint, require_limits=False)[field] == 0
         info["HostConfig"][limit] = proof[field]
     for mapped in ("model.safetensors", "onnx/model.onnx_data"):
+        tei.mapped = mapped
         for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "1_Pooling/config.json"):
             before = docker.tei_identity("bge", endpoint)
             files[name] = "e"*64 if files[name] != "e"*64 else "f"*64
             after = docker.tei_identity("bge", endpoint)
             assert before["weights"] == after["weights"] and before["model_config"] != after["model_config"]
-    mapped = "onnx/model.onnx_data"
+    tei.mapped = "onnx/model.onnx_data"
     # A preferred root graph may have been removed before the first observation.
     for changed in (root.rstrip("/"), root + "onnx", root + "tokenizer.json"):
+        tei.times[changed] = "1800000000.000000000"
         with pytest.raises(ValueError, match="unverified_embedding_weights"):
             docker.tei_identity("bge", endpoint)
-    changed = None
+        tei.times.clear()
     initial = docker.tei_identity("bge", endpoint)["weights"]
     for name in ("onnx/model.onnx", "onnx/model.onnx_data", "onnx/Constant_7_attr__value"):
         files[name] = "f"*64
         assert docker.tei_identity("bge", endpoint)["weights"] != initial
         initial = docker.tei_identity("bge", endpoint)["weights"]
-    inode = "456"
+    tei.inode = "456"
     with pytest.raises(ValueError, match="unverified_embedding_weights"):
         docker.tei_identity("bge", endpoint)
-    inode = "123"
+    tei.inode = "123"
     for extra in (f"f {root}model.onnx\0", f"l {root}onnx/another_tensor\0"):
+        tei.extra = extra
         with pytest.raises(ValueError, match="unverified_embedding_weights"):
             docker.tei_identity("bge", endpoint)
-    extra = ""
+    tei.extra = ""
     for mapped in ("", "model.safetensors (deleted)", "unknown.bin", "pytorch_model.bin"):
+        tei.mapped = mapped
         with pytest.raises(ValueError, match="unverified_embedding_weights"):
             docker.tei_identity("bge", endpoint)
     with pytest.raises(ValueError):
@@ -266,3 +305,35 @@ def test_embedding_may_not_reuse_llm_observations(reference):
     controls["memory_embedding"] = dict(controls["memory_llm"])
     reference.write_text(yaml.safe_dump(raw))
     assert "selector/memory_embedding" in preflight_controls(load_deployment(reference))
+
+
+def test_tei_ctime_retains_nanoseconds(tei):
+    tei.info["State"]["StartedAt"] = "2026-12-08T04:02:45.123456789Z"
+    for name in (tei.root + "tokenizer.json", tei.root.rstrip("/")):
+        tei.times[name] = "1796702565.123456788"
+        tei.docker.tei_identity("bge", tei.endpoint)
+        for ns in ("123456789", "123456790"):
+            tei.times[name] = "1796702565." + ns
+            with pytest.raises(ValueError, match="unverified_embedding_weights"):
+                tei.docker.tei_identity("bge", tei.endpoint)
+        tei.times.clear()
+
+
+def test_tei_prompt_fingerprint_uses_effective_value_and_hides_text(tei):
+    def identity(args=(), env=()):
+        config = tei.info["Config"]
+        config["Cmd"] = config["Cmd"][:4] + list(args)
+        config["Env"] = list(env)
+        result = tei.docker.tei_identity("bge", tei.endpoint)
+        assert "private prompt" not in json.dumps(result)
+        return result
+
+    default = identity()
+    prompt = identity(["--default-prompt", "private prompt "])
+    assert default != prompt
+    assert prompt == identity(["--default-prompt=private prompt "], ["DEFAULT_PROMPT=ignored"])
+    assert prompt == identity(env=["DEFAULT_PROMPT=private prompt "])
+    assert prompt != identity(["--default-prompt", "private prompt"])
+    named = identity(["--default-prompt-name=query"])
+    assert named != default and named == identity(env=["DEFAULT_PROMPT_NAME=query"])
+    assert named != identity(["--default-prompt", "query"])

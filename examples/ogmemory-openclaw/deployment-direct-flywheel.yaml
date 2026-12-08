@@ -106,7 +106,10 @@ memories:
                        settings=dict(max_tokens=llm["max_tokens"],endpoint=llm["base_url"])),
               embedding=dict(provider=emb["provider"],model=info["served_model_name"],revision=info.get("model_sha"),
                              settings=dict(endpoint=emb["base_url"],dtype=info["model_dtype"],pooling=info["model_type"],
-                                           dimension=int(c["vector_db"]["dimension"]),tei=info["version"])))
+                                           dimension=int(c["vector_db"]["dimension"]),tei=info["version"],
+                                           batching={k:info[k] for k in ("max_batch_tokens","max_batch_requests",
+                                               "max_client_batch_size","max_concurrent_requests","max_input_length",
+                                               "auto_truncate","tokenization_workers")})))
           print(json.dumps(dict(version="http-health/1",endpoints=dict(VECTOR_URL=os.environ["VECTOR_URL"]),
                                 reachable=dict(vector=True),effective_parameters=params)))
     environment_from:
