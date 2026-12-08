@@ -66,7 +66,7 @@ def test_empty_recall_and_ranked_limit():
     assert result['state']=='completed' and result['output']['evidence_text']==''
     result, calls = invoke('recall', {'query':'Where?','node_limit':1}, [{'results':[{'text':'Paris'},{'text':'London'}]}])
     assert result['output']['evidence_text']=='Paris'
-    assert json.loads(calls[0].data)['max_tokens']==4096
+    assert json.loads(calls[0].data) == {'query': 'Where?'}
 
 
 @pytest.mark.parametrize('reply', [{}, {'results':None}, {'results':[{}]}, {'results':[{'text':''}]}])
@@ -105,3 +105,122 @@ def test_framework_composes_ingest_wait_without_flush():
 def test_evidence_uses_real_paragraph_separator():
     result, _ = invoke('recall', {'query':'Where?'}, [{'results':[{'text':'Paris'},{'text':'London'}]}])
     assert result['output']['evidence_text']=='Paris\n\nLondon'
+
+
+@pytest.mark.parametrize('limit_key', [None, 'node_limit', 'top_k'])
+def test_recall_includes_remaining_native_chunks_only_without_a_fact_limit(limit_key):
+    rows = [
+        {'text': 'first fact', 'chunk_id': 'c1'},
+        {'text': 'second fact', 'chunk_id': 'c1'},
+    ]
+    reply = {'results': rows, 'chunks': {
+        'c1': {'text': 'linked paragraph'},
+        'c3': {'text': 'first extra paragraph'},
+        'c2': {'text': 'second extra paragraph'},
+    }}
+    inputs = {'query': 'question'}
+    if limit_key is not None:
+        inputs[limit_key] = 1
+    result, _ = invoke('recall', inputs, [reply], {'HINDSIGHT_RECALL_INCLUDE_CHUNKS': 'true'})
+
+    assert result['status'] == 'ok'
+    output = result['output']
+    evidence = output['evidence_text']
+    assert evidence.count('linked paragraph') == 1
+    if limit_key is None:
+        assert output['memories'] == rows
+        assert evidence.index('second fact') < evidence.index('first extra paragraph')
+        assert evidence.index('first extra paragraph') < evidence.index('second extra paragraph')
+    else:
+        assert output['memories'] == rows[:1]
+        assert 'second fact' not in evidence
+        assert 'extra paragraph' not in evidence
+
+
+def test_recall_accepts_native_chunks_only_with_zero_fact_budget():
+    result, calls = invoke('recall', {'query': 'question'}, [{
+        'results': [], 'chunks': {'c1': {'text': 'original paragraph'}},
+    }], {
+        'HINDSIGHT_RECALL_INCLUDE_CHUNKS': 'true',
+        'HINDSIGHT_RECALL_MAX_TOKENS': '0',
+        'HINDSIGHT_RECALL_MAX_CHUNK_TOKENS': '120',
+    })
+
+    assert result['status'] == 'ok'
+    assert json.loads(calls[0].data) == {
+        'query': 'question', 'max_tokens': 0,
+        'include': {'chunks': {'max_tokens': 120}, 'entities': None},
+    }
+    assert result['output']['memories'] == []
+    assert result['output']['selected_count'] == 0
+    assert 'original paragraph' in result['output']['evidence_text']
+
+
+@pytest.mark.parametrize('chunks,budget,limits', [
+    ('false', '0', {}),
+    ('true', '-1', {}),
+    ('true', '0', {'node_limit': 1}),
+])
+def test_recall_rejects_incompatible_fact_budget(chunks, budget, limits):
+    result, calls = invoke('recall', {'query': 'question', **limits}, [], {
+        'HINDSIGHT_RECALL_INCLUDE_CHUNKS': chunks,
+        'HINDSIGHT_RECALL_MAX_TOKENS': budget,
+    })
+
+    assert result['status'] == 'failed'
+    assert result['error']['code'] == 'ValueError'
+    assert not calls
+
+
+def test_recall_does_not_forward_checkpoint_time():
+    inputs = {'query': 'question', 'evaluation_at': '2023-05-08T13:56:00+08:00'}
+    result, calls = invoke('recall', inputs, [{'results': []}])
+
+    assert result['status'] == 'ok'
+    assert json.loads(calls[0].data) == {'query': 'question'}
+
+
+def test_locomo_hindsight_example_uses_native_recall_defaults():
+    from memory_bench_platform.benchmark_scenario import BenchmarkScenario, RunBinding
+    from memory_bench_platform.composer import compose_run_plan
+    from memory_bench_platform.integration import get_memory_manifest
+    from skills.benchmarks.locomo.scripts.build_scenario import build_scenario
+
+    scenario = BenchmarkScenario.model_validate(build_scenario(ROOT / 'tests/fixtures/locomo_minimal.json'))
+    binding = RunBinding(
+        benchmark_id='locomo', agent_id='openclaw', memory_id='hindsight',
+        memory_integration='backend_direct', run_id='test',
+    )
+    plan = compose_run_plan(scenario, binding, {'memory': get_memory_manifest('hindsight').capabilities})
+    recall = next(step['inputs'] for step in plan['steps'] if step['inputs'].get('action') == 'recall')
+    assert recall['evaluation_at'] is None
+    case = next(case for case in plan['cases'] if case['reference'].get('question_date'))
+    assert case['reference']['question_date'] == '2023-05-01'
+    env_file = ROOT.parent / 'examples/hindsight-openclaw/.env.example'
+    settings = dict(line.split('=', 1) for line in env_file.read_text().splitlines()
+                    if line.startswith('HINDSIGHT_RECALL_'))
+    result, calls = invoke('recall', recall, [{'results': [], 'chunks': {}}], settings)
+
+    assert result['status'] == 'ok'
+    assert json.loads(calls[0].data) == {'query': recall['query']}
+    assert result['output']['node_limit'] is None
+
+
+def test_native_recall_and_amb_context():
+    rows = [{'id': str(i), 'text': f'fact{i}', 'chunk_id': 'c1'} for i in range(18)]
+    reply = {'results': rows, 'chunks': {'c1': {'text': 'source paragraph'}}}
+    default, calls = invoke('recall', {'query': 'question'}, [reply])
+    assert json.loads(calls[0].data) == {'query': 'question'}
+    assert default['output']['selected_count'] == 18
+    assert default['output']['evidence_text'].splitlines()[-1] == 'fact17'
+
+    settings = {'HINDSIGHT_RECALL_BUDGET': 'high', 'HINDSIGHT_RECALL_MAX_TOKENS': '32768',
+                'HINDSIGHT_RECALL_INCLUDE_CHUNKS': 'true', 'HINDSIGHT_RECALL_MAX_CHUNK_TOKENS': '16384'}
+    result, calls = invoke('recall', {'query': 'question', 'node_limit': 5}, [reply], settings)
+    assert json.loads(calls[0].data) == {
+        'query': 'question', 'budget': 'high', 'max_tokens': 32768,
+        'include': {'chunks': {'max_tokens': 16384}, 'entities': None}}
+    output = result['output']
+    assert (output['returned_count'], output['selected_count']) == (18, 5)
+    assert output['evidence_text'].count('source paragraph') == 1
+    assert '## Memory 5' in output['evidence_text'] and 'fact5' not in output['evidence_text']

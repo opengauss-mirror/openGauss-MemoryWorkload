@@ -1363,6 +1363,7 @@ def _main(args, parser) -> None:
                     "data_path": args.data_path,
                     "memory_integration": args.memory_integration,
                     "memory_plugin_id": run_contract["selection"].get("memory_plugin_id"),
+                    "memory_recall_config": run_contract.get("memory_runtime", {}).get("recall_config"),
                     "version_overrides": version_overrides or None,
                     "profiling": ({"mode": profiling_config.mode,
                                    "phases": list(profiling_config.phases),
@@ -1703,6 +1704,20 @@ def _main(args, parser) -> None:
             client_environments = [sample_environments.get(
                 case.source_metadata.get("sample_id") or case.reference.get("sample_id"), {}
             ) for case in cases]
+        recall_config = run_contract.get("memory_runtime", {}).get("recall_config")
+        if sample_environments and recall_config:
+            sample_ids = {case.source_metadata.get("sample_id") or case.reference.get("sample_id") for case in cases}
+            sample_recall_config = {}
+            for sample in sorted(sample_ids.intersection(sample_environments)):
+                environment = sample_environments[sample]
+                effective = {key: environment.get(key, value) for key, value in recall_config.items()}
+                if effective != recall_config:
+                    sample_recall_config[sample] = effective
+            if sample_recall_config:
+                run_contract["memory_runtime"]["sample_recall_config"] = sample_recall_config
+                run_record.config["sample_memory_recall_config"] = sample_recall_config
+                storage.write_json_record(run_dir, "records/run_contract.json", run_contract)
+                storage.write_run_record(run_dir, run_record)
         from .deployment_context import CONTEXT, finalize_deployment_context, native_execution_protocol
         if (run_dir / CONTEXT).exists():
             context = json.loads((run_dir / CONTEXT).read_text())

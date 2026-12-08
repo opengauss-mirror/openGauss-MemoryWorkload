@@ -272,6 +272,21 @@ def resolve_run_skill_bundle(
     return bundle
 
 
+_RECALL_ENV_KEYS = {
+    "hindsight": (
+        "HINDSIGHT_RECALL_BUDGET",
+        "HINDSIGHT_RECALL_MAX_TOKENS",
+        "HINDSIGHT_RECALL_INCLUDE_CHUNKS",
+        "HINDSIGHT_RECALL_MAX_CHUNK_TOKENS",
+    ),
+    "jiuwenmemory": ("JIUWENMEMORY_TOP_K",),
+    "mem0": ("MEM0_TOP_K",),
+    "memos": ("MEMOS_TOP_K",),
+    "ogmemory": ("OGMEM_COMPOSE_TOKEN_BUDGET",),
+    "openviking": ("OPENVIKING_RECALL_LIMIT",),
+}
+
+
 def build_run_contract(
     benchmark_id: str,
     agent_id: str,
@@ -295,6 +310,11 @@ def build_run_contract(
     memory_runtime = memory.runtime if memory is not None else {}
     memory_ingest = memory.ingest if memory is not None else {}
     memory_recall = memory.recall if memory is not None else {}
+    recall_config = {}
+    if memory is not None and memory_integration == "backend_direct":
+        # Preserve the runner's environment input, including unset (null).
+        environment = {**os.environ, **_adapter_environment.get()}
+        recall_config = {key: environment.get(key) for key in _RECALL_ENV_KEYS.get(memory.id, ())}
     memory_completion = memory.completion if memory is not None else {}
     from .judge_handlers import resolve_handler_config
     judge_runtime = resolve_handler_config(
@@ -329,6 +349,7 @@ def build_run_contract(
             "benchmark_unit": memory_runtime.get("benchmark_unit"),
             "ingest_benchmark_unit": memory_ingest.get("benchmark_unit"),
             "recall_mode": memory_recall.get("mode"),
+            **({"recall_config": recall_config} if recall_config else {}),
             "accept_signal": memory_completion.get("accept_signal"),
             "complete_signal": memory_completion.get("complete_signal"),
         },

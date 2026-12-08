@@ -294,23 +294,29 @@ def _run_recall(
     if not isinstance(query, str) or not query:
         return _failed_result("invalid_input", "memory.recall requires inputs.query", secrets)
     command = [_ov_binary(cli_environment), "-o", "json", "find", query]
-    node_limit = inputs.get("node_limit")
+    node_limit = inputs.get("node_limit", environment.get("OPENVIKING_RECALL_LIMIT"))
     if node_limit is not None:
+        if not str(node_limit).isascii() or not str(node_limit).isdecimal() or len(str(node_limit)) > 4 or not 1 <= int(node_limit) <= 1000:
+            return _failed_result("invalid_input", "OpenViking recall limit must be an integer from 1 to 1000", secrets)
+        node_limit = int(node_limit)
         command.extend(["--node-limit", str(node_limit)])
     payload, error = _run_cli(command, cli_environment, command_runner, secrets)
     if error is not None:
         return error
 
     memories = _extract_memories(payload)
-    evidence = [text for text in (_memory_text(item) for item in memories) if text]
+    evidence = list(dict.fromkeys(text for text in (_memory_text(item) for item in memories) if text))
     return {
         "status": "ok",
         "state": "completed",
         "operation": {"status_probe": "none"},
         "output": {
             "count": len(memories),
+            "node_limit": node_limit,
+            "returned_count": len(memories),
+            "selected_count": len(evidence),
             "memories": memories,
-            "evidence_text": "\n".join(dict.fromkeys(evidence)),
+            "evidence_text": "\n".join(evidence),
             "scope_id": str(inputs.get("scope_id") or ""),
             "target_identity": _target_identity(environment),
         },

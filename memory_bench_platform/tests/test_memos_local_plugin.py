@@ -125,6 +125,33 @@ def test_prepare_does_not_install_companion(tmp_path, monkeypatch):
     assert (tmp_path/'run/artifacts/memory_plugin/openclaw-memos-local/detail-tool-policy.json').exists()
 
 
+@pytest.mark.parametrize('phase', ['ingest', 'qa'])
+def test_finalize_closes_manual_runtime(tmp_path, monkeypatch, phase):
+    capture_states = []
+    monkeypatch.setattr(a, 'configure', lambda root, info, config, capture:
+                        capture_states.append(capture))
+    a.save(tmp_path / 'phase.json', {
+        'owner': str(tmp_path), 'scope_id': 'sample', 'phase': phase, 'pending': None,
+    })
+
+    def dispatch(action, inputs):
+        return a.dispatch({
+            'action': action, 'inputs': inputs, 'runtime_context': {'run_dir': str(tmp_path)},
+        }, tmp_path, {}, {})
+
+    result = dispatch('finalize', {})
+    assert result['status'] == 'ok'
+    assert capture_states == [False]
+    assert json.loads((tmp_path / 'phase.json').read_text())['phase'] == 'finished'
+    with pytest.raises(ValueError, match='Active prepared runtime required'):
+        dispatch('set_phase', {'phase': phase})
+    with pytest.raises(ValueError, match='Active prepared runtime required'):
+        dispatch('before_agent', {'agent_request': {'metadata': {
+            'scope_id': 'sample', 'session_id': 'next',
+            'purpose': 'memory_ingest' if phase == 'ingest' else 'memory_qa',
+        }}})
+
+
 def test_file_receipt_fallback_without_duplicate_recall(monkeypatch):
     from types import SimpleNamespace
     calls=[]
@@ -150,65 +177,49 @@ def test_console_receipt_still_checks_file_logs(monkeypatch):
     assert 'memos.agent_end.skipped' in a.container_logs('dedicated',123)
     assert calls == ['logs', 'exec']
 
-FILES={a.QA_WORKSPACE+'/history/tr_1.txt':{'trace_id':'tr_1'}}
-def call(cid,name,path=None):
-    return {'message':{'role':'assistant','content':[{'type':'toolCall','id':cid,'name':name,'arguments':{'path':path} if path else {}}]}}
-def result(cid,name,error=False):
-    return {'message':{'role':'toolResult','toolCallId':cid,'toolName':name,'isError':error,'details':{'hits':[{'refKind':'trace','refId':'tr_1'}]}}}
+def call(cid, name):
+    return {'message': {'role': 'assistant', 'content': [
+        {'type': 'toolCall', 'id': cid, 'name': name, 'arguments': {}},
+    ]}}
 
-@pytest.mark.parametrize('order,valid', [('srSR',True),('SRsr',False),('sSrR',False),('sS',False),('SR',False)])
-def test_read_authorization_at_call_time(order,valid):
-    events={'s':call('s','memos_search'),'r':result('s','memos_search'),
-            'S':call('r','read','history/tr_1.txt'),'R':result('r','read')}
-    assert a.audit_reads([events[x] for x in order],FILES)['qa_valid']==valid
 
-@pytest.mark.parametrize('path,error,valid',[
-    ('/runtime/outside.txt',True,True),('/runtime/outside.txt',False,False),
-    ('history/../../outside.txt',False,False),('history/./tr_1.txt',False,True),
-    ('AGENTS.md',False,True),('history/tr_other.txt',False,False)])
-def test_path_and_failed_attempts(path,error,valid):
-    records=[call('s','memos_search'),result('s','memos_search'),call('r','read',path),result('r','read',error)]
-    assert a.audit_reads(records,FILES)['qa_valid']==valid
+def result(cid, name, error=False):
+    return {'message': {'role': 'toolResult', 'toolCallId': cid,
+                        'toolName': name, 'isError': error}}
 
-def test_failed_search_never_authorizes():
-    rows=[call('s','memos_search'),result('s','memos_search',True),call('r','read','history/tr_1.txt'),result('r','read')]
-    assert not a.audit_reads(rows,FILES)['qa_valid']
+
+@pytest.mark.parametrize('name,error,valid', [
+    ('memos_get', False, False), ('memos_search', False, False),
+    ('read', True, True), ('read', False, False),
+    ('memos_skill_install', False, False),
+])
+def test_tool_audit(name, error, valid):
+    receipt = a.audit_tools([call('c', name), result('c', name, error)])
+    assert receipt['qa_valid'] == valid
+    assert receipt['tool_calls'] == {name: 1}
+    assert not a.audit_tools([call('c', name)])['qa_valid']
+
 
 def test_corrupt_tool_sequence_rejected():
-    with pytest.raises(ValueError):a.audit_reads([result('unknown','read')],FILES)
-    c=call('r','read','history/tr_1.txt')
-    with pytest.raises(ValueError):a.audit_reads([c,c],FILES)
-    with pytest.raises(ValueError):a.audit_reads([c,result('r','memos_search')],FILES)
-    with pytest.raises(ValueError):a.audit_reads([c,result('r','read'),result('r','read')],FILES)
+    c = call('c', 'memos_get')
+    r = result('c', 'memos_get')
+    for records in ([r], [c, c], [c, result('c', 'memos_search')], [c, r, r]):
+        with pytest.raises(ValueError):
+            a.audit_tools(records)
 
-def export_fixture(tmp_path,monkeypatch):
-    import io
-    monkeypatch.setattr(a.urllib.request,'urlopen',lambda *args,**kw:io.BytesIO(json.dumps({'id':'tr_1','userText':'original history'}).encode()))
-    state={'owner':str(tmp_path/'run'),'scope_id':'s','trace_ids':['tr_1']}
-    a.export_history(tmp_path,{'viewer_url':'http://127.0.0.1:18799'},state)
-    return state
 
-def test_native_export_integrity(tmp_path,monkeypatch):
-    state=export_fixture(tmp_path,monkeypatch)
-    assert a.verify_exports(tmp_path,state)['files'][a.QA_WORKSPACE+'/history/tr_1.txt']['chars']==16
-    target=tmp_path/'qa-workspace/history/tr_1.txt'
-    assert target.read_text()=='original history'
-    target.chmod(0o644)
-    with pytest.raises(ValueError):a.verify_exports(tmp_path,state)
-    target.chmod(0o444)
-    (tmp_path/'qa-workspace/history').chmod(0o755)
-    target.unlink();target.symlink_to(tmp_path/'qa-workspace/AGENTS.md')
-    with pytest.raises(ValueError):a.verify_exports(tmp_path,state)
+def test_real_session_index_and_qa_without_tool_calls(tmp_path):
+    directory = tmp_path / 'state/agents/main/sessions'
+    directory.mkdir(parents=True)
+    a.save(directory / 'sessions.json', {'agent:main:q': {'sessionId': 'uuid'}})
+    (directory / 'uuid.jsonl').write_text(json.dumps({
+        'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Answer'}]},
+    }))
+    receipt = a.audit_session(tmp_path, {'session_key': 'agent:main:q'}, {'session_id': 'uuid'})
+    assert receipt['qa_valid'] and receipt['tool_calls'] == {}
+    with pytest.raises(ValueError, match='index mismatch'):
+        a.audit_session(tmp_path, {'session_key': 'agent:main:other'}, {'session_id': 'uuid'})
 
-def test_real_session_index_and_cross_qa_isolation(tmp_path,monkeypatch):
-    state=export_fixture(tmp_path,monkeypatch)
-    d=tmp_path/'state/agents/main/sessions';d.mkdir(parents=True)
-    a.save(d/'sessions.json',{'agent:main:q':{'sessionId':'uuid'}})
-    rows=[call('r','read','history/tr_1.txt'),result('r','read')]
-    (d/'uuid.jsonl').write_text('\n'.join(json.dumps(x) for x in rows))
-    assert not a.audit_session(tmp_path,state,{'session_key':'agent:main:q'},{'session_id':'uuid'})['qa_valid']
-    with pytest.raises(ValueError,match='index mismatch'):
-        a.audit_session(tmp_path,state,{'session_key':'agent:main:other'},{'session_id':'uuid'})
 
 def test_invalid_qa_preserves_proof_and_releases_only_qa_lease(tmp_path,monkeypatch):
     before={'counts':{'traces':1},'add_id':1,'retry_count':0}
@@ -216,14 +227,14 @@ def test_invalid_qa_preserves_proof_and_releases_only_qa_lease(tmp_path,monkeypa
     a.save(tmp_path/'phase.json',{'owner':str(tmp_path),'scope_id':'s','phase':'qa','pending':pending})
     monkeypatch.setattr(a,'container_logs',lambda *args:LINE+' memos.agent_end.skipped')
     monkeypatch.setattr(a,'db_snapshot',lambda *args:before)
-    monkeypatch.setattr(a,'audit_session',lambda *args:{'qa_valid':False,'unauthorized_successful_reads':1})
+    monkeypatch.setattr(a,'audit_session',lambda *args:{'qa_valid':False,'unauthorized_successful_tools':1})
     request={'action':'after_agent','runtime_context':{'run_dir':str(tmp_path)},'inputs':{'check_context':pending,'agent_result':{'status':'ok','output':{'session_handle':{'session_id':'uuid','gateway_session_key':'agent:main:q'}}}}}
     response=a.dispatch(request,tmp_path,{'container':'test'}, {})
     assert response['status']=='ok'
     assert response['output']['qa_memory_status']=='violation'
     assert response['output']['qa_valid'] is False
     assert response['output']['qa_valid'] is False
-    assert json.loads(Path(response['output']['receipt']).read_text())['read_audit']['unauthorized_successful_reads']==1
+    assert json.loads(Path(response['output']['receipt']).read_text())['tool_audit']['unauthorized_successful_tools']==1
     assert json.loads((tmp_path/'phase.json').read_text())['pending'] is None
 
 def test_framework_keeps_invalid_qa_answer_and_tokens(tmp_path, monkeypatch):
@@ -276,7 +287,6 @@ def failed_qa_fixture(tmp_path, monkeypatch):
     state = {'owner': str(tmp_path), 'scope_id': 's', 'phase': 'qa', 'pending': pending}
     a.save(tmp_path/'phase.json', state)
     monkeypatch.setattr(a, 'db_snapshot', lambda *args: dict(before))
-    monkeypatch.setattr(a, 'verify_exports', lambda *args: {})
     request = {'action': 'after_agent', 'runtime_context': {'run_dir': str(tmp_path)}, 'inputs': {
         'check_context': pending, 'agent_result': {'status': 'failed', 'output': {}}}}
     return request, before
@@ -312,7 +322,7 @@ def test_failed_qa_restarts_before_release_and_next_qa_runs(tmp_path, monkeypatc
     assert a.dispatch(req,tmp_path,info,{})['status'] == 'ok'
 
 
-@pytest.mark.parametrize('failure', ['restart', 'late_write', 'exports'])
+@pytest.mark.parametrize('failure', ['restart', 'late_write'])
 def test_failed_qa_cleanup_failure_keeps_pending(tmp_path, monkeypatch, failure):
     request, before = failed_qa_fixture(tmp_path, monkeypatch)
     def restart(*args):
@@ -320,8 +330,6 @@ def test_failed_qa_cleanup_failure_keeps_pending(tmp_path, monkeypatch, failure)
             raise TimeoutError('Gateway not ready')
         if failure == 'late_write':
             monkeypatch.setattr(a, 'db_snapshot', lambda *args: {**before, 'add_id': 2})
-        if failure == 'exports':
-            monkeypatch.setattr(a, 'verify_exports', lambda *args: (_ for _ in ()).throw(ValueError('changed')))
     monkeypatch.setattr(a, 'configure', restart)
     with pytest.raises(ValueError, match='Agent failed'):
         a.dispatch(request,tmp_path,{}, {})
@@ -344,26 +352,30 @@ def test_failed_qa_cleanup_rejects_unrelated_callbacks(tmp_path, monkeypatch, mi
     assert json.loads((tmp_path/'phase.json').read_text())['pending'] is not None
 
 
-@pytest.mark.parametrize('agents', [[],
-    [{'id':'main','workspace':'/runtime/old-workspace','model':'unchanged'}],
-    [{'id':'other','default':True,'workspace':'/runtime/other'}],
-])
-def test_configure_binds_actual_main_workspace(tmp_path,monkeypatch,agents):
+@pytest.mark.parametrize('capture', [True, False])
+def test_configure_switches_memory_and_tools(tmp_path, monkeypatch, capture):
     import io
-    import copy
-    config={'plugins':{'entries':{a.PLUGIN:{}},'load':{}},
-            'agents':{'defaults':{},'list':copy.deepcopy(agents)}}
-    def response(*args,**kwargs):
-        r=io.BytesIO(json.dumps({'ok':True,'service':a.PLUGIN}).encode());r.status=200;return r
-    monkeypatch.setattr(a.subprocess,'run',lambda *args,**kw:None)
-    monkeypatch.setattr(a.urllib.request,'urlopen',response)
-    a.configure(tmp_path,{'container':'test','gateway_url':'http://mock','viewer_url':'http://mock'},config,False)
-    saved=json.loads((tmp_path/'openclaw.json').read_text())
-    assert saved['agents']['defaults']['workspace']==a.QA_WORKSPACE
-    main=next(x for x in saved['agents']['list'] if x['id']=='main')
-    assert main['workspace']==a.QA_WORKSPACE
-    if agents and agents[0]['id']=='other':assert saved['agents']['list'][0]==agents[0]
-    if agents and agents[0]['id']=='main':assert main['model']=='unchanged'
+
+    agents = {'defaults': {'workspace': '/runtime/workspace'}, 'list': [{'id': 'main'}]}
+    config = {'plugins': {'entries': {a.PLUGIN: {}}, 'load': {}}, 'agents': agents}
+    config['tools'] = {'allow': ['memos_search']}
+
+    def response(*args, **kwargs):
+        reply = io.BytesIO(json.dumps({'ok': True, 'service': a.PLUGIN}).encode())
+        reply.status = 200
+        return reply
+
+    monkeypatch.setattr(a.subprocess, 'run', lambda *args, **kwargs: None)
+    monkeypatch.setattr(a.urllib.request, 'urlopen', response)
+    a.configure(tmp_path, {'container': 'test', 'gateway_url': 'http://mock',
+                           'viewer_url': 'http://mock'}, config, capture)
+
+    saved = json.loads((tmp_path / 'openclaw.json').read_text())
+    assert saved['agents'] == agents
+    assert saved['plugins']['entries'][a.PLUGIN]['config'] == {
+        'memory_add': {'enabled': capture}, 'memory_search': {'enabled': not capture},
+    }
+    assert saved['tools'] == {'deny': ['*']}
 
 
 def test_real_http_error_runs_cleanup_and_next_qa_preserves_usage(tmp_path,monkeypatch):
@@ -386,7 +398,6 @@ def test_real_http_error_runs_cleanup_and_next_qa_preserves_usage(tmp_path,monke
     a.save(tmp_path/'phase.json',{'owner':str(tmp_path),'scope_id':'s','phase':'qa','pending':None})
     monkeypatch.setattr(a,'load_runtime',lambda:(tmp_path,{'container':'test'},{}))
     monkeypatch.setattr(a,'db_snapshot',lambda *args:{'counts':{'traces':1},'add_id':1,'retry_count':0})
-    monkeypatch.setattr(a,'verify_exports',lambda *args:{})
     restarted=[]
     monkeypatch.setattr(a,'configure',lambda *args:restarted.append(args[-1]))
     monkeypatch.setattr(a,'container_logs',lambda *args:LINE+' memos.agent_end.skipped')
@@ -428,10 +439,9 @@ def test_real_http_error_runs_cleanup_and_next_qa_preserves_usage(tmp_path,monke
 
 def test_concurrent_memos_audits_each_question(tmp_path, monkeypatch):
     a.save(tmp_path/'phase.json', {'owner':str(tmp_path),'scope_id':'s','phase':'qa','pending':None})
-    monkeypatch.setattr(a,'verify_exports',lambda *args: None)
     monkeypatch.setattr(a,'db_snapshot',lambda *args: {'counts':{},'add_id':0})
     seen=[]
-    def audit(root,state,pending,handle):
+    def audit(root,pending,handle):
         seen.append(handle['session_id'])
         return {'qa_valid':True}
     monkeypatch.setattr(a,'audit_session',audit)
@@ -493,10 +503,9 @@ def test_managed_sample_switch_discards_old_state_and_rejects_replay(tmp_path, m
     database = memory / 'data'
     database.mkdir()
     (database / 'memos.db').write_text('old database')
-    history = root / 'qa-workspace/history'
+    history = root / 'workspace/history'
     history.mkdir(parents=True)
     (history / 'old.txt').write_text('private history')
-    history.chmod(0o555)
     run = tmp_path / 'run'
     owner = str(run)
     next_owner = owner
@@ -511,7 +520,7 @@ def test_managed_sample_switch_discards_old_state_and_rejects_replay(tmp_path, m
     monkeypatch.setattr(a.subprocess, 'run', lambda command, **kwargs: calls.append(command))
     monkeypatch.setattr(a, 'configure', lambda *_: None)
     info = {'container': 'dedicated', 'serial_samples': True, 'plugin_path': str(tmp_path / 'official')}
-    config = {'agents': {'defaults': {'workspace': a.QA_WORKSPACE}, 'list': [{'id': 'main'}]}}
+    config = {'agents': {'defaults': {'workspace': '/runtime/old-workspace'}, 'list': [{'id': 'main'}]}}
     request = {'action': 'prepare', 'inputs': {'scope_id': 'second'}, 'runtime_context': {'run_dir': next_owner}}
     if pooled:
         with pytest.raises(ValueError, match='another run'):
@@ -534,3 +543,17 @@ def test_managed_sample_switch_discards_old_state_and_rejects_replay(tmp_path, m
     request['inputs']['scope_id'] = 'first'
     with pytest.raises(ValueError, match='completed sample'):
         a.dispatch(request, root, info, config)
+
+
+def test_qa_phase_uses_automatic_recall_without_tools_or_history_export(tmp_path, monkeypatch):
+    monkeypatch.setattr(a, 'db_snapshot', lambda db: {'retry_count': 0})
+    monkeypatch.setattr(a, 'configure', lambda root, info, config, capture:
+                        a.set_phase_config(config, capture))
+    a.save(tmp_path / 'phase.json', {'owner': str(tmp_path), 'phase': 'ingest', 'trace_ids': []})
+    config = {'plugins': {'entries': {a.PLUGIN: {}}, 'load': {}}, 'tools': {'deny': ['*']}}
+    result = a.dispatch({'action': 'set_phase', 'inputs': {'phase': 'qa'},
+                         'runtime_context': {'run_dir': str(tmp_path)}},
+                        tmp_path, {}, config)
+    assert result['output']['recall'] is True
+    assert config['tools'] == {'deny': ['*']}
+    assert not (tmp_path / 'qa-workspace').exists()

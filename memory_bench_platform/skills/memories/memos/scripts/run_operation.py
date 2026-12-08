@@ -148,13 +148,16 @@ def run_operation(request, *, environ=None, urlopen=None):
             query = inputs.get("query")
             if not isinstance(query, str) or not query.strip():
                 raise ValueError("MemOS recall requires query")
-            raw = inputs.get("node_limit", inputs.get("top_k", env.get("MEMOS_TOP_K", "20")))
-            if isinstance(raw, bool) or not isinstance(raw, (str, int)):
-                raise ValueError("MemOS retrieval limit must be an integer")
-            limit = int(raw)
-            if not 1 <= limit <= 1000:
-                raise ValueError("MemOS retrieval limit must be between 1 and 1000")
-            body.update(query=query, readable_cube_ids=[user], top_k=limit, mode="fast",
+            limit = None
+            if "node_limit" in inputs or "top_k" in inputs or "MEMOS_TOP_K" in env:
+                raw = inputs.get("node_limit", inputs.get("top_k", env.get("MEMOS_TOP_K")))
+                if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+                    raise ValueError("MemOS retrieval limit must be an integer")
+                limit = int(raw)
+                if not 1 <= limit <= 1000:
+                    raise ValueError("MemOS retrieval limit must be between 1 and 1000")
+                body["top_k"] = limit
+            body.update(query=query, readable_cube_ids=[user], mode="fast",
                         include_preference=True, pref_top_k=6, context_format="memory",
                         search_tool_memory=False, tool_mem_top_k=0,
                         include_skill_memory=False, skill_mem_top_k=0)

@@ -261,3 +261,10 @@ def test_qa_sessions_are_isolated_across_checkpoints_and_runs(integration):
                   if step["operator_kind"] == "agent"
             and step["inputs"].get("metadata", {}).get("question_id")]
     assert set(keys).isdisjoint(other_keys)
+
+
+def test_direct_recall_leaves_limit_to_backend():
+    plan = compose_run_plan(_scenario(), _binding("backend_direct"), {"memory": {}})
+    recalls = [s["inputs"] for s in plan["steps"] if s["inputs"].get("action") == "recall"]
+    assert recalls
+    assert all("node_limit" not in inputs for inputs in recalls)

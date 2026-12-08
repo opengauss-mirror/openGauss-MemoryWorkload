@@ -32,13 +32,44 @@ def historical_time(value):
     return parsed.isoformat()
 
 
-def positive_int(value):
+def recall_integer(value, *, minimum=1):
     if isinstance(value, bool) or not isinstance(value, (str, int)):
-        raise ValueError('expected positive integer')
+        raise ValueError('expected integer recall option')
     result = int(value)
-    if result <= 0:
-        raise ValueError('expected positive integer')
+    if result < minimum:
+        raise ValueError('recall option below minimum')
     return result
+
+
+def recall_evidence(rows, chunks, *, include_remaining=False):
+    seen_chunks = set()
+    sections = []
+    for index, row in enumerate(rows, 1):
+        fact = row["text"]
+        if row.get("type"):
+            fact = f"**[{row['type']}]** {fact}"
+        lines = [f"## Memory {index}", fact]
+        meta = []
+        start, end = row.get("occurred_start"), row.get("occurred_end")
+        if start:
+            dates = f"{start} – {end}" if end and end != start else start
+            meta.append(f"occurred: {dates}")
+        if row.get("mentioned_at"):
+            meta.append(f"mentioned: {row['mentioned_at']}")
+        chunk_id = row.get("chunk_id")
+        if chunk_id:
+            meta.append(f"chunk: {chunk_id}")
+        if meta:
+            lines.append("_" + " · ".join(meta) + "_")
+        if chunk_id in chunks and chunk_id not in seen_chunks:
+            lines.append("> " + chunks[chunk_id]["text"])
+            seen_chunks.add(chunk_id)
+        sections.append("\n".join(lines))
+    if include_remaining:
+        for chunk_id, chunk in chunks.items():
+            if chunk_id not in seen_chunks:
+                sections.append(f"## Source chunk {chunk_id}\n> {chunk['text']}")
+    return "\n\n".join(sections)
 
 
 def native_state(row):
@@ -141,22 +172,43 @@ def run_operation(request, *, environ=None, urlopen=None):
             query = inputs.get('query')
             if not isinstance(query, str) or not query.strip():
                 raise ValueError('query required')
-            limit = positive_int(inputs.get('node_limit', inputs.get('top_k', 10)))
-            if limit > 1000:
-                raise ValueError('retrieval limit exceeds 1000')
-            budget = env.get('HINDSIGHT_RECALL_BUDGET', 'mid')
-            if budget not in ('low', 'mid', 'high'):
-                raise ValueError('invalid recall budget')
-            tokens = positive_int(env.get('HINDSIGHT_RECALL_MAX_TOKENS', '4096'))
-            data = call('/memories/recall', {'query': query, 'budget': budget, 'max_tokens': tokens}, timeout=150)
+            limit = None
+            if 'node_limit' in inputs or 'top_k' in inputs:
+                limit = recall_integer(inputs.get('node_limit', inputs.get('top_k')))
+                if limit > 1000:
+                    raise ValueError('retrieval limit exceeds 1000')
+            body = {'query': query}
+            if 'HINDSIGHT_RECALL_BUDGET' in env:
+                budget = env['HINDSIGHT_RECALL_BUDGET']
+                if budget not in ('low', 'mid', 'high'):
+                    raise ValueError('invalid recall budget')
+                body['budget'] = budget
+            chunks_mode = env.get('HINDSIGHT_RECALL_INCLUDE_CHUNKS', 'false').lower()
+            if chunks_mode not in ('true', 'false'):
+                raise ValueError('HINDSIGHT_RECALL_INCLUDE_CHUNKS must be true or false')
+            if 'HINDSIGHT_RECALL_MAX_TOKENS' in env:
+                minimum = 0 if chunks_mode == 'true' and limit is None else 1
+                body['max_tokens'] = recall_integer(env['HINDSIGHT_RECALL_MAX_TOKENS'], minimum=minimum)
+            chunk_options = {}
+            if 'HINDSIGHT_RECALL_MAX_CHUNK_TOKENS' in env:
+                if chunks_mode != 'true':
+                    raise ValueError('Chunk budget requires HINDSIGHT_RECALL_INCLUDE_CHUNKS=true')
+                chunk_options['max_tokens'] = recall_integer(env['HINDSIGHT_RECALL_MAX_CHUNK_TOKENS'])
+            if chunks_mode == 'true':
+                body['include'] = {'chunks': chunk_options, 'entities': None}
+            data = call('/memories/recall', body, timeout=150)
             rows = data.get('results')
             if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get('text'), str) or not row['text'].strip() for row in rows):
                 raise ValueError('invalid recall results')
             # Keep native ranking; Workload's node_limit caps the supplied evidence.
-            selected = rows[:limit]
+            selected = rows if limit is None else rows[:limit]
+            evidence = '\n\n'.join(row['text'] for row in selected)
+            if chunks_mode == 'true':
+                evidence = recall_evidence(selected, data.get('chunks') or {}, include_remaining=limit is None)
             output = {'backend_result': data, 'memories': selected, 'node_limit': limit,
-                      'budget': budget, 'max_tokens': tokens,
-                      'evidence_text': '\n\n'.join(row['text'] for row in selected)}
+                      'returned_count': len(rows), 'selected_count': len(selected),
+                      'budget': body.get('budget'), 'max_tokens': body.get('max_tokens'),
+                      'evidence_text': evidence}
         else:
             raise ValueError('unsupported action')
         result = {'status': 'failed' if state == 'failed' else 'ok', 'state': state,

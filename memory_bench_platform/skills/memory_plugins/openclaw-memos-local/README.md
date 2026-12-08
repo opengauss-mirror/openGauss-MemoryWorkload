@@ -2,20 +2,13 @@
 
 使用未经修改的官方 `@memtensor/memos-local-plugin@2.0.8` 和 OpenClaw 2026.6.9。
 这是 Gateway 内的 Local Plugin，不是 `backend_direct` 使用的 MemOS HTTP 后端。
-本适配器只接入现有测试生命周期、原生正文读取审计和 Token 统计。
+本适配器只接入现有测试生命周期、原生工具调用审计和 Token 统计。
 
 ## 部署边界
 
-本 PR 不扩展公共 deploy。原有 `deploy --config`、`deploy status`、
-`run --deployment`、`undeploy` 保持上游行为，见
-[部署说明](../../../../docs/deployment-yaml.md)。用户仍需准备镜像、原生配置及核验命令。
-
-原框架不会自动生成下面的 MemOS Local runtime，也没有本次已撤除的
-`hosted_in_agent`、`runtime_binding`、`model_connections`、`memory_model_proxy`
-能力。不要继续使用已删除的 MemOS deployment 模板。Local Plugin 请先准备独占
-Gateway 环境，再使用下方显式 `run` 命令；不声称原有 `run --deployment` 已支持
-它的自动运行绑定。[backend_direct 配置和命令](../../../../docs/memos-backend-direct.md)
-是另一条独立路径。
+一键部署可使用 [MemOS Agent Plugin 示例](../../../../examples/memos-openclaw/deployment.yaml)。
+已有专用 Gateway 时，使用下方的显式 `run` 命令。
+[backend_direct 配置和命令](../../../../docs/memos-backend-direct.md)适用于 MemOS HTTP 后端。
 
 ## 运行前准备
 
@@ -50,7 +43,7 @@ SHA256 必须从实际文件计算；Viewer 是官方原生接口，通常使用
 
 复用原有代理命令，配置 JSON 包含 `memory_backend: "memos"`、`llm_base_url`、
 `embedding_base_url`、`request_timeout_seconds`。代理默认监听宿主回环地址，
-容器需使用可达的网络安排，例如 Linux host 网络；本 PR 不增加 `--host` 参数。
+容器需使用可达的网络安排，例如 Linux host 网络。
 
 ```bash
 # 在 memory_bench_platform 目录执行；代理单独保持运行。
@@ -88,32 +81,23 @@ python -m memory_bench_platform.cli run \
 写入由官方 `agent_end` 捕获。QA 原生 `memory_add.enabled=false`，阶段切换重启
 专用 Gateway 使配置生效；核验每题结束后记忆数量和写入水位不变。
 
-此版本的 `memos_get` 模型可见内容可能仅为 `INGEST_OK`，历史正文位于
-`details.meta.userText`。适配器在阶段边界使用原生 `GET /api/v1/traces/:id`，
-仅导出已验证成功的历史 trace 正文到 `/runtime/qa-workspace/history/` 的只读文件。
-保留官方存储时已有的截断，不补写原文；不安装辅助插件。
+QA 配置开启 `memory_search`、关闭 `memory_add`。插件在
+`onTurnStart` 自动召回并注入上下文。OpenClaw 禁用 Agent 工具调用，
+Agent 根据插件注入的上下文直接答题。Workload 校验每题的会话身份和工具回执，
+任何成功执行的 Agent 工具调用都会被标记为违规，答案保留作诊断评分。
+升级时使用新部署，并从旧配置移除 `plugin_runtime.options` 中的旧 QA 选项。
 
-QA 只开放 `memos_search`、`memos_get`、`memos_timeline` 和原生 `read`，
-启用 `tools.fs.workspaceOnly=true`。适配器同时设置默认 workspace 和 `main` Agent 的显式
-workspace 为 `/runtime/qa-workspace`，避免 Agent 独立配置覆盖审计目录。
-无事实的工具说明要求先搜索，再读取本题命中的
-trace 文件。通过实际会话 JSONL 核对调用顺序、命中 ID、文件哈希和目录边界；
-自动召回或前一道 QA 命中不构成本题文件读取授权。
-
-如果 Agent 成功读取本题搜索未命中的历史，Workload 会标记 `violation`。
-答案仍交给 Judge 做诊断评分，并从已验证题目的准确率中排除，整轮正式分数置空。
-审计记录缺失或无法核对时，仍按运行失败处理。答案和已采集的 Token 保留。
 原生回执失败或超时仍属于运行失败；迟到召回不视为有效注入。任一必要控制台回执
 缺失时，会在原有等待期限内回退检查同一请求窗口的原生日志文件。
 Agent runner 抛出 HTTP/超时等异常时，公共执行器也会调用已声明的 `after_agent`
 失败收尾，并保留原始异常及已经采集的 Token；收尾异常不会替换原始异常。
 对 owner 和 pending 回执匹配的失败 QA，先保存失败证据，再重启专用只读 Gateway
-终止迟到 hook；服务就绪且记忆快照、正文导出校验通过后，才释放 pending 继续下一题。
+终止迟到 hook；服务就绪且记忆快照校验通过后，才释放 pending 继续下一题。
 不重跑失败 QA，失败会话不能复用；重启或校验失败、记忆发生变化、回执身份不符时
 保持阻塞，历史写入失败也不执行此恢复。报告须披露
-“原生 read + Workload 正文导出/事后审计”、无效 QA 数量和评分覆盖率。
+无效 QA 数量和评分覆盖率。
 
 记忆 Token 使用现有代理；Agent Token 使用现有采集器并去重，保留工具循环和失败
 尝试消耗。Judge 排除，Embedding 单列，cacheRead 已含于输入，不能再次累加。
-正文导出不调用 LLM。记忆侧包含召回请求，不等于纯提取成本；报告 `partial`
+记忆侧包含召回请求，不等于纯提取成本；报告 `partial`
 表示观测小计，不能声称完整成本。官方插件和 MemOS 源码均不修改。

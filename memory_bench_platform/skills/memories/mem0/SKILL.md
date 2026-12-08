@@ -31,7 +31,7 @@ The two paths do not share an HTTP adapter or SDK.
 | MEM0_HTTP_PROFILE | `server` (default): filters.user_id + top_k; `benchmark`: user_id + limit |
 | MEM0_API_KEY | Optional OSS X-API-Key; not the LLM credential |
 | MEM0_RUNTIME_VERSION | Record deployed source, SDK version and image digest |
-| MEM0_TOP_K | Default 20 when the task does not provide node_limit/top_k; native composer currently requests 10 |
+| MEM0_TOP_K | Default 20 when the task does not provide node_limit/top_k |
 | MEM0_HTTP_TIMEOUT_SECONDS | Optional override; default ingest 850s, recall 80s; keep below step deadlines |
 
 The `server` profile follows mem0ai/mem0 server at a39a802. `benchmark` follows
