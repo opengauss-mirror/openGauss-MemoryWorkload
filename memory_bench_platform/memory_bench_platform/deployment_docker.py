@@ -1,13 +1,33 @@
 """Small injectable Docker CLI boundary for deployment operations."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
 import subprocess
 from contextlib import contextmanager
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Callable
+
+
+def _tei_prompt_digest(args, env):
+    # TEI accepts either a literal prefix or a named prompt. CLI overrides env.
+    values = {}
+    for i, arg in enumerate(args):
+        flag, sep, value = arg.partition("=")
+        if flag in ("--default-prompt", "--default-prompt-name"):
+            values[flag[2:].replace("-", "_").upper()] = value if sep else args[i + 1]
+    # Clap only reads the environment fallback for an absent option.
+    for key, raw_value in env.items():
+        if key not in values:
+            values[key] = raw_value.decode()
+    if len(values) > 1:
+        raise ValueError("unverified_embedding_prompt")
+    if values:
+        return hashlib.sha256(json.dumps(values).encode()).hexdigest()
 
 
 class DockerClient:
@@ -50,6 +70,104 @@ class DockerClient:
 
     def inspect(self, container: str) -> dict:
         return json.loads(self._run(["docker", "inspect", container]))[0]
+
+    def tei_identity(self, container, endpoint, *, require_limits=True):
+        """Bind the external TEI listener to the actual model file used by this image."""
+        from urllib.parse import urlsplit
+
+        info = self.inspect(container)
+        url = urlsplit(endpoint)
+        cmd = info["Config"]["Cmd"]
+        path = cmd[cmd.index("--model-id") + 1]
+        port = cmd[cmd.index("--port") + 1]
+        bindings = info["NetworkSettings"]["Ports"][port + "/tcp"]
+        limits = info["HostConfig"]
+        if (path != "/opt/models/bge-m3" or info["State"]["Health"]["Status"] != "healthy"
+                or (require_limits and (not limits["NanoCpus"] or not limits["Memory"]))
+                or not any(b["HostIp"] == url.hostname and int(b["HostPort"]) == url.port
+                           for b in bindings)):
+            raise ValueError("unverified_embedding_endpoint")
+        try:
+            weights, model_config = self._tei_model_digests(info, path)
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            raise ValueError("unverified_embedding_weights") from exc
+        # Entrypoint scripts can change the router's arguments and environment.
+        try:
+            # Encode before crossing the text-mode CLI boundary to preserve CR/LF.
+            cmdline = base64.b64decode(self._run(
+                ["docker", "exec", info["Id"], "base64", "/proc/1/cmdline"])).decode()
+            environ = base64.b64decode(self._run(
+                ["docker", "exec", info["Id"], "base64", "/proc/1/environ"]))
+            if not cmdline.endswith("\0") or (environ and not environ.endswith(b"\0")):
+                raise ValueError("unverified_embedding_prompt")
+            prompt_env = {}
+            for item in environ.split(b"\0")[:-1]:
+                key, _, value = item.partition(b"=")
+                if key in (b"DEFAULT_PROMPT", b"DEFAULT_PROMPT_NAME"):
+                    prompt_env[key.decode()] = value
+            prompt = _tei_prompt_digest(cmdline.split("\0")[:-1], prompt_env)
+        except (RuntimeError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
+            raise ValueError("unverified_embedding_prompt") from exc
+        proof = dict(weights=weights, model_config=model_config, image=info["Image"],
+                     cpus=limits["NanoCpus"], memory=limits["Memory"],
+                     container_id=info["Id"], started_at=info["State"]["StartedAt"])
+        if prompt:
+            proof["default_prompt_sha256"] = prompt
+        return proof
+
+    def _tei_model_digests(self, info, path):
+        """Bind the mapped weights and model inputs to the router's startup layout."""
+        cmd = ["docker", "exec", info["Id"]]
+        if Path(self._run([*cmd, "readlink", "/proc/1/exe"]).strip()).name != "text-embeddings-router":
+            raise ValueError("unverified_embedding_weights")
+        maps = self._run([*cmd, "cat", "/proc/1/maps"])
+        mapped = {(row[5], row[4]) for line in maps.splitlines()
+                  if len(row := line.split(maxsplit=5)) == 6 and row[5].startswith(path + "/")}
+        if len(mapped) != 1:
+            raise ValueError("unverified_embedding_weights")
+        source, inode = mapped.pop()
+        onnx = source == path + "/onnx/model.onnx_data"
+        if not onnx and source != path + "/model.safetensors":
+            raise ValueError("unverified_embedding_weights")
+        entries = self._run([*cmd, "find", path, "-maxdepth", "2", "-printf", r"%y %p\0"])
+        file_types = {entry[2:]: entry[0] for entry in entries.split("\0") if entry}
+        configs = {path + "/config.json", path + "/tokenizer.json"}
+        for name in file_types:
+            relative = name.removeprefix(path + "/")
+            if (relative in {"tokenizer_config.json", "config_sentence_transformers.json", "1_Pooling/config.json"}
+                    or re.fullmatch(r"sentence_[^/]+_config\.json", relative)):
+                configs.add(name)
+        directories = [path]
+        if path + "/1_Pooling" in file_types:
+            directories.append(path + "/1_Pooling")
+        weights = [source]
+        if onnx:
+            directories.append(path + "/onnx")
+            weights = sorted(name for name in file_types if name.startswith(path + "/onnx/"))
+            if (path + "/model.onnx" in file_types or path + "/onnx/model.onnx" not in weights
+                    or source not in weights):
+                raise ValueError("unverified_embedding_weights")
+        files = weights + sorted(configs)
+        if (any(file_types.get(name) != "f" for name in files)
+                or any(file_types.get(name) != "d" for name in directories)):
+            raise ValueError("unverified_embedding_weights")
+        hashes = self._run([*cmd, "sha256sum", *files]).splitlines()
+        if len(hashes) != len(files) or any(not re.fullmatch("[a-f0-9]{64}  " + re.escape(f), row)
+                                           for f, row in zip(files, hashes)):
+            raise ValueError("unverified_embedding_weights")
+        # Directory ctimes also cover removed startup inputs, including a preferred root graph.
+        # Docker emits RFC3339Nano. datetime alone truncates the last three digits.
+        stamp = info["State"]["StartedAt"]
+        seconds = datetime.fromisoformat(stamp).replace(microsecond=0).timestamp()
+        fraction = re.search(r"\.\d+", stamp)
+        started = Decimal(int(seconds)) + Decimal(fraction[0] if fraction else "0")
+        stats = self._run([*cmd, "stat", "-c", "%i %.9Z", *files, *directories]).splitlines()
+        if (len(stats) != len(files) + len(directories) or stats[files.index(source)].split()[0] != inode
+                or any(Decimal(row.split()[1]) >= started for row in stats)):
+            raise ValueError("unverified_embedding_weights")
+        weights_digest = (hashes[0][:64] if not onnx else
+                          hashlib.sha256("\n".join(hashes[:len(weights)]).encode()).hexdigest())
+        return weights_digest, hashlib.sha256("\n".join(hashes[len(weights):]).encode()).hexdigest()
 
     def exec_json(self, container: str, command: list[str], input_data: object | None = None,
                   *, timeout_seconds: int = 300) -> dict:

@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .deployment_config import load_deployment, resolve_groups
-from .deployment_lifecycle import deploy, status, undeploy
+from .deployment_lifecycle import deploy, disposable_ogmemory, status, undeploy
 from .deployment_run import (run_deployment, planned_attempt, reserve_run_directories,
                              release_run_directories)
 from .deployment_store import DeploymentStore, deployment_identity
@@ -106,6 +106,12 @@ def run_experiment(config_path: Path, profiling_path: Path | None, cwd: Path, do
     config_path = config_path.resolve()
     profiling_path = profiling_path.resolve() if profiling_path else None
     config = load_deployment(config_path)
+    disposable = disposable_ogmemory(config)
+    if config.experiment.model_controls:
+        from .deployment_context import preflight_controls
+        gaps = preflight_controls(config)
+        if gaps:
+            raise ValueError("pre_deploy: " + ", ".join(gaps))
     repeat = config.experiment.repeat if repeat is None else repeat
     compare_baseline = config.experiment.compare_baseline if compare_baseline is None else compare_baseline
     if type(repeat) is not int or repeat < 1:
@@ -146,7 +152,45 @@ def run_experiment(config_path: Path, profiling_path: Path | None, cwd: Path, do
         temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         os.replace(temporary, archive / "experiment.json")
 
+    def archive_logs():
+        # Preserve container evidence before removing owned services. Archives are
+        # private; raw service logs may contain model inputs or credentials.
+        if owned and hasattr(docker, "container_logs"):
+            details = {"round": owned_round} if disposable and repeat > 1 else {}
+            try:
+                log_store = DeploymentStore(cwd)
+                log_store.acquire_lock(config.name)
+                try:
+                    deployed = log_store.read(config.name)
+                    if deployment_identity(deployed) != expected_deployment:
+                        raise ValueError("experiment_deployment_changed")
+                    directory = archive
+                    if disposable and repeat > 1:
+                        directory = archive / f"round-{owned_round}"
+                        directory.mkdir(mode=0o700)
+                    failures = []
+                    for group, services in deployed.containers.items():
+                        for service, cid in services.items():
+                            try:
+                                contents = docker.container_logs(cid)
+                            except Exception as exc:
+                                failures.append(dict(group=group, service=service, error_type=type(exc).__name__))
+                                continue
+                            log = directory / f"{group}-{service}.log"
+                            with os.fdopen(os.open(log, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "w") as stream:
+                                stream.write(contents)
+                finally:
+                    log_store.release_lock(config.name)
+                if failures:
+                    record("logs", "unavailable", error_type=failures[0]["error_type"],
+                           failed_services=failures, **details)
+                else:
+                    record("logs", "completed", **details)
+            except Exception as exc:
+                record("logs", "unavailable", error_type=type(exc).__name__, **details)
+
     owned = False
+    owned_round = 1
     suite_dir = None
     expected_deployment = None
     reserved_runs = {}
@@ -191,6 +235,18 @@ def run_experiment(config_path: Path, profiling_path: Path | None, cwd: Path, do
         if accounting and repeat > 1:
             accounting["usage_scope"] = archive
         for round_number in range(1, repeat + 1):
+            if disposable and round_number > 1:
+                archive_logs()
+                undeploy(config.name, cwd, docker, expected_deployment=expected_deployment)
+                owned = False
+                deployed = deploy(config_path, cwd, docker)
+                owned = True
+                owned_round = round_number
+                expected_deployment = deployment_identity(deployed)
+                checked = status(config.name, cwd, docker)
+                if not checked.ready or deployment_identity(checked.state) != expected_deployment:
+                    raise ValueError("replacement_deployment_unverified")
+                record("replace", "completed", round=round_number)
             selected = [a for a in attempts if a["round"] == round_number]
             before = set((cwd / "runs").glob(f"{config.name}-*/suite_summary.json"))
             try:
@@ -260,26 +316,7 @@ def run_experiment(config_path: Path, profiling_path: Path | None, cwd: Path, do
         raise
     finally:
         try:
-            # Preserve container evidence before removing owned services. Archives are
-            # private; raw service logs may contain model inputs or credentials.
-            if owned and hasattr(docker, "container_logs"):
-                try:
-                    log_store = DeploymentStore(cwd)
-                    log_store.acquire_lock(config.name)
-                    try:
-                        deployed = log_store.read(config.name)
-                        if deployment_identity(deployed) != expected_deployment:
-                            raise ValueError("experiment_deployment_changed")
-                        for group, services in deployed.containers.items():
-                            for service, cid in services.items():
-                                log = archive / f"{group}-{service}.log"
-                                with os.fdopen(os.open(log, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "w") as stream:
-                                    stream.write(docker.container_logs(cid))
-                    finally:
-                        log_store.release_lock(config.name)
-                    record("logs", "completed")
-                except Exception as exc:
-                    record("logs", "unavailable", error_type=type(exc).__name__)
+            archive_logs()
             if owned and cleanup_owned_deployment:
                 try:
                     undeploy(config.name, cwd, docker, expected_deployment=expected_deployment)

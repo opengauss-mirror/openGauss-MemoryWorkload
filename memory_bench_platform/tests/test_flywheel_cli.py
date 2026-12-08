@@ -1078,3 +1078,17 @@ def test_confirmation_checks_supplied_completion_of_excluded_snapshot(
             recompute_comparison(confirmed)
     else:
         assert recompute_comparison(confirmed) == document
+
+
+def test_explicit_revision_denial_survives_archive_replay(tmp_path):
+    from memory_bench_platform.flywheel.compare import run_compare
+
+    template = build_snapshot(native_run(tmp_path / "template"))
+    policy = options(allow_unrevisioned_models=True).policy()
+    a, b = [manifest(tmp_path / name, cohort(template, name, policy=policy))
+            for name in ("baseline", "candidate")]
+    for opt, expected in [(CompareOptions(allow_unrevisioned_models=False), False),
+                          (CompareOptions(), True)]:
+        directory = run_compare([a], [b], cwd=tmp_path, options=opt)
+        row = read(directory / "compare.json")["combinations"]["combo"]
+        assert row["comparison_policy"].get("allow_unrevisioned_models", False) is expected

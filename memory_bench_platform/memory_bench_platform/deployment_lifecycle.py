@@ -291,11 +291,27 @@ def _target_services(group: DeploymentGroup, target: str, combination=None) -> l
     return [target]
 
 
+def disposable_ogmemory(config):
+    groups = resolve_groups(config)
+    if not any(g.memory_template.environment.get("OGMEM_STATE_MODE") == "fresh-instance-v1"
+               for g in groups):
+        return False
+    group = groups[0]
+    exp = config.experiment
+    if (len(config.combinations) != 1 or group.shared_memory_instance_id
+            or group.memory_template.skill != "ogmemory" or not group.vector_template
+            or not exp.fresh or not exp.cleanup_owned_deployment or exp.state_policy != "reset_each_run"
+            or any(s.state_mounts for s in _service_templates(group).values())):
+        raise ValueError("disposable instance requires owned services without shared storage")
+    return True
+
+
 def deploy(config_path: Path, cwd: Path, docker: DockerClient,
            agent_items: list[str] | None = None, memory_items: list[str] | None = None) -> DeploymentState:
     config = apply_config_overrides(load_deployment(config_path), agent_items or [], memory_items or [])
     if config.pressure_tests:
         raise DeploymentFailed("pressure_tests need the separate multi-agent pressure implementation")
+    disposable = disposable_ogmemory(config)
     groups = resolve_groups(config)
     _resources_preflight(groups, docker)
     for group in groups:
@@ -324,7 +340,7 @@ def deploy(config_path: Path, cwd: Path, docker: DockerClient,
             group_dir.mkdir(mode=0o700)
             for service in _service_templates(group).values():
                 for mount in service.config_mounts:
-                    if mount.builtin:
+                    if mount.builtin or disposable:
                         source = mount.resolve_source(group.source_root)
                         state.source_hashes[str(source)] = _hash(source)
                 for config_file in service.config_files.values():
@@ -341,6 +357,9 @@ def deploy(config_path: Path, cwd: Path, docker: DockerClient,
                             state.source_hashes[str(source)] = _hash(source)
             mounts = prepare_instance_configs(group, group_dir / "configs")
             rendered = render_project(group, config.name, mounts, directory)
+            if disposable:
+                # Only this generation of containers can own its writable layers.
+                rendered["name"] += "_" + os.urandom(12).hex()
             if config.local_images_only:
                 for service in rendered["services"].values():
                     service["pull_policy"] = "never"
@@ -382,6 +401,11 @@ def deploy(config_path: Path, cwd: Path, docker: DockerClient,
                 if not cid:
                     raise DeploymentFailed(f"missing container: {service_name}")
                 inspect = docker.inspect(cid)
+                if disposable and service_name in ("memory", "vector") and any(
+                    m.get("RW", True) for m in inspect.get("Mounts", [])
+                    if m.get("Type") in ("bind", "volume")
+                ):
+                    raise DeploymentFailed("disposable instance has persistent storage")
                 state.containers[group.project_key][service_name] = cid
                 state.ports[group.project_key][service_name] = _ports(inspect)
                 expected_image = docker.inspect_image(template.image.name)["Id"]

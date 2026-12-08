@@ -64,3 +64,19 @@ Disable memory plugins/tools on the answering agent so it uses only the supplied
 This is the platform's session-based native protocol, not a reproduction of the OpenClaw `after_turn` protocol in locomo-test. Pin the deployed source and record the data hash, model settings, compose token budget and result coverage when comparing scores.
 
 Backend-direct QA uses the shared platform prompt: answer from recalled evidence, allow reasonable supported inferences, and abstain only when no reasonable answer is supported. Compose controls retrieval internally; generic `node_limit` / `top_k` inputs are not applied.
+
+### Isolated reset for controlled experiments
+
+For `OGMEM_STATE_MODE=fresh-instance-v1`, use one owned, fresh combination with cleanup enabled,
+no state mounts and a dedicated openGauss service named `vector`. The experiment runner creates
+a new Compose project per round and replaces the previous generation only after checking its
+deployment identity and container IDs. This replaces worker caches, buffered sessions, the AGFS
+tree, the vector database and the outbox together. Never delete by `OGMEM_ACCOUNT_ID` prefix.
+User deletion in the admin API does not establish that stored memories have been removed.
+
+Mount both state scripts read-only in the same directory. Run reset before each round, then
+probe again before work and after the final operation. Reset requires two independent empty
+observations. The probe reads the resolved configuration, health, vector and usage tables,
+AGFS and Chroma files and pending or failed outbox entries. Only DONE receipts are settled.
+It accepts a nonempty, settled end state. Both commands fail closed and print only a digest
+or a generic failure. Keep warmup disabled.

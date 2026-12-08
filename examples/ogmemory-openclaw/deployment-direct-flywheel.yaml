@@ -1,0 +1,194 @@
+schema: deployment/1
+env_file: .env
+local_images_only: true
+name: ogmemory-flywheel
+hardware_profile: arm183-bge-m3
+agents:
+  claw:
+    skill: openclaw
+    image: {name: "${OPENCLAW_IMAGE}"}
+    resources: {cpus: 8, memory_mb: 16384}
+    command: [openclaw, gateway, run]
+    container_port: 18789
+    healthcheck_interval_seconds: 5
+    healthcheck:
+      - CMD
+      - node
+      - -e
+      - fetch('http://127.0.0.1:18789/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))
+    verify:
+      expected_version: 2026.6.9
+      command:
+        - node
+        - -e
+        - |
+          (async()=>{
+            const config=JSON.parse(require("fs").readFileSync(process.env.OPENCLAW_CONFIG_PATH));
+            const provider=config.models.providers.bench;
+            const model=provider.models[0].id;
+            const primary=config.agents.defaults.model.primary;
+            if(primary!=="bench/"+model || !provider.apiKey) throw Error("model mismatch");
+            if(!(await fetch(process.env.MEMORY_URL+"/api/v1/health")).ok) throw Error("unreachable");
+            console.log(JSON.stringify({version:require("/app/package.json").version,
+              endpoints:{MEMORY_URL:process.env.MEMORY_URL},reachable:{memory:true},
+              effective_parameters:{primary,llm:{provider:provider.api,model,
+                hosted:new URL(provider.baseUrl).origin==="https://api.deepseek.com",
+                revision:null,settings:{api:provider.api,model:provider.models[0],endpoint:provider.baseUrl}}}}));
+          })().catch(()=>process.exit(1))
+    client:
+      endpoint_env: OPENCLAW_GATEWAY_URL
+      environment_from: {OPENCLAW_GATEWAY_TOKEN: DIRECT_GATEWAY_TOKEN}
+    environment: {OPENCLAW_CONFIG_PATH: /etc/openclaw.json, HOME: /tmp, OPENCLAW_STATE_DIR: /tmp/.openclaw}
+    config_files:
+      runtime:
+        source: configs/openclaw-direct.json
+        target: /etc/openclaw.json
+        format: json
+        mode: '0644'
+        expand_env: true
+        parameters:
+          primary: {pointer: /agents/defaults/model/primary, type: string}
+    service_endpoints: {MEMORY_URL: memory}
+memories:
+  ogmemory:
+    skill: ogmemory
+    resources: {cpus: 8, memory_mb: 16384}
+    client:
+      endpoint_env: OGMEM_API_URL
+      environment_from: {OGMEM_API_KEY: OGMEM_API_KEY}
+    image: {name: "${MEMORY_IMAGE}"}
+    container_port: ${MEMORY_PORT:int}
+    healthcheck_interval_seconds: 5
+    healthcheck:
+      - CMD
+      - python3
+      - -c
+      - |
+        import json, os, urllib.request
+        h=json.load(urllib.request.urlopen("http://127.0.0.1:"+os.environ["BENCH_PORT"]+"/api/v1/health",timeout=5))
+        assert h["status"]=="ok" and h["agfs"] is True
+    environment:
+      BENCH_PORT: ${MEMORY_PORT}
+      OGMEM_CONFIG: /etc/ogmem/config.yaml
+      OGMEM_STATE_MODE: fresh-instance-v1
+      BENCH_TEI_CONTAINER: ${EMBEDDING_CONTAINER}
+      OPENGAUSS_HOST: vector
+      OPENGAUSS_PORT: '5432'
+      OPENGAUSS_DBNAME: postgres
+      OPENGAUSS_USER: gaussdb
+    verify:
+      expected_version: http-health/1
+      command:
+        - python3
+        - -c
+        - |
+          import json, os, urllib.request, yaml, psycopg2, sys
+          sys.path.insert(0,"/opt/ogmem")
+          from providers.unified_config import OgMemConfig
+          runtime=OgMemConfig.load("/tmp/ogmem.resolved.yaml")
+          from urllib.parse import urlsplit
+          with open("/tmp/ogmem.resolved.yaml") as f:
+              c=yaml.safe_load(f)
+          def get(url):
+              return json.load(urllib.request.urlopen(url,timeout=10))
+          h=get("http://127.0.0.1:"+os.environ["BENCH_PORT"]+"/api/v1/health")
+          llm, emb=c["llm"], c["embedding"]
+          info=get(emb["base_url"].removesuffix("/v1")+"/info")
+          assert h["status"]=="ok" and h["agfs"] and h["llm"]==llm["model"]
+          assert info["served_model_name"]==emb["model"]
+          with psycopg2.connect(c["vector_db"]["connection_string"],connect_timeout=5) as db:
+              with db.cursor() as cur:
+                  cur.execute("SELECT '[1,0]'::vector <=> '[1,0]'::vector")
+                  assert cur.fetchone()[0]==0
+          params=dict(extraction_mode=runtime.extraction_mode, workers=c["service"]["workers"],max_tokens=llm["max_tokens"],
+              llm=dict(provider=llm["provider"],model=llm["model"],revision=None,
+                       hosted=urlsplit(llm["base_url"]).hostname=="api.deepseek.com",
+                       settings=dict(max_tokens=llm["max_tokens"],endpoint=llm["base_url"])),
+              embedding=dict(provider=emb["provider"],model=info["served_model_name"],revision=info.get("model_sha"),
+                             settings=dict(endpoint=emb["base_url"],dtype=info["model_dtype"],pooling=info["model_type"],
+                                           dimension=int(c["vector_db"]["dimension"]),tei=info["version"],
+                                           batching={k:info[k] for k in ("max_batch_tokens","max_batch_requests",
+                                               "max_client_batch_size","max_concurrent_requests","max_input_length",
+                                               "auto_truncate","tokenization_workers")})))
+          print(json.dumps(dict(version="http-health/1",endpoints=dict(VECTOR_URL=os.environ["VECTOR_URL"]),
+                                reachable=dict(vector=True),effective_parameters=params)))
+    environment_from:
+      LLM_BASE_URL: LLM_BASE_URL
+      LLM_MODEL: LLM_MODEL
+      LLM_API_KEY: LLM_API_KEY
+      EMBEDDING_BASE_URL: EMBEDDING_BASE_URL
+      EMBEDDING_MODEL: EMBEDDING_MODEL
+      EMBEDDING_API_KEY: EMBEDDING_API_KEY
+      EMBEDDING_DIMENSION: EMBEDDING_DIMENSION
+      OPENGAUSS_PASSWORD: DB_PASSWORD
+      OG_ROOT_API_KEY: OGMEM_API_KEY
+    service_endpoints: {VECTOR_URL: vector}
+    config_files:
+      runtime:
+        source: configs/ogmemory-flywheel.yaml
+        target: /etc/ogmem/config.yaml
+        format: yaml
+        mode: '0644'
+        expand_env: true
+        parameters:
+          extraction_mode: {pointer: /memory/extraction/mode, type: string}
+          workers: {pointer: /service/workers, type: integer}
+          max_tokens: {pointer: /llm/max_tokens, type: integer}
+    config_mounts:
+      - source: ../../memory_bench_platform/skills/memories/ogmemory/scripts/reset_logical_state.py
+        target: /opt/bench/reset_logical_state.py
+      - source: ../../memory_bench_platform/skills/memories/ogmemory/scripts/probe_logical_state.py
+        target: /opt/bench/probe_logical_state.py
+vectors:
+  database:
+    image: {name: "${OPENGAUSS_IMAGE}"}
+    resources: {cpus: 8, memory_mb: 16384}
+    container_port: 5432
+    privileged: true
+    environment_from: {GS_PASSWORD: DB_PASSWORD, GS_USER_PASSWORD: DB_PASSWORD}
+    healthcheck_interval_seconds: 10
+    healthcheck:
+      - CMD-SHELL
+      - su - omm -c "gsql -d postgres -p 5432 -c 'SELECT 1;'" >/dev/null 2>&1
+combinations:
+  - id: ogmemory-openclaw
+    benchmark: locomo
+    agent: claw
+    memory: ogmemory
+    memory_integration: backend_direct
+    vector: database
+    data_path: ${DATA_PATH}
+    execution: {sample_concurrency: 1, qa_concurrency: 1, judge_concurrency: 1}
+    preparation:
+      reset_before_run:
+        enabled: true
+        target: memory
+        command: [python3, /opt/bench/reset_logical_state.py]
+      state_probe:
+        enabled: true
+        target: memory
+        command: [python3, /opt/bench/probe_logical_state.py]
+experiment:
+  fresh: true
+  cleanup_owned_deployment: true
+  state_policy: reset_each_run
+  optimization_target: [memory]
+  model_mode: real-model
+  model_controls:
+    agent_llm: {service: agent, config: runtime, provider_class: /llm/provider, model_id: /llm/model, revision: /llm/revision, settings: /llm/settings}
+    memory_llm: {service: memory, config: runtime, provider_class: /llm/provider, model_id: /llm/model, revision: /llm/revision, settings: /llm/settings}
+    memory_embedding: {service: memory, config: runtime, provider_class: /embedding/provider, model_id: /embedding/model, revision: /embedding/revision, settings: /embedding/settings}
+  comparison_policy:
+    quality_margin: 0.01
+    alpha: 0.05
+    min_coverage: 1.0
+    min_effect: 0.05
+    guardrail_margin: 0.05
+    min_request_success: 0.99
+    max_success_drop: 0.01
+    max_system_failure_rate: 0.0
+    min_runs: 3
+    bootstrap_iterations: 2000
+    allow_unrevisioned_models: true
+    required_metrics: ["step:memory:flush.p95_ms", "step:memory:recall.p95_ms"]
+    primary_metrics: ["step:memory:recall.p95_ms"]

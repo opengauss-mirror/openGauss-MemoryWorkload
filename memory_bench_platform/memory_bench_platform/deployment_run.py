@@ -150,6 +150,8 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
             raise ValueError("deployment is not ready: " + "; ".join(checked.drift))
         state = checked.state
         config = load_deployment(Path(state.config_path))
+        if deployment_lifecycle.disposable_ogmemory(config) and not (owned_experiment and expected_deployment):
+            raise ValueError("disposable instance requires an owned experiment")
         groups = {combo.id: group for group in resolve_groups(config) for combo in group.combinations}
         if combination_id and combination_id not in groups:
             raise ValueError(f"unknown combination: {combination_id}")
@@ -314,8 +316,20 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                                      judge_concurrency=combo.execution.judge_concurrency)
                     policy = (comparison_policies[combo.id] if comparison_policies is not None
                               else config.experiment.comparison_policy)
+                    tei_runtime = {}
                     context = build_deployment_context(state, config, group, combo, execution=execution,
-                        model_mode=resolve_model_mode(group, combo, config.experiment.model_mode), declared_policy=policy)
+                        model_mode=resolve_model_mode(group, combo, config.experiment.model_mode), declared_policy=policy,
+                        docker=docker, child_env=env, tei_runtime=tei_runtime)
+                    if tei_runtime:
+                        record["tei_runtime"] = tei_runtime
+                    if config.experiment.model_controls:
+                        from .model_identity import controls_status
+                        allow = bool(policy and policy.get("allow_unrevisioned_models"))
+                        if controls_status(context["protocol"]["models"], None,
+                                           allow_unrevisioned=allow) != "verified":
+                            raise ValueError("post_deploy: model_unverified")
+                        if not all(context["hardware"]["facts"].values()):
+                            raise ValueError("post_deploy: hardware_unverified")
                     context["preparation_result"]["round"] = attempt["round"]
                     write_document(run_dir / CONTEXT, context, "deployment-context.schema.json")
                     if policy is not None:
@@ -381,6 +395,23 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                                 state.restart_counts[cid] = int(inspect.get("RestartCount", 0))
                                 state.start_times[cid] = inspect.get("State", {}).get("StartedAt", "")
                                 store.write_atomic(state)
+                            if "BENCH_TEI_CONTAINER" in memory.environment:
+                                try:
+                                    actual = docker.tei_identity(memory.environment["BENCH_TEI_CONTAINER"],
+                                                                 os.environ["EMBEDDING_BASE_URL"], require_limits=False)
+                                except ValueError as exc:
+                                    reason = str(exc)
+                                    if reason not in {"unverified_embedding_weights", "unverified_embedding_prompt",
+                                                      "unverified_embedding_endpoint"}:
+                                        raise
+                                    tei_runtime["after"] = {"error": reason}
+                                    if evidence["failure_kind"] is None:
+                                        evidence.update(failure_kind="system_failure", reason=reason)
+                                    raise
+                                tei_runtime["after"] = actual
+                                if actual != tei_runtime.get("before"):
+                                    evidence.update(failure_kind="system_failure", reason="embedding_runtime_changed")
+                                    raise ValueError("embedding_runtime_changed")
                             if config.experiment.state_policy != "carry_over":
                                 post = probe_run_state(group, combo, docker=docker,
                                                        containers=state.containers[group.project_key])

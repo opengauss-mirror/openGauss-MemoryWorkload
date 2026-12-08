@@ -1,5 +1,6 @@
 kind: memory
 id: ogmemory
+behavior_env: [OGMEM_COMPOSE_TOKEN_BUDGET, OGMEM_COMPOSE_TIMEOUT_SECONDS, OGMEM_FLUSH_TIMEOUT_SECONDS]
 version: 0.1.0
 version_policy:
   default_selection: latest_official_release_tag

@@ -409,6 +409,8 @@
           "maxLength": 256,
           "pattern": "^(?![/\\\\])(?![A-Za-z]:[/\\\\])(?!.*://)[^\\r\\n]+$"
         },
+        "source": {"enum": ["verify", "judge_runtime"]},
+        "revision_status": {"enum": ["verified", "model_revision_unverifiable", "unknown"]},
         "revision": {
           "type": [
             "string",

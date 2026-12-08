@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class MeanReduction(BaseModel):
@@ -157,7 +158,20 @@ class BenchmarkManifest(BaseModel):
         return data
 
 
-class AgentManifest(BaseModel):
+class AdapterManifest(BaseModel):
+    behavior_env: list[str] = Field(default_factory=list)
+
+    @field_validator("behavior_env")
+    @classmethod
+    def public_names(cls, names):
+        for name in names:
+            if (not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", name)
+                    or re.search(r"KEY|TOKEN$|SECRET|PASSWORD|URL|ENDPOINT|ACCOUNT", name)):
+                raise ValueError("invalid behavior environment name")
+        return names
+
+
+class AgentManifest(AdapterManifest):
     kind: Literal["agent"] = "agent"
     id: str
     version: str
@@ -182,7 +196,7 @@ class AgentManifest(BaseModel):
         return data
 
 
-class MemoryManifest(BaseModel):
+class MemoryManifest(AdapterManifest):
     kind: Literal["memory"] = "memory"
     id: str
     version: str
@@ -207,7 +221,7 @@ class MemoryManifest(BaseModel):
         return data
 
 
-class MemoryPluginManifest(BaseModel):
+class MemoryPluginManifest(AdapterManifest):
     kind: Literal["memory_plugin"] = "memory_plugin"
     id: str
     version: str

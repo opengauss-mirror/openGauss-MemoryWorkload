@@ -128,7 +128,7 @@ def _eligible(group, name, policy, *, completed_before=None):
         execution = snapshot["execution"]
         protocol = snapshot["protocol"]
         if (
-            not _controlled(snapshot)
+            not _controlled(snapshot, policy)
             or protocol["execution"] != work["execution"]
             or not protocol["models"]
             or (

@@ -1,5 +1,6 @@
 kind: memory
 id: hindsight
+behavior_env: [HINDSIGHT_RECALL_BUDGET, HINDSIGHT_RECALL_MAX_TOKENS]
 version: 0.1.0
 version_policy:
   default_selection: latest_official_release_tag
