@@ -36,3 +36,19 @@ RecordingDocker 子进程环境快照摘录。未设置其他声明项，两个�
 | 64000 | `ff001def0abbb4b4c2d2dd78c4bb67d0b12ba257c0c836fb37e68c217eafc209` |
 
 行为、部署、上下文与兼容测试共 83 通过、1 跳过。真实子进程待 T3。
+
+## 1.5-T2 · 183 实例隔离与重置
+
+2026-12-08，独立 Docker，oGMemory `828978ecfa0c`、openGauss `b0bfe6dfe761`、BGE-M3 `11ec541ce0cf`，DeepSeek Flash。使用 docker compose 分别创建独立 r1、r2、r3 和 control，实际写入通过仓库 run_operation.py 的 ingest → flush → status → recall。两轮复用相同的两个 scope，使用不同标记。第三方对照始终保留自己的标记。原始计数和命中记录在 183 的 `/data0/fangt/control/proof.log`。此处验证脚本和实例替换的实际效果，平台自动编排另由 T3 验证。
+
+| 轮次 | 向量行 / 账号 | AGFS 文件 / Chroma 文件 | usage / 待处理 | 召回 |
+| --- | --- | --- | --- | --- |
+| r1 写后 | 14 / 2 | 107 / 0 | 10 / 0 | 0 只命中 0，1 只命中 1 |
+| r2 写前 | 0 / 0 | 0 / 0 | 0 / 0 | 两个旧标记均未命中 |
+| r2 写后 | 14 / 2 | 117 / 0 | 12 / 0 | 2 只命中 2，3 只命中 3 |
+| r3 写前 | 0 / 0 | 0 / 0 | 0 / 0 | 两个旧 scope 的召回均为空 |
+
+三次空态摘要均为 `3766ee519f567cd0256f822ffb175fd9279c8650a32afa9585b1c81549863e8d`。
+写后分别为 `24bff995e6a665c767d25f8eb01be56113c4119bbd62694bb96d2c4b69c7b3e2`、
+`c85d43a2afcd6507fda5f08c1359ae1ca22ecf762f288863ce0ed0b27253bd6e`。
+AGFS 使用 localfs，CacheFS 关闭，进程缓存随实例替换，Chroma 未启用。初版把 .outbox-done 的完成回执误判为待处理，修正后仅放行状态 DONE 的回执。已写实例再次执行 reset 被拒绝。

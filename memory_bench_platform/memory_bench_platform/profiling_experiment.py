@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .deployment_config import load_deployment, resolve_groups
-from .deployment_lifecycle import deploy, status, undeploy
+from .deployment_lifecycle import deploy, disposable_ogmemory, status, undeploy
 from .deployment_run import (run_deployment, planned_attempt, reserve_run_directories,
                              release_run_directories)
 from .deployment_store import DeploymentStore, deployment_identity
@@ -106,6 +106,7 @@ def run_experiment(config_path: Path, profiling_path: Path | None, cwd: Path, do
     config_path = config_path.resolve()
     profiling_path = profiling_path.resolve() if profiling_path else None
     config = load_deployment(config_path)
+    disposable = disposable_ogmemory(config)
     if config.experiment.model_controls:
         from .deployment_context import preflight_controls
         gaps = preflight_controls(config)
@@ -196,6 +197,16 @@ def run_experiment(config_path: Path, profiling_path: Path | None, cwd: Path, do
         if accounting and repeat > 1:
             accounting["usage_scope"] = archive
         for round_number in range(1, repeat + 1):
+            if disposable and round_number > 1:
+                undeploy(config.name, cwd, docker, expected_deployment=expected_deployment)
+                owned = False
+                deployed = deploy(config_path, cwd, docker)
+                owned = True
+                expected_deployment = deployment_identity(deployed)
+                checked = status(config.name, cwd, docker)
+                if not checked.ready or deployment_identity(checked.state) != expected_deployment:
+                    raise ValueError("replacement_deployment_unverified")
+                record("replace", "completed", round=round_number)
             selected = [a for a in attempts if a["round"] == round_number]
             before = set((cwd / "runs").glob(f"{config.name}-*/suite_summary.json"))
             try:

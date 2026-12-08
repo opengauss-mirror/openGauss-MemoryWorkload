@@ -150,6 +150,8 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
             raise ValueError("deployment is not ready: " + "; ".join(checked.drift))
         state = checked.state
         config = load_deployment(Path(state.config_path))
+        if deployment_lifecycle.disposable_ogmemory(config) and not (owned_experiment and expected_deployment):
+            raise ValueError("disposable instance requires an owned experiment")
         groups = {combo.id: group for group in resolve_groups(config) for combo in group.combinations}
         if combination_id and combination_id not in groups:
             raise ValueError(f"unknown combination: {combination_id}")
