@@ -431,7 +431,7 @@ memory-bench experiment --config "$dir/experiment.yaml"
 
 当前 Workload 的部署和运行校验固定使用 `@memtensor/memos-local-plugin@2.0.8`。npm 正式版 `2.0.21` 要求 Node.js 22 或更高版本。升级前需同步调整 Workload 的版本校验，并验证插件加载、历史写入和 QA 召回。请使用下方固定版本的安装命令。
 
-QA 阶段由 MemOS 插件自动召回并注入上下文，OpenClaw 根据注入的记忆答题。评测禁用 Agent 的显式记忆工具调用，并关闭 QA 阶段的记忆写入。
+QA 阶段由 MemOS 插件自动召回并注入上下文。Agent 可按需调用 `memos_search` 和 `memos_get`，记忆写入保持关闭。
 
 填写 `EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_API_KEY`、`EMBEDDING_DIMENSION`，维度须与模型实际输出一致。
 
@@ -556,7 +556,7 @@ memory-bench score-run --benchmark beam --run-dir "$run_dir"
 `verified` 表示回执已确认，`unverified` 表示回执缺失或无法关联，
 `violation` 表示已确认违反评测条件。
 例如 Mem0 在本题日志窗口产生多条无法关联的回执时，正常回答仍可评分。
-MemOS 的 QA 禁用 Agent 工具。若回执记录到成功执行的 Agent 工具调用，该题标记为 `violation`，评分只用于诊断。
+MemOS 的 QA 仅允许 `memos_search` 和 `memos_get`。若回执记录到成功执行其他 Agent 工具，该题标记为 `violation`，评分只用于诊断。
 
 在 `reports/summary.json` 的 `resource_summary.evaluation.qa_memory_verification`
 中查看已评分题的准确率（`answered`）、通过记忆路径验证的题目准确率（`verified`）

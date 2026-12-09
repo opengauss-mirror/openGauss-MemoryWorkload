@@ -21,7 +21,7 @@ def prepare(spec, context):
     if not spec.get('upstream_plugin') or not spec.get('memory_config'):
         raise ValueError('MemOS requires upstream_plugin and memory_config')
     if spec.get('options'):
-        raise ValueError('MemOS uses automatic recall and no longer accepts legacy plugin options')
+        raise ValueError('MemOS does not accept plugin_runtime.options')
     if context['memory_port'] != 18799:
         raise ValueError('Official MemOS Local 2.0.8 fixes its HTTP endpoint at container port 18799')
     upstream = Path(spec['upstream_plugin'])
@@ -46,7 +46,7 @@ def prepare(spec, context):
     config['plugins']['entries'][PLUGIN]['config'] = {'memory_add': {'enabled': False}}
     C['save'](directory / 'openclaw.json', config)
     final = copy.deepcopy(config)
-    L['set_phase_config'](final, capture=False)
+    L['set_phase_config'](final, capture=False, finished=True)
     info = {'version': '2.0.8', 'plugin_path': str(upstream), 'plugin_hashes': C['file_hashes'](upstream),
             'ingest_recall': 'native_enabled', 'serial_samples': True,
             'memos_config_sha256': hashlib.sha256((directory / 'memos/config.yaml').read_bytes()).hexdigest()}

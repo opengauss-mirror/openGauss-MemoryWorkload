@@ -1,7 +1,7 @@
 """Official MemOS Local 2.0.8, exclusive serial runtime, native lightweight mode.
 
 The official memory_search.enabled flag is not implemented in this release:
-native recall remains active during ingest. QA uses native automatic recall.
+native recall remains active during ingest. QA allows automatic recall, explicit search, and detail lookup.
 """
 import fcntl
 import hashlib
@@ -19,8 +19,10 @@ import uuid
 
 PLUGIN = 'memos-local-plugin'
 VERSION = '2.0.8'
+QA_READ_ONLY_TOOLS = ('memos_search', 'memos_get')
 DETAIL_DISCLOSURE = {
-    'implementation': 'official_memos_auto_recall',
+    'implementation': 'official_memos_auto_recall_search_and_get',
+    'allowed_tools': list(QA_READ_ONLY_TOOLS),
     'official_source': 'unchanged',
 }
 
@@ -207,7 +209,7 @@ def audit_tools(records):
     for call in calls.values():
         name = call['name']
         counts[name] = counts.get(name, 0) + 1
-        if call.get('succeeded'):
+        if call.get('succeeded') and name not in QA_READ_ONLY_TOOLS:
             unauthorized += 1
     incomplete = sum(not call['completed'] for call in calls.values())
     return {'tool_calls': counts, 'unauthorized_successful_tools': unauthorized,
@@ -245,8 +247,7 @@ def captured_trace_id(db_path, capture, key):
     return trace_id
 
 
-def set_phase_config(config, capture):
-    # Automatic plugin hooks run with Agent tools disabled.
+def set_phase_config(config, capture, *, finished=False):
     config['plugins']['allow'] = [PLUGIN]
     config['plugins']['load']['paths'] = ['/official']
     entry = config['plugins']['entries'][PLUGIN]
@@ -255,11 +256,12 @@ def set_phase_config(config, capture):
         'memory_search': {'enabled': not capture},
     }
     config['plugins']['entries'] = {PLUGIN: entry}
-    config['tools'] = {'deny': ['*']}
+    config['tools'] = ({'deny': ['*']} if capture or finished else
+                       {'allow': list(QA_READ_ONLY_TOOLS)})
 
 
-def configure(root, info, config, capture):
-    set_phase_config(config, capture)
+def configure(root, info, config, capture, *, finished=False):
+    set_phase_config(config, capture, finished=finished)
     save(root / 'openclaw.json', config)
     subprocess.run(['docker', 'restart', '--time', '120', info['container']], check=True, capture_output=True, timeout=150)
     deadline = time.monotonic() + 90
@@ -375,7 +377,7 @@ def _dispatch(request, root, info, config):
     elif action == 'finalize':
         if state.get('owner') != owner:
             raise ValueError('Cannot finalize another runtime')
-        configure(root, info, config, False)
+        configure(root, info, config, False, finished=True)
         state['phase'] = 'finished'
         output = {'capture_disabled': True, 'pending_failure_preserved': bool(state.get('pending'))}
     else:

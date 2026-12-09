@@ -175,6 +175,25 @@ def test_async_direct_runtime_waits_for_ingest_without_commit():
     )
 
 
+@pytest.mark.parametrize(
+    "plugin_id, fixed_ack", [("openclaw-memos-local", False), ("openclaw-openviking", True)]
+)
+def test_only_memos_allows_a_free_form_ingest_reply(plugin_id, fixed_ack):
+    binding = _binding("agent_plugin").model_copy(update={"memory_plugin_id": plugin_id})
+    plan = compose_run_plan(_scenario(), binding)
+    ingest_inputs = [
+        step["inputs"]
+        for step in plan["steps"]
+        if step["inputs"].get("metadata", {}).get("purpose") == "memory_ingest"
+    ]
+    assert ingest_inputs
+    for inputs in ingest_inputs:
+        assert ("INGEST_OK" in inputs["system_prompt"]) is fixed_ack
+        if not fixed_ack:
+            assert "using only information stated in the conversation" in inputs["system_prompt"]
+        assert inputs["messages"][0]["role"] == "user"
+
+
 def test_multi_checkpoint_plugin_reenters_ingest_after_qa():
     plan = compose_run_plan(
         _scenario(),
