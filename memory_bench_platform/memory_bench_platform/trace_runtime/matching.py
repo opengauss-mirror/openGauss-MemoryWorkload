@@ -21,19 +21,21 @@ def _digest(value: object) -> str:
     canonical = identity._json(value).encode("utf-8")
     return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
-
-def identity_key(request: ProviderRequest) -> str:
+def identity_key(request: ProviderRequest, layout=None) -> str:
     return _digest({"method": request.method.upper(), "path": request.path,
-                    "shape": identity._shape(request.body)[0]})
+                    "shape": identity._shape(request.body, layout)[0]})
 
+def reviewed_key(record, bindings=None):
+    layout = (bindings or identity.IdentityBindings()).register(record)
+    if layout and record.matching.key_version.endswith("/3"):
+        if matching_key(record.request, "strict", record.scope) != record.matching.request_key:
+            raise ValueError("metadata_requires_original_request")
+        return identity_key(record.request, layout)
 
 def _redacted(value):
-    if isinstance(value, str):
-        return "[REDACTED]" in value
-    if isinstance(value, dict):
-        return any(_redacted(v) for v in value.values())
-    return isinstance(value, list) and any(_redacted(v) for v in value)
-
+    if isinstance(value, (dict, list)):
+        return any(map(_redacted, value.values() if isinstance(value, dict) else value))
+    return isinstance(value, str) and "[REDACTED]" in value
 
 def strict_evidence(record):
     proof = record.matching
@@ -128,8 +130,9 @@ class ReplayMatcher:
         self._identity_index = defaultdict(set)
         loaded = 0
         for record in records:
-            if self._identities is not None:
-                self._identities.register(record)
+            reviewed = reviewed_key(record, self._identities) if self._identities else None
+            if reviewed and reviewed != record.matching.identity_key:
+                raise ValueError("invalid_metadata_evidence")
             if record.matching and (record.matching.metadata_lines and identity_policy != "ogmemory-ids/2"
                                     or record.matching.metadata_message is not None and not identity_policy):
                 raise ValueError("metadata_lines_require_reviewed_policy")

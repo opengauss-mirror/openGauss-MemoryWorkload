@@ -29,6 +29,7 @@ from memory_bench_platform.protocol import (
 
 from .bundle import BundleWriter, LoadedBundle, load_bundle
 from .matching import ReplayMatcher, matching_key, identity_key
+from .identity import unique_object
 from .protocol import (
     ProviderRequest,
     ProviderResponse,
@@ -106,7 +107,7 @@ def _parse_body(raw: bytes, content_type: str | None, *, precise=False) -> Any:
         return None
     if content_type and "json" in content_type.lower():
         try:
-            return json.loads(raw, parse_float=_precise_float if precise else float)
+            return json.loads(raw, parse_float=_precise_float, object_pairs_hook=unique_object) if precise else json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError, InvalidOperation):
             pass
     try:
@@ -785,6 +786,12 @@ class TraceRuntime:
         streamed = False
         error = False
         try:
+            try:
+                evidence = _parse_body(raw_body, headers.get("content-type"), precise=True)
+            except (ValueError, RecursionError):
+                error = True
+                handler._send_error(400, "trace_invalid_request_body")
+                return
             forwarded_headers = {
                 key: value
                 for key, value in headers.items()
@@ -878,8 +885,7 @@ class TraceRuntime:
                 field = config.order_scope + "_id"
                 if getattr(scope, field) != getattr(_scope_from_headers(headers, request_id, request_body), field):
                     raise ValueError("trace_order_scope_redacted")
-            matching_request = provider_request.model_copy(update={"path": handler.path,
-                "body": _parse_body(raw_body, headers.get("content-type"), precise=True),
+            matching_request = provider_request.model_copy(update={"path": handler.path, "body": evidence,
                 "raw_body_base64": base64.b64encode(raw_body).decode() if request_body is None and raw_body else None})
             parsed_response = _parse_body(
                 decoded_response_body, response_headers.get("content-type")

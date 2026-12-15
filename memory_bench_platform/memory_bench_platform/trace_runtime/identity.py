@@ -28,44 +28,38 @@ _REFERENCE_LINE = re.compile(
     r"(?m)^(Identity catalog: category=[a-z_]+ directory=|\[(?:(?:Related|Recent) )?[a-z_]+\] URI: )"
     r"(ctx://memory-bench-[a-f0-9]{24}/[^\s]+)$")
 
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate_json_member")
+    return result
 
 def _rewrite_json(text, start, transform):
     """Edit allowed string values while retaining all other JSON text verbatim."""
-    decoder = json.JSONDecoder()
-    edits = []
-    fields = []
-    space = re.compile(r"[ \t\r\n]*")
-
-    def whitespace(pos):
-        return space.match(text, pos).end()
-
-    def visit(pos, path=(), parent=None):
-        value, end = decoder.raw_decode(text, pos)
-        if isinstance(value, (dict, list)):
-            cursor = whitespace(pos + 1)
-            for index in range(len(value)):
-                field = _ARRAY
-                if isinstance(value, dict):
-                    field, cursor = decoder.raw_decode(text, cursor)
-                    cursor = whitespace(whitespace(cursor) + 1)  # colon
-                cursor = visit(cursor, path + (field,), value if isinstance(value, dict) else parent)
-                if index + 1 < len(value):
-                    cursor = whitespace(whitespace(cursor) + 1)  # comma
-        elif isinstance(value, str):
-            fields.append((pos, end, value, path, parent))
-        return end
-
-    end = visit(start)
+    decoder = json.JSONDecoder(object_pairs_hook=unique_object)
+    root, end = decoder.raw_decode(text, start)
     if text[end:].strip(" \t\r\n"):
         raise ValueError("invalid_metadata_json")
-    for pos, end, value, path, parent in fields:
-        changed = transform(value, path, parent)
-        if changed != value:
-            edits.append((pos, end, json.dumps(changed, ensure_ascii=False)))
+    # Unique keys let us visit string spans (including keys) in source order.
+    spans = iter(re.finditer(r'"(?:[^"\\]++|\\.)*+"', text[start:end]))
+    edits = []
+    def visit(value, path=(), parent=None):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                next(spans)
+                visit(child, path + (key,), value)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child, path + (_ARRAY,), parent)
+        elif isinstance(value, str):
+            span = next(spans)
+            changed = transform(value, path, parent)
+            if changed != value:
+                edits.append((start + span.start(), start + span.end(), json.dumps(changed, ensure_ascii=False)))
+    visit(root)
     for left, right, replacement in reversed(edits):
         text = text[:left] + replacement + text[right:]
     return text
-
 
 def _reference(value, replace):
     if value.startswith("prov:1:"):
@@ -73,18 +67,15 @@ def _reference(value, replace):
         if len(parts) != 5 or parts[2] not in ("archive", "memory"):
             return value
         source, detail = unquote(parts[3]), unquote(parts[4])
+        def atomic(item):
+            return _TOKEN.sub(replace, item) if _TOKEN.fullmatch(item) else item
         if parts[2] == "archive":
-            updated_source = _TOKEN.sub(replace, source) if _TOKEN.fullmatch(source) else source
-            updated_detail = ",".join(
-                _TOKEN.sub(replace, item) if _TOKEN.fullmatch(item) else item
-                for item in detail.split(","))
+            updated = atomic(source), ",".join(map(atomic, detail.split(",")))
         else:
-            updated_source = _reference(source, replace) if source.startswith("ctx://") else source
-            updated_detail = detail
-        if updated_source != source:
-            parts[3] = quote(updated_source, safe="")
-        if updated_detail != detail:
-            parts[4] = quote(updated_detail, safe="")
+            updated = (_reference(source, replace) if source.startswith("ctx://") else source), detail
+        for index, (old, new) in enumerate(zip((source, detail), updated), 3):
+            if old != new:
+                parts[index] = quote(new, safe="")
         return ":".join(parts)
     if value.startswith("ctx://"):
         # These memory keys are stable business identities, even when they look transient.
@@ -105,7 +96,6 @@ def _reference(value, replace):
                 return _TOKEN.sub(replace, prefix) + separator + key
     return _TOKEN.sub(replace, value)
 
-
 def _metadata(value, path, parent, replace, *, tool=None):
     """Only declared member paths carry identities; business subtrees are opaque."""
     atomic = not tool and len(path) == 1 and path[0] in _KEYS - {"provenance_ids"}
@@ -120,18 +110,14 @@ def _metadata(value, path, parent, replace, *, tool=None):
         reference = reference or any(path == row + ("provenance_ids", _ARRAY) for row in _ROW_PATHS)
     return _reference(value, replace) if reference and (_REFERENCE.fullmatch(value) or _TOKEN.fullmatch(value)) else value
 
-
 def _request_text(value, replace):
-    if not value.startswith(_PROMPTS):
-        return value
-    marker = re.search(r"Runtime input \(JSON\):[ \t\r\n]*" if value.startswith(_PROMPTS[0]) else r'\n(?=\{")', value)
-    if not marker:
+    pattern = r"Runtime input \(JSON\):[ \t\r\n]*" if value.startswith(_PROMPTS[0]) else r'\n(?=\{")'
+    if not value.startswith(_PROMPTS) or not (marker := re.search(pattern, value)):
         return value
     try:
         return _rewrite_json(value, marker.end(), lambda v, p, parent: _metadata(v, p, parent, replace))
     except ValueError:
         return value
-
 
 def _reviewed_text(text, positions, replace):
     lines = text.split("\n")
@@ -147,23 +133,18 @@ def _reviewed_text(text, positions, replace):
             raise ValueError("invalid_metadata_lines")
     return "\n".join(lines)
 
-
 def _rewrite(value, replace, layout=None):
     if not isinstance(value, dict) or not isinstance(value.get("messages"), list):
         return value
     messages = list(value["messages"])
     for i, message in enumerate(messages):
-        if not isinstance(message, dict):
-            continue
-        if "role" in message and isinstance(message.get("id"), str):
-            identity = _metadata(message["id"], ("messages", _ARRAY, "id"), message, replace)
-            messages[i] = dict(message, id=identity)
+        if isinstance(message, dict) and "role" in message and isinstance(message.get("id"), str):
+            messages[i] = dict(message, id=_metadata(message["id"], ("messages", _ARRAY, "id"), message, replace))
         elif layout and i == layout[0]:
             text, lines = message["content"], layout[1]
             content = _reviewed_text(text, lines, replace) if lines else _request_text(text, replace)
             messages[i] = dict(message, content=content)
     return dict(value, messages=messages)
-
 
 def _json(value):
     try:
@@ -177,7 +158,6 @@ def _json(value):
         if isinstance(value, dict):
             return "{" + ",".join(_json(k) + ":" + _json(value[k]) for k in sorted(value)) + "}"
         raise
-
 
 def _restore_parts(parts, bindings):
     """Restore Chat Completions envelopes and declared tool arguments, including SSE."""
@@ -267,21 +247,18 @@ def _restore_parts(parts, bindings):
             result[index] = b"".join(lines[index])
     return result
 
-
 def _shape(value, layout=None):
-    ids = {}
-    tokens = []
+    ids, tokens = {}, []
     def token(m):
         raw = m[0]
         tokens.append(raw)
         kind = "message" if raw.startswith("msg_") else "-".join(raw.split("-")[:-1]) if raw.startswith(("mbp-", "memory-bench-")) else "archive" if "_" in raw[:9] else "memory"
         return ids.setdefault(raw, f"<{kind}-{len(ids)}>")
-    return _json(_rewrite(value, token, layout)), tokens
-
+    body = _rewrite(value, token, layout)
+    return _json([layout, body] if layout else body), tokens
 
 def _layout_key(text):
-    # Encoded separators in provenance can hide token boundaries. This lookup
-    # only selects a layout, the final comparison still uses the original text.
+    # Decode provenance separators only for layout lookup, never for comparison.
     text = _REFERENCE.sub(lambda m: unquote(m[0]) if m[0].startswith("prov:1:") else m[0], text)
     return (tuple(_TOKEN.split(text)), tuple(t[:-24] if t.startswith(("memory-bench-", "mbp-"))
                                             else "message" if t.startswith("msg_") else "timestamp"
@@ -291,9 +268,7 @@ def _layout_key(text):
 class IdentityBindings:
     """Matcher owns synchronization and commits bindings only on a complete match."""
     def __init__(self):
-        self.forward = {}
-        self.reverse = {}
-        self.layouts = {}
+        self.forward, self.reverse, self.layouts = {}, {}, {}
 
     def register(self, record):
         body, proof = record.request.body, record.matching
@@ -303,8 +278,8 @@ class IdentityBindings:
         if index is not None:
             messages = body.get("messages") if isinstance(body, dict) else None
             if (record.protocol != "openai-chat-completions" or proof.mode != "strict"
-                    or proof.key_version != record.protocol + "/1" or not isinstance(messages, list)
-                    or not 0 <= index < len(messages)):
+                    or proof.key_version not in (record.protocol + "/1", record.protocol + "/3")
+                    or not isinstance(messages, list) or not 0 <= index < len(messages)):
                 raise ValueError("invalid_metadata_message")
             msg = messages[index]
             if (not isinstance(msg, dict) or msg.get("role") != "user" or "id" in msg
@@ -321,6 +296,7 @@ class IdentityBindings:
         key = _layout_key(_json(body))
         if self.layouts.setdefault(key, layout) != layout:
             raise ValueError("conflicting_metadata_lines")
+        return layout
 
     def layout(self, body):
         return self.layouts.get(_layout_key(_json(body))) if self.layouts else None

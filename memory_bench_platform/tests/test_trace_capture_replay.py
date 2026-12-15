@@ -28,7 +28,7 @@ class _ProviderHandler(BaseHTTPRequestHandler):
         payload = json.loads(request_body)
         if self.path == "/v1/chat/completions":
             response = {
-                "id": "chat-1",
+                "id": "msg_aaaaaaaaaaaa",
                 "choices": [{"message": {"content": "captured"}}],
                 "access_token": "response-token-must-not-be-recorded",
             }
@@ -94,13 +94,7 @@ def _post(url: str, payload: dict | bytes, *, request_id: str) -> tuple[int, byt
         return response.status, response.read()
 
 
-@pytest.mark.parametrize("mode", ["strict", "fingerprint"])
-@pytest.mark.parametrize("protocol,path", [("openai-embeddings", "/v1/embeddings"),
-                                            ("openai-chat-completions", "/v1/chat/completions")])
-def test_lossy_capture_still_requires_the_original_business_input(tmp_path, protocol, path, mode):
-    message = "https://example.test/?token=alpha"
-    data = {"messages": [{"role": "user", "content": message}]} if "chat" in path else {"input": [message]}
-    payload = json.dumps(dict(data, n="number")).replace('"number"', '0.12345678901234567891').encode()
+def capture_one(tmp_path, protocol, path, payload, mode="strict"):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _ProviderHandler)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -116,15 +110,27 @@ def test_lossy_capture_still_requires_the_original_business_input(tmp_path, prot
         server.server_close()
         thread.join(timeout=5)
     assert capture.verify_and_collect().valid
+    return load_bundle(tmp_path / "bundle").records["model"][0]
+
+
+@pytest.mark.parametrize("mode", ["strict", "fingerprint"])
+@pytest.mark.parametrize("protocol,path", [("openai-embeddings", "/v1/embeddings"),
+                                            ("openai-chat-completions", "/v1/chat/completions")])
+def test_lossy_capture_still_requires_the_original_business_input(tmp_path, protocol, path, mode):
+    message = "https://example.test/?token=alpha"
+    data = {"messages": [{"role": "user", "content": message}]} if "chat" in path else {"input": [message]}
+    payload = json.dumps(dict(data, n="number")).replace('"number"', '0.12345678901234567891').encode()
+    capture_one(tmp_path, protocol, path, payload, mode)
     text = (tmp_path / "bundle/model/records.jsonl").read_text()
     assert "alpha" not in text and "[REDACTED]" in text
     replay = TraceRuntime.prepare(TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test", bundle_path=str(tmp_path / "bundle"),
         channels={}))
     with replay.activate() as bindings:
-        for changed in (payload.replace(b"alpha", b"beta"), payload.replace(b"891", b"892")):
+        for changed, status in [(payload.replace(b"alpha", b"beta"), 409), (payload.replace(b"891", b"892"), 409),
+                                (b'{"n":0,' + payload[1:], 400), (b'{"nested":{"x":1,"x":2},' + payload[1:], 400)]:
             with pytest.raises(HTTPError) as error:
                 _post(bindings.endpoints["model"] + path, changed, request_id="different")
-            assert error.value.code == 409
+            assert error.value.code == status
         _post(bindings.endpoints["model"] + path, payload.replace(b"891", b"8910"), request_id="correct")
     summary = replay.verify_and_collect()
     assert summary.channels["model"].matched == 1 and summary.channels["model"].mismatched == 2

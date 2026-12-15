@@ -16,6 +16,7 @@ import uuid
 
 from pydantic import ValidationError
 
+from .matching import reviewed_key
 from .protocol import TraceBundleChannel, TraceBundleManifest, TraceRecord
 from .redaction import contains_secret, redact_bytes
 
@@ -137,6 +138,10 @@ class BundleWriter:
             raise ValueError(f"unknown trace channel: {record.channel}")
         request_id = record.scope.request_id
         _validate_record_secrets(record)
+        proof = record.matching
+        if proof and (proof.metadata_message is not None or proof.metadata_lines) and proof.key_version.endswith("/3"):
+            key = reviewed_key(record)
+            record = record.model_copy(update={"matching": proof.model_copy(update={"identity_key": key})})
         with self._lock:
             if self._finalized:
                 raise RuntimeError("trace bundle has already been finalized")
