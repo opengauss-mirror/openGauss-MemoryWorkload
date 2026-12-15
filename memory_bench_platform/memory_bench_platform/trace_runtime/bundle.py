@@ -17,6 +17,7 @@ import uuid
 from pydantic import ValidationError
 
 from .matching import reviewed_key
+from .identity import _json, _precise_float
 from .protocol import TraceBundleChannel, TraceBundleManifest, TraceRecord
 from .redaction import contains_secret, redact_bytes
 
@@ -139,7 +140,7 @@ class BundleWriter:
         request_id = record.scope.request_id
         _validate_record_secrets(record)
         proof = record.matching
-        if proof and (proof.metadata_message is not None or proof.metadata_lines) and proof.key_version.endswith("/3"):
+        if proof and (proof.metadata_message is not None or proof.metadata_lines) and proof.key_version.endswith(("/3", "/4")):
             key = reviewed_key(record)
             record = record.model_copy(update={"matching": proof.model_copy(update={"identity_key": key})})
         with self._lock:
@@ -153,7 +154,12 @@ class BundleWriter:
             if record.ordinal != expected:
                 record = record.model_copy(update={"ordinal": expected})
             stream = self._streams[record.channel]
-            stream.write(record.model_dump_json())
+            if proof and proof.key_version.endswith("/4") and proof.mode in ("strict", "fingerprint"):
+                data = record.model_dump(mode="json")
+                data["request"]["body"] = record.request.body
+                stream.write(_json(data))
+            else:
+                stream.write(record.model_dump_json())
             stream.write("\n")
             self._counts[record.channel] = expected
 
@@ -235,8 +241,8 @@ def load_bundle(path: Path, *, _file_hashes=None) -> LoadedBundle:
                 if not line.strip():
                     continue
                 try:
-                    record = TraceRecord.model_validate_json(line)
-                except (ValidationError, ValueError) as exc:
+                    record = TraceRecord.model_validate(json.loads(line, parse_float=_precise_float))
+                except (ValidationError, ValueError, ArithmeticError) as exc:
                     raise ValueError(
                         f"invalid trace record schema_version or payload in "
                         f"{channel.records}:{line_number}: {exc}"

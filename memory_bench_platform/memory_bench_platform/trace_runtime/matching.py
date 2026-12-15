@@ -21,26 +21,33 @@ def _digest(value: object) -> str:
     canonical = identity._json(value).encode("utf-8")
     return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
-def identity_key(request: ProviderRequest, layout=None) -> str:
-    return _digest({"method": request.method.upper(), "path": request.path,
-                    "shape": identity._shape(request.body, layout)[0]})
+def _typed(request, digest):
+    content_type = next((v for k, v in request.headers.items() if k.lower() == "content-type"), "")
+    return _digest([content_type.partition(";")[0].strip().lower(), digest])
+
+def _stored(record, digest):
+    return digest if record.matching.key_version.endswith("/4") else _typed(record.request, digest)
+
+def identity_key(request, layout=None, *, shape=None, legacy=False):
+    digest = _digest({"method": request.method.upper(), "path": request.path, "shape": shape or identity._shape(request.body, layout)[0]})
+    return digest if legacy else _typed(request, digest)
 
 def reviewed_key(record, bindings=None):
     layout = (bindings or identity.IdentityBindings()).register(record)
-    if layout and record.matching.key_version.endswith("/3"):
-        if matching_key(record.request, "strict", record.scope) != record.matching.request_key:
+    if layout and not record.matching.key_version.endswith("/1"):
+        if matching_key(record.request, "strict", record.scope) != _stored(record, record.matching.request_key):
             raise ValueError("metadata_requires_original_request")
-        return identity_key(record.request, layout)
+        return identity_key(record.request, layout, legacy=record.matching.key_version.endswith("/3"))
 
 def _redacted(value):
-    if isinstance(value, (dict, list)):
-        return any(map(_redacted, value.values() if isinstance(value, dict) else value))
-    return isinstance(value, str) and "[REDACTED]" in value
+    if isinstance(value, str):
+        return "[REDACTED]" in value
+    return any(map(_redacted, value.values() if isinstance(value, dict) else value)) if isinstance(value, (dict, list)) else False
 
 def strict_evidence(record):
     proof = record.matching
-    versions = (record.protocol + "/2", record.protocol + "/3")
-    if _redacted(record.request.path) and (not proof or proof.key_version != versions[1]):
+    versions = tuple(record.protocol + suffix for suffix in ("/2", "/3", "/4"))
+    if _redacted(record.request.path) and (not proof or proof.key_version not in versions[1:]):
         raise ValueError("trace_request_evidence_missing")
     if proof and proof.request_key is not None:
         if proof.key_version not in versions:
@@ -49,7 +56,6 @@ def strict_evidence(record):
     if ((proof and proof.key_version in versions) or _redacted(record.request.body)
             or record.request.body is None and record.request.raw_body_base64 is None):
         raise ValueError("trace_request_evidence_missing")
-    return None
 
 
 def matching_key(
@@ -82,15 +88,14 @@ def matching_key(
     normalized_body = dict(body) if isinstance(body, dict) else body
     if mode == "fingerprint" and isinstance(normalized_body, dict):
         normalized_body.pop("stream", None)
-    return _digest(
+    return _typed(request, _digest(
         {
             "method": request.method.upper(),
             "path": request.path,
             "body": normalized_body,
-            **({"raw_body": request.raw_body_base64} if mode in ("strict", "fingerprint") and body is None
-               and request.raw_body_base64 is not None else {}),
+            **({"raw_body": request.raw_body_base64} if body is None and request.raw_body_base64 is not None else {}),
         }
-    )
+    ))
 
 
 @dataclass
@@ -126,8 +131,7 @@ class ReplayMatcher:
         self.match_mode = match_mode
         self.order_scope = order_scope
         self._queues: dict[str, deque[_QueueEntry]] = defaultdict(deque)
-        self._identity_shapes = {}
-        self._identity_index = defaultdict(set)
+        self._buckets, self._identity_index = {}, defaultdict(dict)
         loaded = 0
         for record in records:
             reviewed = reviewed_key(record, self._identities) if self._identities else None
@@ -142,23 +146,24 @@ class ReplayMatcher:
             proof = strict_evidence(record) if match_mode in ("strict", "fingerprint") else None
             if proof and match_mode == "fingerprint" and proof.fingerprint_key is None:
                 raise ValueError("trace_request_evidence_missing")
-            key = (proof.request_key if match_mode == "strict" else proof.fingerprint_key) if proof else matching_key(record.request, match_mode, record.scope, order_scope)
-            if self._identities is not None and record.protocol != "openai-embeddings" and key not in self._identity_shapes:
+            key = (_stored(record, proof.request_key if match_mode == "strict" else proof.fingerprint_key)
+                   if proof else matching_key(record.request, match_mode, record.scope, order_scope))
+            if self._identities is not None and record.protocol != "openai-embeddings":
                 if proof and proof.identity_key is None:
                     raise ValueError("trace_request_evidence_missing")
-                shape = self._identities.shape(record.request.body)
-                self._identity_shapes[key] = shape
-                self._identity_index[self._bucket(record, shape)].add(key)
+                if not self._queues[key]:
+                    self._index(key, record)
             self._queues[key].append(_QueueEntry(record=record, remaining=copies))
             loaded += copies
         self._counters = _Counters(loaded=loaded)
         self._lock = Lock()
 
-    @staticmethod
-    def _bucket(record, shape):
+    def _index(self, key, record):
         proof = record.matching
-        return (record.request.method.upper(), record.request.path,
-                proof.identity_key if proof and proof.request_key else shape[0])
+        shape = self._identities.shape(record.request.body)
+        bucket = _stored(record, proof.identity_key) if proof and proof.request_key else identity_key(record.request, shape=shape[0])
+        self._buckets[key] = bucket
+        self._identity_index[bucket][key] = shape
 
     def match(
         self,
@@ -188,47 +193,39 @@ class ReplayMatcher:
                 return None
             proposal = None
             queue = self._queues.get(key)
-            queue_key = key
-            if self._identities is not None and self._identity_index:
+            if self._buckets:
                 raw_shape = self._identities.shape(request.body)
                 redacted = {}
-                if queue and key in self._identity_shapes:
-                    record = queue[0].record
-                    # Exact raw evidence includes even IDs hidden by redaction.
-                    expected, shape = ((request.body, raw_shape) if record.matching and record.matching.request_key
-                                       else (record.request.body, self._identity_shapes[key]))
-                    proposal = self._identities.propose_prepared(expected, request.body, shape, raw_shape)
+                if queue and key in self._buckets:
+                    # A strict digest hit binds even IDs hidden by archive redaction to themselves.
+                    proposal = self._identities.propose(request.body, request.body, raw_shape, raw_shape)
                     if proposal is None:
                         queue = None
                 if not queue and request.body is not None:
-                    evidence_key = _digest({"method": request.method.upper(), "path": request.path, "shape": raw_shape[0]})
                     matches = []
-                    # The bucket prefix is public. The evidence key above binds the raw target.
-                    prefix = (request.method.upper(), redact_json(request.path))
-                    candidates_keys = (self._identity_index.get((*prefix, raw_shape[0]), set())
-                                       | self._identity_index.get((*prefix, evidence_key), set()))
-                    for candidate_key in candidates_keys:
+                    bucket = identity_key(request, shape=raw_shape[0])
+                    for candidate_key, expected_shape in self._identity_index.get(bucket, {}).items():
                         record = self._queues[candidate_key][0].record
+                        if record.request.path != redact_json(request.path) or record.request.method.upper() != request.method.upper():
+                            continue
                         actual_body, actual_shape = request.body, raw_shape
                         if record.matching and record.matching.request_key:
+                            legacy = not record.matching.key_version.endswith("/4")
                             pointers = record.matching.redact_json_pointers
-                            if pointers not in redacted:
-                                # Raw evidence already bound all digits. Compare the public projection at archive precision.
-                                body = redact_json(json.loads(identity._json(request.body)), pointers)
-                                redacted[pointers] = (body, self._identities.shape(body))
-                            actual_body, actual_shape = redacted[pointers]
+                            if (legacy, pointers) not in redacted:
+                                body = redact_json(json.loads(identity._json(request.body)) if legacy else request.body, pointers)
+                                redacted[legacy, pointers] = (body, self._identities.shape(body))
+                            actual_body, actual_shape = redacted[legacy, pointers]
                         if raw_shape[1] != actual_shape[1]:
                             continue  # Redaction must not hide any identity occurrence used by this match.
-                        candidate = self._identities.propose_prepared(
-                            record.request.body, actual_body, self._identity_shapes[candidate_key], actual_shape)
+                        candidate = self._identities.propose(record.request.body, actual_body, expected_shape, actual_shape)
                         if candidate is not None:
                             matches.append((candidate_key, candidate))
                             if len(matches) == 2:
-                                break
-                    # A reversible mapping alone cannot identify one of several responses.
+                                break  # Ambiguous even if both mappings are reversible.
                     if len(matches) == 1:
-                        queue_key, proposal = matches[0]
-                        queue = self._queues[queue_key]
+                        key, proposal = matches[0]
+                        queue = self._queues[key]
             if queue:
                 entry = queue[0]
                 record = entry.record
@@ -238,17 +235,11 @@ class ReplayMatcher:
                 entry.remaining -= 1
                 if entry.remaining == 0:
                     queue.popleft()
-                    if queue_key in self._identity_shapes and (not queue or queue[0].record.request.body != entry.record.request.body
+                    if key in self._buckets and (not queue or queue[0].record.request.body != entry.record.request.body
                             or queue[0].record.matching != entry.record.matching):
-                        shape = self._identity_shapes.pop(queue_key)
-                        bucket = self._bucket(entry.record, shape)
-                        self._identity_index[bucket].remove(queue_key)
-                        if not self._identity_index[bucket]:
-                            del self._identity_index[bucket]
+                        del self._identity_index[self._buckets.pop(key)][key]
                         if queue:
-                            shape = self._identities.shape(queue[0].record.request.body)
-                            self._identity_shapes[queue_key] = shape
-                            self._identity_index[self._bucket(queue[0].record, shape)].add(queue_key)
+                            self._index(key, queue[0].record)
             else:
                 record = None
             if record is None:

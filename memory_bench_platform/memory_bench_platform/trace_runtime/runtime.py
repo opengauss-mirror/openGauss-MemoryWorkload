@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Context, Decimal, InvalidOperation, MAX_EMAX, MIN_EMIN
+from decimal import InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -29,7 +29,7 @@ from memory_bench_platform.protocol import (
 
 from .bundle import BundleWriter, LoadedBundle, load_bundle
 from .matching import ReplayMatcher, matching_key, identity_key
-from .identity import unique_object
+from .identity import unique_object, _precise_float
 from .protocol import (
     ProviderRequest,
     ProviderResponse,
@@ -95,21 +95,12 @@ class _CaptureCounters:
             )
 
 
-def _precise_float(text):
-    number, exact = float(text), Decimal(text)
-    if not exact.is_finite():
-        raise ValueError("nonfinite_json_number")
-    if Decimal(str(number)) == exact:
-        return number
-    return exact.normalize(Context(prec=len(text), Emin=MIN_EMIN, Emax=MAX_EMAX))
-
-
 def _parse_body(raw: bytes, content_type: str | None, *, precise=False) -> Any:
-    if precise and content_type and "json" in content_type.lower():
+    if precise and content_type and "json" in content_type.partition(";")[0].lower():
         return json.loads(raw, parse_float=_precise_float, parse_constant=_precise_float, object_pairs_hook=unique_object)
     if not raw:
         return None
-    if content_type and "json" in content_type.lower():
+    if not precise and content_type and "json" in content_type.lower():
         try:
             return json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -200,7 +191,7 @@ def _split_sse_frames(raw: bytes) -> list[bytes]:
 
 def _read_request_body(handler: BaseHTTPRequestHandler, max_bytes: int) -> bytes:
     transfer_encoding = handler.headers.get("transfer-encoding", "").strip().lower()
-    if (len(handler.headers.get_all("content-length", [])) > 1
+    if (len(handler.headers.get_all("content-type", [])) > 1 or len(handler.headers.get_all("content-length", [])) > 1
             or len(handler.headers.get_all("transfer-encoding", [])) > 1
             or "transfer-encoding" in handler.headers and (transfer_encoding != "chunked" or "content-length" in handler.headers)):
         raise ValueError("unsupported transfer-encoding")
@@ -876,7 +867,7 @@ class TraceRuntime:
                 recorded_response_headers.pop("content-encoding", None)
                 recorded_response_headers.pop("content-length", None)
             duration_ms = (time.monotonic() - started) * 1000
-            request_body = _parse_body(raw_body, headers.get("content-type"))
+            request_body = evidence if config.match_mode in ("strict", "fingerprint") else _parse_body(raw_body, headers.get("content-type"))
             provider_request = ProviderRequest(
                 method="POST",
                 path=redact_json(handler.path),
@@ -949,7 +940,7 @@ class TraceRuntime:
                 ),
                 matching=TraceMatching(
                     mode=mode,
-                    key_version=f"{config.protocol}/3",
+                    key_version=f"{config.protocol}/4",
                     key=matching_key(matching_request if mode in ("strict", "fingerprint") else provider_request,
                                      mode, scope, config.order_scope),
                     request_key=matching_key(matching_request, "strict", scope),

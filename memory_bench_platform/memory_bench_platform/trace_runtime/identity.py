@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from decimal import Decimal
+from decimal import Context, Decimal, MAX_EMAX, MIN_EMIN
 from urllib.parse import quote, unquote
 
 _TOKEN = re.compile(r"(?<![A-Za-z0-9])(?:mbp-(?:user-|agent-|account-|qa-)?[a-f0-9]{24}|memory-bench-[a-f0-9]{24}|msg_[a-f0-9]{12}|[0-9]{8}_[0-9]{6}_[a-f0-9]{8}|[0-9]{14}_[a-f0-9]{8})(?![A-Za-z0-9])")
@@ -27,6 +27,14 @@ _ROW_PATHS = {("draft",), ("drafts", _ARRAY), ("targets", _ARRAY),
 _REFERENCE_LINE = re.compile(
     r"(?m)^(Identity catalog: category=[a-z_]+ directory=|\[(?:(?:Related|Recent) )?[a-z_]+\] URI: )"
     r"(ctx://memory-bench-[a-f0-9]{24}/[^\s]+)$")
+
+def _precise_float(text):
+    number, exact = float(text), Decimal(text)
+    if not exact.is_finite():
+        raise ValueError("nonfinite_json_number")
+    if Decimal(str(number)) == exact:
+        return number
+    return exact.normalize(Context(prec=len(text), Emin=MIN_EMIN, Emax=MAX_EMAX))
 
 def unique_object(pairs):
     result = dict(pairs)
@@ -264,7 +272,7 @@ class IdentityBindings:
         if index is not None:
             messages = body.get("messages") if isinstance(body, dict) else None
             if (record.protocol != "openai-chat-completions" or proof.mode != "strict"
-                    or proof.key_version not in (record.protocol + "/1", record.protocol + "/3")
+                    or proof.key_version not in (record.protocol + "/1", record.protocol + "/3", record.protocol + "/4")
                     or not isinstance(messages, list) or not 0 <= index < len(messages)):
                 raise ValueError("invalid_metadata_message")
             msg = messages[index]
@@ -290,12 +298,9 @@ class IdentityBindings:
     def shape(self, body):
         return _shape(body, self.layout(body))
 
-    def propose(self, expected, actual):
-        return self.propose_prepared(expected, actual, self.shape(expected), self.shape(actual))
-
-    def propose_prepared(self, expected, actual, prepared_expected, prepared_actual):
-        expected_shape, old = prepared_expected
-        actual_shape, new = prepared_actual
+    def propose(self, expected, actual, prepared_expected=None, prepared_actual=None):
+        expected_shape, old = prepared_expected or self.shape(expected)
+        actual_shape, new = prepared_actual or self.shape(actual)
         if expected_shape != actual_shape or len(old) != len(new):
             return None
         forward, reverse = {}, {}

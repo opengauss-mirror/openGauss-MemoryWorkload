@@ -112,7 +112,6 @@ def capture_one(tmp_path, protocol, path, payload, mode="strict"):
     assert capture.verify_and_collect().valid
     return load_bundle(tmp_path / "bundle").records["model"][0]
 
-
 @pytest.mark.parametrize("mode", ["strict", "fingerprint"])
 @pytest.mark.parametrize("protocol,path,data", [
     ("openai-embeddings", "/v1/embeddings", {"input": ["https://example.test/?token=alpha"]}),
@@ -133,9 +132,12 @@ def test_lossy_capture_still_requires_the_original_business_input(tmp_path, prot
     capture_one(tmp_path, protocol, path, payload, mode)
     text = (tmp_path / "bundle/model/records.jsonl").read_text()
     assert "alpha" not in text and (isinstance(data, str) or "[REDACTED]" in text)
-    replay = TraceRuntime.prepare(TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test",
-        bundle_path=str(tmp_path / "bundle"), channels={}))
+    replay = TraceRuntime.prepare(TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test", bundle_path=str(tmp_path / "bundle"), channels={}))
     with replay.activate() as bindings:
+        if isinstance(data, str):
+            with pytest.raises(HTTPError) as wrong:
+                urlopen(Request(bindings.endpoints["model"] + path, b"hello", {"Content-Type": "text/plain"}))
+            assert wrong.value.code == 409
         for changed, status in invalid:
             with pytest.raises(HTTPError) as error:
                 _post(bindings.endpoints["model"] + path, changed, request_id="different")
@@ -143,7 +145,7 @@ def test_lossy_capture_still_requires_the_original_business_input(tmp_path, prot
         _post(bindings.endpoints["model"] + path, payload.replace(b"891", b"8910"), request_id="correct")
     summary = replay.verify_and_collect()
     snapshot = summary.channels["model"]
-    assert not summary.valid and snapshot.matched == 1 and snapshot.mismatched == sum(code == 409 for _, code in invalid)
+    assert not summary.valid and snapshot.matched == 1 and snapshot.mismatched == (1 if isinstance(data, str) else 2)
     assert snapshot.errors == sum(code == 400 for _, code in invalid)
 
 
@@ -757,8 +759,7 @@ def test_trace_runtime_stop_waits_for_active_capture_request(tmp_path: Path):
     second = Thread(target=_post, args=(endpoint, {"model": "embed", "input": ["two"]}),
                     kwargs={"request_id": "capture-two"})
     second.start()
-    assert waiting.wait(2)
-    assert server._queued == 1
+    assert waiting.wait(2) and server._queued == 1
     stop_thread = Thread(target=runtime.stop)
     stop_thread.start()
     assert server._stopping.wait(2)
