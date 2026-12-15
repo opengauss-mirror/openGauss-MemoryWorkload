@@ -123,6 +123,11 @@ def build_trace_runtime_config(
     if not channels:
         raise ValueError("trace runtime requires at least one channel")
 
+    policies = _parse_named_values(getattr(args, "trace_identity_policy", None) or [], "--trace-identity-policy")
+    for name in policies:
+        if (not mode.startswith("replay-") or name not in channels or channels[name].match_mode != "strict"
+                or channels[name].protocol != "openai-chat-completions"):
+            raise ValueError(f"--trace-identity-policy requires a strict chat replay channel: {name}")
     environment = environ or os.environ
     dependencies = run_contract.get("model_dependencies", {})
     for name, channel in list(channels.items()):
@@ -133,6 +138,7 @@ def build_trace_runtime_config(
         channels[name] = TraceChannelConfig.model_validate(
             {
                 **channel.model_dump(),
+                "identity_policy": policies.get(name),
                 "upstream_base_url": upstream or None,
                 "listen_url": endpoint or None,
                 "redact_json_pointers": redact_pointers.get(name, []),

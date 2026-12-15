@@ -77,8 +77,8 @@ class _GzipProviderHandler(BaseHTTPRequestHandler):
         return
 
 
-def _post(url: str, payload: dict, *, request_id: str) -> tuple[int, bytes]:
-    body = json.dumps(payload, separators=(",", ":")).encode()
+def _post(url: str, payload: dict | bytes, *, request_id: str) -> tuple[int, bytes]:
+    body = payload if isinstance(payload, bytes) else json.dumps(payload, separators=(",", ":")).encode()
     request = Request(
         url,
         data=body,
@@ -92,6 +92,43 @@ def _post(url: str, payload: dict, *, request_id: str) -> tuple[int, bytes]:
     )
     with urlopen(request, timeout=5) as response:
         return response.status, response.read()
+
+
+@pytest.mark.parametrize("mode", ["strict", "fingerprint"])
+@pytest.mark.parametrize("protocol,path", [("openai-embeddings", "/v1/embeddings"),
+                                            ("openai-chat-completions", "/v1/chat/completions")])
+def test_lossy_capture_still_requires_the_original_business_input(tmp_path, protocol, path, mode):
+    message = "https://example.test/?token=alpha"
+    data = {"messages": [{"role": "user", "content": message}]} if "chat" in path else {"input": [message]}
+    payload = json.dumps(dict(data, n="number")).replace('"number"', '0.12345678901234567891').encode()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ProviderHandler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    channel = TraceChannelConfig(protocol=protocol, match_mode=mode, order_scope="fingerprint",
+                                 upstream_base_url=f"http://127.0.0.1:{server.server_address[1]}")
+    capture = TraceRuntime.prepare(TraceRuntimeConfig(mode="capture", profile_id="test", output_path=str(tmp_path / "bundle"),
+                                                     channels={"model": channel}))
+    try:
+        with capture.activate() as bindings:
+            _post(bindings.endpoints["model"] + path, payload, request_id="source")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert capture.verify_and_collect().valid
+    text = (tmp_path / "bundle/model/records.jsonl").read_text()
+    assert "alpha" not in text and "[REDACTED]" in text
+    replay = TraceRuntime.prepare(TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test", bundle_path=str(tmp_path / "bundle"),
+        channels={}))
+    with replay.activate() as bindings:
+        for changed in (payload.replace(b"alpha", b"beta"), payload.replace(b"891", b"892")):
+            with pytest.raises(HTTPError) as error:
+                _post(bindings.endpoints["model"] + path, changed, request_id="different")
+            assert error.value.code == 409
+        _post(bindings.endpoints["model"] + path, payload.replace(b"891", b"8910"), request_id="correct")
+    summary = replay.verify_and_collect()
+    assert summary.channels["model"].matched == 1 and summary.channels["model"].mismatched == 2
+    assert not summary.valid
 
 
 def test_chat_and_embedding_capture_then_replay(tmp_path: Path):
@@ -309,6 +346,13 @@ def test_external_runtime_verifies_managed_server_identity_and_counters(tmp_path
             with pytest.raises(ValueError, match="external trace counters incomplete"):
                 external.verify_and_collect()
         summary = external.verify_and_collect()
+        with socket.create_connection(managed._servers["embedding"].server_address, timeout=3) as conn:
+            conn.sendall(b"POST /v1/embeddings HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 8\r\n\r\n")
+            assert b"100 Continue" in conn.recv(1024)
+            pending = external.verify_and_collect()
+            conn.sendall(b'{"a": 1}')
+            assert b"409" in conn.recv(1024)
+            assert pending.channels["embedding"].active == 1 and not pending.valid
     finally:
         managed.stop()
 
@@ -669,7 +713,8 @@ def test_trace_runtime_stop_waits_for_active_capture_request(tmp_path: Path):
             drain_timeout_seconds=5,
             channels={
                 "embedding": TraceChannelConfig(
-                    protocol="openai-embeddings", concurrency=1,
+                    protocol="openai-embeddings",
+                    concurrency=1,
                     upstream_base_url=f"http://127.0.0.1:{provider.server_address[1]}",
                     match_mode="strict",
                     order_scope="fingerprint",
@@ -697,6 +742,7 @@ def test_trace_runtime_stop_waits_for_active_capture_request(tmp_path: Path):
                     kwargs={"request_id": "capture-two"})
     second.start()
     assert waiting.wait(2)
+    assert server._queued == 1
     stop_thread = Thread(target=runtime.stop)
     stop_thread.start()
     assert server._stopping.wait(2)

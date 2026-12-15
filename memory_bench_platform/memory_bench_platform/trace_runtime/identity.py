@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from decimal import Decimal
 from urllib.parse import quote, unquote
 
 _TOKEN = re.compile(r"(?<![A-Za-z0-9])(?:mbp-(?:user-|agent-|account-|qa-)?[a-f0-9]{24}|memory-bench-[a-f0-9]{24}|msg_[a-f0-9]{12}|[0-9]{8}_[0-9]{6}_[a-f0-9]{8}|[0-9]{14}_[a-f0-9]{8})(?![A-Za-z0-9])")
@@ -33,11 +34,10 @@ def _rewrite_json(text, start, transform):
     decoder = json.JSONDecoder()
     edits = []
     fields = []
+    space = re.compile(r"[ \t\r\n]*")
 
     def whitespace(pos):
-        while pos < len(text) and text[pos] in " \t\r\n":
-            pos += 1
-        return pos
+        return space.match(text, pos).end()
 
     def visit(pos, path=(), parent=None):
         value, end = decoder.raw_decode(text, pos)
@@ -47,12 +47,10 @@ def _rewrite_json(text, start, transform):
                 field = _ARRAY
                 if isinstance(value, dict):
                     field, cursor = decoder.raw_decode(text, cursor)
-                    cursor = whitespace(cursor)
-                    cursor = whitespace(cursor + 1)  # colon
+                    cursor = whitespace(whitespace(cursor) + 1)  # colon
                 cursor = visit(cursor, path + (field,), value if isinstance(value, dict) else parent)
-                cursor = whitespace(cursor)
                 if index + 1 < len(value):
-                    cursor = whitespace(cursor + 1)  # comma
+                    cursor = whitespace(whitespace(cursor) + 1)  # comma
         elif isinstance(value, str):
             fields.append((pos, end, value, path, parent))
         return end
@@ -120,23 +118,17 @@ def _metadata(value, path, parent, replace, *, tool=None):
     else:
         reference = any(path == row + (key,) for row in _ROW_PATHS for key in ("uri", "target_uri"))
         reference = reference or any(path == row + ("provenance_ids", _ARRAY) for row in _ROW_PATHS)
-    if reference and (_REFERENCE.fullmatch(value) or _TOKEN.fullmatch(value)):
-        return _reference(value, replace)
-    return value
+    return _reference(value, replace) if reference and (_REFERENCE.fullmatch(value) or _TOKEN.fullmatch(value)) else value
 
 
 def _request_text(value, replace):
-    if value.startswith(_PROMPTS[0]):
-        marker = re.search(r"Runtime input \(JSON\):[ \t\r\n]*", value)
-        if not marker:
-            return value
-        start = marker.end()
-    elif value.startswith(_PROMPTS[1:]) and '\n{"' in value:
-        start = value.index('\n{"') + 1
-    else:
+    if not value.startswith(_PROMPTS):
+        return value
+    marker = re.search(r"Runtime input \(JSON\):[ \t\r\n]*" if value.startswith(_PROMPTS[0]) else r'\n(?=\{")', value)
+    if not marker:
         return value
     try:
-        return _rewrite_json(value, start, lambda v, p, parent: _metadata(v, p, parent, replace))
+        return _rewrite_json(value, marker.end(), lambda v, p, parent: _metadata(v, p, parent, replace))
     except ValueError:
         return value
 
@@ -174,7 +166,17 @@ def _rewrite(value, replace, layout=None):
 
 
 def _json(value):
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    try:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except TypeError:
+        # Only lossless numeric literals take this path. Keep numbers distinct from strings.
+        if isinstance(value, Decimal):
+            return str(value) if value.as_tuple().exponent else str(value) + ".0"
+        if isinstance(value, list):
+            return "[" + ",".join(map(_json, value)) + "]"
+        if isinstance(value, dict):
+            return "{" + ",".join(_json(k) + ":" + _json(value[k]) for k in sorted(value)) + "}"
+        raise
 
 
 def _restore_parts(parts, bindings):
@@ -203,13 +205,9 @@ def _restore_parts(parts, bindings):
             if isinstance(obj, dict):
                 entries.append((index, None, obj, _json(obj)))
 
-    def replace(m):
-        return bindings.get(m[0], m[0])
-
     def protocol_id(obj):
-        value = obj.get("id")
-        if isinstance(value, str) and _TOKEN.fullmatch(value):
-            obj["id"] = _TOKEN.sub(replace, value)
+        if isinstance(obj.get("id"), str) and _TOKEN.fullmatch(obj["id"]):
+            obj["id"] = bindings.get(obj["id"], obj["id"])
 
     groups = {}
 
@@ -222,29 +220,22 @@ def _restore_parts(parts, bindings):
         if isinstance(function.get("arguments"), str):
             group["parts"].append(function)
 
+    def indexed(items):
+        if isinstance(items, list):
+            for pos, item in enumerate(items):
+                if isinstance(item, dict):
+                    yield item["index"] if type(item.get("index")) is int else pos, item
+
     for _, _, obj, _ in entries:
         protocol_id(obj)
-        choices = obj.get("choices")
-        if not isinstance(choices, list):
-            continue
-        for choice_index, choice in enumerate(choices):
-            if not isinstance(choice, dict):
-                continue
-            choice_id = choice.get("index") if type(choice.get("index")) is int else choice_index
+        for choice_id, choice in indexed(obj.get("choices")):
             for field in ("message", "delta"):
-                message = choice.get(field, {})
+                message = choice.get(field)
                 if not isinstance(message, dict):
                     continue
-                tools = message.get("tool_calls") or []
-                if not isinstance(tools, list):
-                    tools = []
-                for tool_index, tool in enumerate(tools):
-                    if not isinstance(tool, dict):
-                        continue
+                for tool_id, tool in indexed(message.get("tool_calls")):
                     protocol_id(tool)
-                    tool_id = tool.get("index") if type(tool.get("index")) is int else tool_index
-                    key = (choice_id, field, tool_id)
-                    tool_part(key, tool.get("function"))
+                    tool_part((choice_id, field, tool_id), tool.get("function"))
                 tool_part((choice_id, field, "legacy"), message.get("function_call"))
     for group in groups.values():
         if group["name"] not in _TOOLS:
@@ -252,7 +243,7 @@ def _restore_parts(parts, bindings):
         arguments = "".join(p["arguments"] for p in group["parts"])
         try:
             restored = _rewrite_json(arguments, len(arguments) - len(arguments.lstrip(" \t\r\n")),
-                lambda v, path, parent: _metadata(v, path, parent, replace, tool=group["name"]))
+                lambda v, path, parent: _metadata(v, path, parent, lambda m: bindings.get(m[0], m[0]), tool=group["name"]))
         except ValueError:
             continue  # Keep malformed model output available to the ordinary fallback.
         offset = 0

@@ -1,48 +1,24 @@
-import json
-from http.server import ThreadingHTTPServer
-from threading import Thread
-from urllib.error import HTTPError
-
-import pytest
-
-from test_trace_capture_replay import _ProviderHandler, _post
-from memory_bench_platform.protocol import TraceChannelConfig, TraceRuntimeConfig
-from memory_bench_platform.trace_runtime import TraceRuntime
+from memory_bench_platform import cli
+from memory_bench_platform.trace_runtime.bundle import BundleWriter
+from memory_bench_platform.trace_runtime.protocol import TraceScope
+from test_trace_identity import record, changed
 
 
-@pytest.mark.parametrize("mode", ["strict", "fingerprint"])
-@pytest.mark.parametrize("protocol,path,payload,changed", [
-    ("openai-embeddings", "/v1/embeddings", {"model": "embed", "input": ["https://example.test/?token=alpha"]},
-     {"model": "embed", "input": ["https://example.test/?token=beta"]}),
-    ("openai-chat-completions", "/v1/chat/completions",
-     {"model": "chat", "messages": [{"role": "user", "content": "https://example.test/?token=alpha"}]},
-     {"model": "chat", "messages": [{"role": "user", "content": "https://example.test/?token=beta"}]}),
-])
-def test_lossy_capture_still_requires_the_original_business_input(tmp_path, protocol, path, payload, changed, mode):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _ProviderHandler)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    channel = TraceChannelConfig(protocol=protocol, match_mode=mode, order_scope="fingerprint",
-                                 upstream_base_url=f"http://127.0.0.1:{server.server_address[1]}")
-    capture = TraceRuntime.prepare(TraceRuntimeConfig(mode="capture", profile_id="test", output_path=str(tmp_path / "bundle"),
-                                                     channels={"model": channel}))
-    try:
-        with capture.activate() as bindings:
-            _post(bindings.endpoints["model"] + path, payload, request_id="source")
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-    assert capture.verify_and_collect().valid
-    text = (tmp_path / "bundle/model/records.jsonl").read_text()
-    assert "alpha" not in text and "[REDACTED]" in text
-    replay = TraceRuntime.prepare(TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test", bundle_path=str(tmp_path / "bundle"),
-        channels={"model": channel.model_copy(update={"upstream_base_url": None})}))
-    with replay.activate() as bindings:
-        with pytest.raises(HTTPError) as error:
-            _post(bindings.endpoints["model"] + path, changed, request_id="different")
-        assert error.value.code == 409
-        _post(bindings.endpoints["model"] + path, payload, request_id="correct")
-    summary = replay.verify_and_collect()
-    assert summary.channels["model"].matched == 1 and summary.channels["model"].mismatched == 1
-    assert not summary.valid
+def test_cli_replay_restores_marked_ids(tmp_path):
+    r = record()
+    path = tmp_path / "bundle"
+    writer = BundleWriter(path, bundle_id="b", profile_id="openai-compatible@1",
+        channels={"llm": dict(protocol=r.protocol, match_mode="strict", order_scope="fingerprint")})
+    writer.append(r)
+    writer.finalize()
+    args = cli.build_parser().parse_args(["run", "--trace-copies", "2", "--benchmark", "locomo", "--agent", "openclaw",
+        "--trace-mode", "replay-zero-delay", "--trace-bundle", str(path), "--trace-identity-policy", "llm=ogmemory-ids/1"])
+    m = cli.TraceRuntime.prepare(cli.build_trace_runtime_config(args, {}))._matchers["llm"]
+    request = changed(r, "fact 42")
+    got = m.match(request, TraceScope())
+    assert got.response.body_bytes() == b'{"id":"msg_bbbbbbbbbbbb"}'
+    assert r.response.body == {"id": "msg_aaaaaaaaaaaa"}
+    msg = request.body["messages"][0]
+    msg["content"] = msg["content"].replace("b" * 24, "c" * 24)
+    assert m.match(request, TraceScope()) is None
+    assert m.snapshot().matched == 1 and m.snapshot().remaining == 1

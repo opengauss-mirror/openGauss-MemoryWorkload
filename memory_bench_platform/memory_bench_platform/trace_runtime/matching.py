@@ -10,7 +10,6 @@ from typing import Iterable, Literal
 from memory_bench_platform.protocol import TraceCounterSnapshot
 
 from .protocol import ProviderRequest, TraceRecord, TraceScope
-from .identity import IdentityBindings
 from . import identity
 from .redaction import redact_json
 
@@ -19,12 +18,7 @@ MatchMode = Literal["strict", "fingerprint", "compat", "ordered"]
 
 
 def _digest(value: object) -> str:
-    canonical = json.dumps(
-        value,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    canonical = identity._json(value).encode("utf-8")
     return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
 
@@ -126,7 +120,7 @@ class ReplayMatcher:
     ):
         if identity_policy not in (None, "ogmemory-ids/1", "ogmemory-ids/2") or identity_policy and match_mode != "strict":
             raise ValueError("invalid_identity_policy")
-        self._identities = IdentityBindings() if identity_policy else None
+        self._identities = identity.IdentityBindings() if identity_policy else None
         self.match_mode = match_mode
         self.order_scope = order_scope
         self._queues: dict[str, deque[_QueueEntry]] = defaultdict(deque)
@@ -192,32 +186,18 @@ class ReplayMatcher:
             proposal = None
             queue = self._queues.get(key)
             queue_key = key
-            if self._identities is not None:
-                actual_shapes = {}
-                def actual_for(record):
-                    proof = record.matching
-                    pointers = proof.redact_json_pointers if proof and proof.request_key else ()
-                    cache_key = (bool(proof and proof.request_key), pointers)
-                    if cache_key not in actual_shapes:
-                        body = redact_json(request.body, pointers) if proof and proof.request_key else request.body
-                        actual_shapes[cache_key] = (body, self._identities.shape(body))
-                    return actual_shapes[cache_key]
-                if queue and queue[0].record.protocol != "openai-embeddings":
-                    proof = queue[0].record.matching
-                    if proof and proof.request_key:
-                        # The raw digest proves this exact request; hidden IDs still need self-bindings.
-                        raw_shape = self._identities.shape(request.body)
-                        actual_shapes[(False, ())] = (request.body, raw_shape)
-                        proposal = self._identities.propose_prepared(request.body, request.body, raw_shape, raw_shape)
-                    else:
-                        actual_body, actual_shape = actual_for(queue[0].record)
-                        proposal = self._identities.propose_prepared(
-                            queue[0].record.request.body, actual_body, self._identity_shapes[key], actual_shape)
+            if self._identities is not None and self._identity_index:
+                raw_shape = self._identities.shape(request.body)
+                redacted = {}
+                if queue and key in self._identity_shapes:
+                    record = queue[0].record
+                    # Exact raw evidence includes even IDs hidden by redaction.
+                    expected, shape = ((request.body, raw_shape) if record.matching and record.matching.request_key
+                                       else (record.request.body, self._identity_shapes[key]))
+                    proposal = self._identities.propose_prepared(expected, request.body, shape, raw_shape)
                     if proposal is None:
                         queue = None
-                if not queue and self._identity_index and request.body is not None:
-                    raw_shape = self._identities.shape(request.body) if (False, ()) not in actual_shapes else actual_shapes[(False, ())][1]
-                    actual_shapes[(False, ())] = (request.body, raw_shape)
+                if not queue and request.body is not None:
                     evidence_key = _digest({"method": request.method.upper(), "path": request.path, "shape": raw_shape[0]})
                     matches = []
                     # The bucket prefix is public. The evidence key above binds the raw target.
@@ -225,13 +205,19 @@ class ReplayMatcher:
                     candidates_keys = (self._identity_index.get((*prefix, raw_shape[0]), set())
                                        | self._identity_index.get((*prefix, evidence_key), set()))
                     for candidate_key in candidates_keys:
-                        candidates = self._queues[candidate_key]
-                        expected = candidates[0].record.request
-                        actual_body, actual_shape = actual_for(candidates[0].record)
+                        record = self._queues[candidate_key][0].record
+                        actual_body, actual_shape = request.body, raw_shape
+                        if record.matching and record.matching.request_key:
+                            pointers = record.matching.redact_json_pointers
+                            if pointers not in redacted:
+                                # Raw evidence already bound all digits. Compare the public projection at archive precision.
+                                body = redact_json(json.loads(identity._json(request.body)), pointers)
+                                redacted[pointers] = (body, self._identities.shape(body))
+                            actual_body, actual_shape = redacted[pointers]
                         if raw_shape[1] != actual_shape[1]:
                             continue  # Redaction must not hide any identity occurrence used by this match.
                         candidate = self._identities.propose_prepared(
-                            expected.body, actual_body, self._identity_shapes[candidate_key], actual_shape)
+                            record.request.body, actual_body, self._identity_shapes[candidate_key], actual_shape)
                         if candidate is not None:
                             matches.append((candidate_key, candidate))
                             if len(matches) == 2:

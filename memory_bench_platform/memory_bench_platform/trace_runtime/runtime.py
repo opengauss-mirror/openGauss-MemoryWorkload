@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Context, Decimal, InvalidOperation, MAX_EMAX, MIN_EMIN
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -93,13 +94,20 @@ class _CaptureCounters:
             )
 
 
-def _parse_body(raw: bytes, content_type: str | None) -> Any:
+def _precise_float(text):
+    number, exact = float(text), Decimal(text)
+    if Decimal(str(number)) == exact:
+        return number
+    return exact.normalize(Context(prec=len(text), Emin=MIN_EMIN, Emax=MAX_EMAX))
+
+
+def _parse_body(raw: bytes, content_type: str | None, *, precise=False) -> Any:
     if not raw:
         return None
     if content_type and "json" in content_type.lower():
         try:
-            return json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError):
+            return json.loads(raw, parse_float=_precise_float if precise else float)
+        except (json.JSONDecodeError, UnicodeDecodeError, InvalidOperation):
             pass
     try:
         return raw.decode("utf-8")
@@ -317,34 +325,31 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
         self.connection.settimeout(timeout)
 
     def handle_one_request(self):
-        self._requestline_pending = False
+        self._requestline_pending = None
         try:
-            incoming = self.rfile.peek(1)
-        except OSError:
-            self.close_connection = True
-            return
-        if not incoming:
-            self.close_connection = True
-            return
-        self._requestline_pending = True
-        try:
+            if not self.rfile.peek(1):
+                self.close_connection = True
+                return
+            with self.server._drain:
+                self.server._busy.add(self.connection)
+            self._requestline_pending = True
             super().handle_one_request()
         except OSError:
-            if not self._requestline_pending:
+            if self._requestline_pending is False:
                 raise
             self.close_connection = True
         finally:
             if self._requestline_pending:
                 self.runtime._record_request_error(self.channel_name)
+            with self.server._drain:
+                self.server._busy.discard(self.connection)
 
     def parse_request(self):
         self._requestline_pending = False
-        if not self.raw_requestline.endswith(b"\n") or not self.raw_requestline.strip():
-            self.close_connection = True
-            self.runtime._record_request_error(self.channel_name)
-            return False
         reader = self.rfile
         try:
+            if not self.raw_requestline.endswith(b"\n") or not self.raw_requestline.strip():
+                raise ConnectionError("invalid request line")
             self.rfile = _HeaderReader(reader)
             return super().parse_request()
         except OSError:
@@ -360,6 +365,8 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.send_error(400, "Control requests must have no body")
             return
+        with self.server._drain:
+            self.server._busy.discard(self.connection)
         if self.path == "/info" and self.channel_name in getattr(self.runtime, "model_info", {}):
             body = json.dumps(self.runtime.model_info[self.channel_name]).encode()
             self._write_response(200, {"content-type": "application/json"}, body)
@@ -376,7 +383,11 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if self.path == "/counters":
-            body = self.runtime._channel_snapshot(self.channel_name).model_dump_json().encode()
+            with self.server._drain:
+                snapshot = self.runtime._channel_snapshot(self.channel_name)
+                snapshot.active = max(snapshot.active, len(self.server._busy))
+                snapshot.queued += self.server._queued
+            body = snapshot.model_dump_json().encode()
             self.send_response(200)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(body)))
@@ -487,24 +498,33 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self._drain = Condition()
         self._active_requests = 0
         self._timed_out = False
+        self._busy = set()
+        self._queued = 0
         super().__init__(*args, **kwargs)
 
     def process_request(self, request: Any, client_address: Any) -> None:
+        with self._drain:
+            self._queued += 1
         while time.monotonic() < self._deadline:
             if self._slots.acquire(timeout=0.05):
                 if time.monotonic() < self._deadline:
                     break
                 self._slots.release()
         else:
-            self._timed_out = True
+            with self._drain:
+                self._queued -= 1
+                self._timed_out = True
             self.shutdown_request(request)
             return
         with self._drain:
+            self._queued -= 1
+            self._busy.add(request)
             self._active_requests += 1
         try:
             super().process_request(request, client_address)
         except BaseException:
             with self._drain:
+                self._busy.discard(request)
                 self._active_requests -= 1
                 self._drain.notify_all()
             self._slots.release()
@@ -522,6 +542,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             with self._drain:
                 if self._stopping.is_set() and time.monotonic() >= self._deadline:
                     self._timed_out = True
+                self._busy.discard(request)
                 self._active_requests -= 1
                 self._drain.notify_all()
             self._slots.release()
@@ -857,7 +878,8 @@ class TraceRuntime:
                 field = config.order_scope + "_id"
                 if getattr(scope, field) != getattr(_scope_from_headers(headers, request_id, request_body), field):
                     raise ValueError("trace_order_scope_redacted")
-            matching_request = provider_request.model_copy(update={"path": handler.path, "body": request_body,
+            matching_request = provider_request.model_copy(update={"path": handler.path,
+                "body": _parse_body(raw_body, headers.get("content-type"), precise=True),
                 "raw_body_base64": base64.b64encode(raw_body).decode() if request_body is None and raw_body else None})
             parsed_response = _parse_body(
                 decoded_response_body, response_headers.get("content-type")
@@ -955,19 +977,20 @@ class TraceRuntime:
         config = self._channel_configs[channel_name]
         strict = config.match_mode in ("strict", "fingerprint")
         try:
-            body = _parse_body(raw_body, headers.get("content-type"))
-            request = ProviderRequest(
-                method="POST",
-                path=handler.path if strict else redact_json(handler.path),
-                headers=redact_headers(headers),
-                body=body if strict else redact_json(body, config.redact_json_pointers),
-                raw_body_base64=base64.b64encode(raw_body).decode() if strict and body is None and raw_body else None,
-            )
+            body = _parse_body(raw_body, headers.get("content-type"), precise=strict)
+            public_body = body if strict else redact_json(body, config.redact_json_pointers)
             scope = _scope_from_headers(headers, request_id, body)
         except (ValueError, RecursionError):
             matcher.record_error()
             handler._send_error(400, "trace_invalid_request_body")
             return
+        request = ProviderRequest(
+            method="POST",
+            path=handler.path if strict else redact_json(handler.path),
+            headers=redact_headers(headers),
+            body=public_body,
+            raw_body_base64=base64.b64encode(raw_body).decode() if strict and body is None and raw_body else None,
+        )
         try:
             record = matcher.match(request, scope, hold_active=True)
         except Exception:
@@ -988,7 +1011,7 @@ class TraceRuntime:
                                 request,
                                 self._channel_configs[channel_name].match_mode,
                                 diagnostic_scope,
-                                config.order_scope,
+                                self._channel_configs[channel_name].order_scope,
                             ),
                             "scope": redact_json(diagnostic_scope.model_dump(mode="json", exclude_none=True)),
                         }
