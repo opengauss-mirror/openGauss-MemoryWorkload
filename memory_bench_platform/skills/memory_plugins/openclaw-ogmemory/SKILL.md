@@ -21,7 +21,8 @@
 - `run_lifecycle.py` 更新专用配置、重启专用 Docker Gateway 并等待就绪，再记录已加载的配置哈希。
   需要在同一 Docker 主机上运行 Workload；不支持共享 Gateway 或并发使用同一 runtime。
 - HTTP 会话 ID 从 Gateway 的 `sessions.json` 读取，不使用 CLI 的哈希值代替。
-- 每个 run + sample 使用独立 account/user/agent，同时设置匹配的 `authAccountId`。
+- 每个 run + sample 使用独立 account/user，同时设置匹配的 `authAccountId`。
+  仅支持 OpenClaw 的 `main` Agent。历史写入、就绪检查和 QA 均使用 `main`。
   历史与 QA 使用相同记忆身份，每个问题使用独立 OpenClaw session。
 - 每个历史 session 必须获得 `sessions.compact` 的成功结果；使用 Agent 返回的实际
   session ID 和 Gateway session key，不根据输入猜测会话，也不直接调用后端接口补写历史。

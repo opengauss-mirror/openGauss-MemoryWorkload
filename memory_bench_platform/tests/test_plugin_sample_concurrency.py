@@ -13,6 +13,11 @@ from memory_bench_platform.protocol import CaseRecord, StepRecord, ExecutionSpec
 from test_workflow_concurrency import grade
 
 
+@pytest.fixture(autouse=True)
+def isolate_openclaw_agent_id(monkeypatch):
+    monkeypatch.delenv("OPENCLAW_AGENT_ID", raising=False)
+
+
 def plugin_plan(*, extra_question=False, questions_per_checkpoint=1, backend="ogmemory", extra_history=False, sample_count=2):
     payload = json.loads(Path("tests/golden/multi_checkpoint_scenario.json").read_text())
     original = payload["samples"][0]

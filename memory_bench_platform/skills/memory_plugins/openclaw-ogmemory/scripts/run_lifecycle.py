@@ -347,8 +347,18 @@ def check_qa_recall(text, session_id, expected_key):
     raise RecallReceiptMissing("No successful native assemble receipt for this QA session; recall unverified")
 
 
+def require_main_agent(metadata):
+    agent = str(metadata.get("agent_id") or os.environ.get("OPENCLAW_AGENT_ID") or "").strip().lower()
+    if agent and agent != "main":
+        raise ValueError("oGMemory plugin only supports the 'main' Agent")
+
+
 def before_agent(path, config, state, request):
     metadata = request.get("metadata", {})
+    require_main_agent(metadata)
+    session_key = str(metadata.get("session_key") or "").lower()
+    if session_key.startswith("agent:") and not session_key.startswith("agent:main:"):
+        raise ValueError("Session key must belong to the 'main' Agent")
     phase = "ingest" if metadata.get("purpose") == "memory_ingest" else "qa"
     transport = os.environ.get("OPENCLAW_TRANSPORT", "cli")
     if transport == "http":
@@ -371,14 +381,13 @@ def before_agent(path, config, state, request):
         raise ValueError("oGMemory native configuration does not match the active phase/identity")
     expected_key = ""
     if phase == "qa" and transport == "http":
-        agent_id = str(metadata.get("agent_id") or os.environ.get("OPENCLAW_AGENT_ID") or "main").lower()
-        expected_key = str(metadata.get("session_key") or "").lower()
+        expected_key = session_key
         if not expected_key and metadata.get("session_id"):
-            expected_key = f"agent:{agent_id}:explicit:{metadata['session_id']}".lower()
+            expected_key = f"agent:main:explicit:{metadata['session_id']}".lower()
         if not expected_key:
             raise ValueError("QA recall validation requires an explicit session key or ID")
         if not expected_key.startswith("agent:"):
-            expected_key = f"agent:{agent_id}:{expected_key}"
+            expected_key = f"agent:main:{expected_key}"
     return {"log_since": str(time.time()), "transport": transport,
             "phase": phase, "expected_session_key": expected_key}
 
@@ -517,10 +526,11 @@ def run(request):
         scope = str(inputs.get("scope_id") or "")
         if not scope:
             raise ValueError("scope_id is required")
+        require_main_agent(inputs)
         suffix = digest(owner + ":" + scope)
         state = {"active": True, "owner": owner, "phase": "ingest", "scope_id": scope,
             "identity": {"accountId": os.environ.get("OGMEM_ACCOUNT_ID", "memory-bench") + "-" + suffix,
-                         "userId": "mbp-user-" + suffix, "agentId": "mbp-agent-" + suffix}}
+                         "userId": "mbp-user-" + suffix, "agentId": "main"}}
         configure(path, config, state, "ingest")
         provenance = path.with_name("provenance.json")
         provenance_data = json.loads(provenance.read_text()) if provenance.exists() else {}

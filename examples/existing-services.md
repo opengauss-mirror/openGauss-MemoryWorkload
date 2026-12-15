@@ -219,6 +219,8 @@ PYTHON
 
 ### oGMemory · agent_plugin
 
+oGMemory 插件评测仅支持 OpenClaw 的 `main` Agent。请保留默认配置 `runtime.agent_id: main`。如果 `agents.list` 使用环境变量，请确认 Gateway 容器内展开后的 Agent 列表包含 `main`。Agent 注册状态由 OpenClaw 在请求时校验。不同样本通过独立的 `accountId` 和 `userId` 隔离记忆。
+
 填写 `OGMEM_GATEWAY_CONTAINER`、`OGMEM_PLUGIN_STATE_FILE`（运行目录下的 `phase.json`）、`OGMEM_API_URL` 和 `OGMEM_API_KEY`。
 
 ```bash
