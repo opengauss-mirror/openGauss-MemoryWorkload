@@ -103,7 +103,8 @@ def capture_one(tmp_path, protocol, path, payload, mode="strict"):
         response.status, response.headers, response.read.return_value = 200, {"content-type": "application/json"}, b'{"id":"msg_aaaaaaaaaaaa"}'
         urlopen(Request(bindings.endpoints["model"] + path, gzip.compress(payload), {"Content-Type": "application/json", "Content-Encoding": "gzip"}), timeout=5).read()
     assert capture.verify_and_collect().valid
-    return load_bundle(tmp_path / "bundle").records["model"][0]
+    with patch.object(Path, "read_bytes", side_effect=AssertionError("expected streaming JSONL")):
+        return load_bundle(tmp_path / "bundle").records["model"][0]
 
 @pytest.mark.parametrize("mode", ["strict", "fingerprint"])
 @pytest.mark.parametrize("protocol,path,data", [
@@ -138,7 +139,6 @@ def test_lossy_capture_still_requires_the_original_business_input(tmp_path, prot
     snapshot = summary.channels["model"]
     assert not summary.valid and snapshot.matched == 1 and snapshot.mismatched == sum(code == 409 for _, code, _ in invalid)
     assert snapshot.errors == sum(code == 400 for _, code, _ in invalid)
-
 
 def test_chat_and_embedding_capture_then_replay(tmp_path: Path):
     provider = ThreadingHTTPServer(("127.0.0.1", 0), _ProviderHandler)
@@ -340,10 +340,13 @@ def test_external_runtime_verifies_managed_server_identity_and_counters(tmp_path
         )
     )
     try:
-        snapshot = type(managed._channel_snapshot("embedding"))
-        with patch.object(snapshot, "model_dump_json", return_value='{"loaded":1,"remaining":1}'):
-            with pytest.raises(ValueError, match="external trace counters incomplete"):
+        with patch.multiple(managed.config, mode="replay-with-delay", delay_scale=0):
+            assert managed._health_payload("embedding")["delay_scale"] == 0
+            with patch.object(external.config, "mode", "replay-with-delay"), pytest.raises(ValueError, match="delay_scale"):
                 external.start()
+        snapshot = type(managed._channel_snapshot("embedding"))
+        with patch.object(snapshot, "model_dump_json", return_value='{"loaded":1,"remaining":1}'), pytest.raises(ValueError, match="counters incomplete"):
+            external.start()
         external.start()
         status, _body = _post(
             external.bindings().endpoints["embedding"] + "/embeddings",
@@ -351,9 +354,8 @@ def test_external_runtime_verifies_managed_server_identity_and_counters(tmp_path
             request_id="external-replay",
         )
         external.stop()
-        with patch.object(snapshot, "model_dump_json", return_value='{"loaded":1,"matched":1}'):
-            with pytest.raises(ValueError, match="external trace counters incomplete"):
-                external.verify_and_collect()
+        with patch.object(snapshot, "model_dump_json", return_value='{"loaded":1,"matched":1}'), pytest.raises(ValueError, match="counters incomplete"):
+            external.verify_and_collect()
         summary = external.verify_and_collect()
         with socket.create_connection(managed._servers["embedding"].server_address, timeout=3) as conn:
             conn.sendall(b"POST /v1/embeddings HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 8\r\n\r\n")
@@ -747,8 +749,7 @@ def test_trace_runtime_stop_waits_for_active_capture_request(tmp_path: Path):
         waiting.set()
         return acquire(**kwargs)
     server._slots.acquire = wait_for_slot
-    second = Thread(target=_post, args=(endpoint, {"model": "embed", "input": ["two"]}),
-                    kwargs={"request_id": "capture-two"})
+    second = Thread(target=_post, args=(endpoint, {"model": "embed", "input": ["two"]}), kwargs={"request_id": "capture-two"})
     second.start()
     assert waiting.wait(2) and server._queued == 1
     stop_thread = Thread(target=runtime.stop)
@@ -765,5 +766,5 @@ def test_trace_runtime_stop_waits_for_active_capture_request(tmp_path: Path):
 
     assert not request_thread.is_alive()
     assert not stop_thread.is_alive()
-    summary = runtime.verify_and_collect()
-    assert summary.valid and summary.channels["embedding"].loaded == 2
+    assert runtime._channel_snapshot("embedding").loaded == 2
+    assert runtime.verify_and_collect().valid is True

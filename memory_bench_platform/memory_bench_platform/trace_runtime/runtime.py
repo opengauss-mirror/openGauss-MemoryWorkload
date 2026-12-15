@@ -196,9 +196,9 @@ def _split_sse_frames(raw: bytes) -> list[bytes]:
 
 
 def _read_request_body(handler: BaseHTTPRequestHandler, max_bytes: int) -> bytes:
-    transfer_encoding = handler.headers.get("transfer-encoding", "").strip().lower()
+    transfer_encoding = handler.headers.get("transfer-encoding", "").lower()
     if (any(len(handler.headers.get_all(h, [])) > 1 for h in ("content-type", "content-encoding", "content-length", "transfer-encoding"))
-            or "transfer-encoding" in handler.headers and (transfer_encoding != "chunked" or "content-length" in handler.headers)):
+            or "transfer-encoding" in handler.headers and (transfer_encoding.strip() != "chunked" or "content-length" in handler.headers)):
         raise ValueError("unsupported transfer-encoding")
     if "chunked" in transfer_encoding:
         chunks = bytearray()
@@ -312,7 +312,6 @@ class _HeaderReader:
             raise ConnectionError("unterminated request headers")
         return line
 
-
 class _TraceRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     runtime: "TraceRuntime"
@@ -369,9 +368,7 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
         with self.server._drain:
             self.server._busy.discard(self.connection)
         if self.path == "/info" and self.channel_name in getattr(self.runtime, "model_info", {}):
-            body = json.dumps(self.runtime.model_info[self.channel_name]).encode()
-            self._write_response(200, {"content-type": "application/json"}, body)
-            return
+            return self._write_response(200, {"content-type": "application/json"}, json.dumps(self.runtime.model_info[self.channel_name]).encode())
         if self.path == "/health":
             body = json.dumps(
                 self.runtime._health_payload(self.channel_name),
@@ -499,8 +496,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self._drain = Condition()
         self._active_requests = 0
         self._timed_out = False
-        self._busy = set()
-        self._queued = 0
+        self._busy, self._queued = set(), 0
         super().__init__(*args, **kwargs)
 
     def process_request(self, request: Any, client_address: Any) -> None:
@@ -660,11 +656,8 @@ class TraceRuntime:
             if manifest_channel.protocol != config.protocol:
                 raise ValueError(f"trace protocol mismatch for channel {name}")
             if self.config.deployment == "managed":
-                pointers = set(config.redact_json_pointers)
-                for item in self._bundle.records[name]:
-                    if item.matching:
-                        pointers.update(item.matching.redact_json_pointers)
-                self._diagnostic_pointers[name] = pointers
+                self._diagnostic_pointers[name] = set(config.redact_json_pointers).union(
+                    ptr for item in self._bundle.records[name] if item.matching for ptr in item.matching.redact_json_pointers)
                 self._matchers[name] = ReplayMatcher(
                     records=self._bundle.records[name],
                     match_mode=config.match_mode,
@@ -730,6 +723,9 @@ class TraceRuntime:
                     or config.match_mode == "ordered" and payload.get("order_scope") != config.order_scope
                     or payload.get("records_sha256") != self._bundle.manifest.channels[name].sha256):
                 raise ValueError(f"external trace matching policy or recording mismatch for {name}")
+            scale = payload.get("delay_scale")
+            if self.config.mode == "replay-with-delay" and (type(scale) not in (int, float) or scale != self.config.delay_scale):
+                raise ValueError(f"external trace delay_scale mismatch for {name}")
             if expected_bundle and payload.get("bundle_id") != expected_bundle:
                 raise ValueError(f"external trace bundle identity mismatch for {name}")
             with urlopen(_control_url(endpoint, "/counters"), timeout=self.config.startup_timeout_seconds) as response:
@@ -1168,7 +1164,9 @@ class TraceRuntime:
                     _control_url(endpoint, "/counters"),
                     timeout=config.request_timeout_seconds,
                 ) as response:
-                    snapshots[name] = _external_counters(response.read())
+                    snapshots[name] = _external_counters(
+                        response.read()
+                    )
         else:
             snapshots = {
                 name: matcher.snapshot() for name, matcher in self._matchers.items()
@@ -1177,7 +1175,8 @@ class TraceRuntime:
             snapshot.mismatched == 0
             and snapshot.remaining == 0
             and snapshot.errors == 0
-            and snapshot.active == snapshot.queued == 0
+            and snapshot.active == 0
+            and snapshot.queued == 0
             and (self.config.mode != "capture" or snapshot.loaded > 0)
             and (not self._bundle or snapshot.loaded == snapshot.matched == len(self._bundle.records[name]) * self.config.copies)
             for name, snapshot in snapshots.items()
@@ -1221,12 +1220,10 @@ class TraceRuntime:
     def _health_payload(self, channel_name: str) -> dict[str, Any]:
         return {
             "status": "ok",
-            "mode": self.config.mode,
+            **self.config.model_dump(include={"mode", "delay_scale"}),
             "channel": channel_name,
             "protocol": self._channel_configs[channel_name].protocol,
-            "match_mode": self._channel_configs[channel_name].match_mode,
-            "order_scope": self._channel_configs[channel_name].order_scope,
-            "identity_policy": self._channel_configs[channel_name].identity_policy,
+            **self._channel_configs[channel_name].model_dump(include={"match_mode", "order_scope", "identity_policy"}),
             "records_sha256": self._bundle.manifest.channels[channel_name].sha256 if self._bundle else None,
             "bundle_id": self._bundle.manifest.bundle_id if self._bundle else None,
         }
@@ -1234,11 +1231,9 @@ class TraceRuntime:
 
 def _external_counters(raw):
     snapshot = TraceCounterSnapshot.model_validate_json(raw, strict=True)
-    required = {"loaded", "matched", "mismatched", "remaining", "errors", "active", "queued"}
-    if not required <= snapshot.model_fields_set:
+    if not {"loaded", "matched", "mismatched", "remaining", "errors", "active", "queued"} <= snapshot.model_fields_set:
         raise ValueError("external trace counters incomplete")
     return snapshot
-
 
 def _control_url(endpoint: str, path: str) -> str:
     parts = urlsplit(endpoint)

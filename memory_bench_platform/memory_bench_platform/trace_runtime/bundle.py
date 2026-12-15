@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
-from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -214,7 +214,9 @@ def load_bundle(path: Path, *, _file_hashes=None) -> LoadedBundle:
     records_by_channel: dict[str, list[TraceRecord]] = {}
     request_ids: set[str] = set()
     bundle_root = path.resolve()
-    for name, channel in manifest.channels.items():
+
+    @contextmanager
+    def verified_records(name, channel):
         records_path = (path / channel.records).resolve()
         try:
             records_path.relative_to(bundle_root)
@@ -222,18 +224,28 @@ def load_bundle(path: Path, *, _file_hashes=None) -> LoadedBundle:
             raise ValueError(f"trace records path escapes bundle root: {channel.records}") from exc
         if not records_path.is_file():
             raise ValueError(f"trace records file does not exist: {channel.records}")
-        raw_records = records_path.read_bytes()
-        actual_sha256 = hashlib.sha256(raw_records).hexdigest()
-        if _file_hashes is not None:
-            _file_hashes[Path(channel.records).as_posix()] = actual_sha256
+        digest = hashlib.sha256()
+        with records_path.open("rb") as stream:
+            try:
+                yield stream, digest
+            except ValueError:
+                # Preserve checksum error priority for corrupt records.
+                if hashlib.file_digest(stream, lambda: digest).hexdigest() == channel.sha256:
+                    raise
+        actual_sha256 = digest.hexdigest()
         if actual_sha256 != channel.sha256:
             raise ValueError(
                 f"trace records sha256 mismatch for {name}: "
                 f"expected {channel.sha256}, got {actual_sha256}"
             )
+        if _file_hashes is not None:
+            _file_hashes[Path(channel.records).as_posix()] = actual_sha256
+
+    for name, channel in manifest.channels.items():
         records: list[TraceRecord] = []
-        with BytesIO(raw_records) as stream:
+        with verified_records(name, channel) as (stream, digest):
             for line_number, line in enumerate(stream, 1):
+                digest.update(line)
                 if not line.strip():
                     continue
                 try:
