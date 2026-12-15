@@ -31,7 +31,7 @@ from memory_bench_platform.protocol import (
 
 from .bundle import BundleWriter, LoadedBundle, load_bundle
 from .matching import ReplayMatcher, matching_key, identity_key
-from .identity import unique_object, _precise_float
+from .json_codec import unique_object, _precise_float
 from .protocol import (
     ProviderRequest,
     ProviderResponse,
@@ -127,26 +127,24 @@ def _decode_response_body(
         return raw, False
     if encoding != "gzip":
         raise ValueError(f"unsupported upstream content encoding: {encoding}")
-    decoded, tail = _gzip_member(raw, max_body_bytes)
-    while request and tail:
-        member, tail = _gzip_member(tail, max_body_bytes - len(decoded))
-        decoded.extend(member)
-    return bytes(decoded), True
-
-def _gzip_member(raw, max_body_bytes):
     decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
     try:
-        decoded = bytearray(decoder.decompress(raw, max_body_bytes + 1))
-        if len(decoded) > max_body_bytes or decoder.unconsumed_tail:
-            raise OverflowError("decompressed upstream response exceeds trace limit")
-        decoded.extend(decoder.flush(max_body_bytes + 1 - len(decoded)))
+        decoded, data = bytearray(), memoryview(raw)
+        while data:
+            chunk = data[:1024]  # Bound the tail zlib copies at each member boundary.
+            decoded.extend(decoder.decompress(chunk, max_body_bytes + 1 - len(decoded)))
+            if len(decoded) > max_body_bytes or (decoder.eof and not request):
+                break
+            data = data[len(chunk) - len(decoder.unused_data):]
+            if decoder.eof and data:
+                decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
     except zlib.error as exc:
         raise ValueError("invalid gzip upstream response") from exc
     if len(decoded) > max_body_bytes:
         raise OverflowError("decompressed upstream response exceeds trace limit")
     if not decoder.eof:
         raise ValueError("incomplete gzip upstream response")
-    return decoded, decoder.unused_data
+    return bytes(decoded), True
 
 
 def _scope_from_headers(
@@ -333,16 +331,11 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
         self.connection.settimeout(timeout)
 
     def handle_one_request(self):
-        self._requestline_pending = None
+        self._requestline_pending, self.close_connection = None, True
         try:
-            if not self.rfile.peek(1):
-                self.close_connection = True
-                return
-            with self.server._drain:
-                self.server._idle.discard(self.connection)
-                self.server._busy.add(self.connection)
-            self._requestline_pending = True
-            super().handle_one_request()
+            if self.server.begin_request(self.connection, self.rfile):
+                self._requestline_pending = True
+                super().handle_one_request()
         except OSError:
             if self._requestline_pending is False:
                 raise
@@ -350,11 +343,7 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
         finally:
             if self._requestline_pending:
                 self.runtime._record_request_error(self.channel_name)
-            with self.server._drain:
-                self.server._busy.discard(self.connection)
-                self.close_connection |= self.server._stopping.is_set()
-                if not self.close_connection:
-                    self.server._idle.add(self.connection)
+            self.close_connection |= self.server.end_request(self.connection)
 
     def parse_request(self):
         if not self.raw_requestline.endswith(b"\n") or not self.raw_requestline.strip():
@@ -371,9 +360,8 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
         if "transfer-encoding" in self.headers or any(
                 value.strip() != "0" for value in self.headers.get_all("content-length", [])):
             return self.send_error(400, "Control requests must have no body")
-        with self.server._drain:
-            self.server._busy.discard(self.connection)
-        if self.path == "/info" and self.channel_name in getattr(self.runtime, "model_info", {}):
+        self.server.end_request(self.connection)
+        if self.path == "/info" and self.channel_name in self.runtime.model_info:
             return self._write_response(200, {"content-type": "application/json"}, json.dumps(self.runtime.model_info[self.channel_name]).encode())
         if self.path == "/health":
             body = json.dumps(
@@ -387,11 +375,7 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if self.path == "/counters":
-            with self.server._drain:
-                snapshot = self.runtime._channel_snapshot(self.channel_name)
-                snapshot.active = max(snapshot.active, len(self.server._busy))
-                snapshot.queued += self.server._queued.is_set()
-            body = snapshot.model_dump_json().encode()
+            body = self.server.counters(self.runtime, self.channel_name).model_dump_json().encode()
             self.send_response(200)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(body)))
@@ -498,8 +482,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self._stopping, self._deadline = Event(), float("inf")
         self._drain = Condition()
         self._active_requests = 0
-        self._timed_out = False
-        self._busy, self._idle, self._queued = set(), set(), Event()
+        self._busy, self._idle, self._queued, self._timed_out = set(), set(), Event(), False
         super().__init__(*args, **kwargs)
 
     def process_request(self, request: Any, client_address: Any) -> None:
@@ -513,17 +496,42 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
                     self._slots.release()
                 self._timed_out = True
                 return self.shutdown_request(request)
-            self._busy.add(request)
             self._active_requests += 1
         try:
             super().process_request(request, client_address)
         except BaseException:
             with self._drain:
-                self._busy.discard(request)
                 self._active_requests -= 1
                 self._drain.notify_all()
             self._slots.release()
             raise
+
+    def begin_request(self, conn, reader):
+        with self._drain:
+            stopping, timeout = self._stopping.is_set(), conn.gettimeout()
+            if stopping:
+                conn.setblocking(False)  # Only drain requests already queued.
+            self._idle.add(conn)
+        if not reader.peek(1):
+            return False
+        if stopping:
+            conn.settimeout(timeout)
+        with self._drain:
+            self._idle.discard(conn)
+            self._busy.add(conn)
+        return True
+
+    def end_request(self, conn):
+        with self._drain:
+            self._busy.discard(conn)
+            return self._stopping.is_set()
+
+    def counters(self, runtime, name):
+        with self._drain:
+            snapshot = runtime._channel_snapshot(name)
+            snapshot.active = max(snapshot.active, len(self._busy))
+            snapshot.queued += self._queued.is_set()
+            return snapshot
 
     def shutdown(self, deadline=0):
         self._deadline = deadline
@@ -541,7 +549,6 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             with self._drain:
                 self._timed_out |= time.monotonic() >= self._deadline
                 self._idle.discard(request)
-                self._busy.discard(request)
                 self._active_requests -= 1
                 self._drain.notify_all()
             self._slots.release()
@@ -599,6 +606,7 @@ class TraceRuntime:
         self._external_bundle_id: str | None = None
         self._mismatches: list[dict[str, Any]] = []
         self._mismatch_lock = Lock()
+        self.model_info: dict[str, dict[str, Any]] = {}
         self._diagnostic_pointers = {}
         self._prepare()
 
@@ -788,8 +796,7 @@ class TraceRuntime:
                 decoded, evidence, json_null = _parse_evidence(raw_body, headers, config)
             except (ValueError, RecursionError, InvalidOperation, OverflowError) as exc:
                 error = True
-                handler._send_error(413 if isinstance(exc, OverflowError) else 400, "trace_invalid_request_body")
-                return
+                return handler._send_error(413 if isinstance(exc, OverflowError) else 400, "trace_invalid_request_body")
             forwarded_headers = {
                 key: value
                 for key, value in headers.items()
@@ -944,8 +951,7 @@ class TraceRuntime:
                 matching=TraceMatching(
                     mode=mode,
                     key_version=f"{config.protocol}/4",
-                    key=matching_key(matching_request if mode in ("strict", "fingerprint") else provider_request,
-                                     mode, scope, config.order_scope),
+                    key=matching_key(matching_request if mode in ("strict", "fingerprint") else provider_request, mode, scope, config.order_scope),
                     request_key=matching_key(matching_request, "strict", scope),
                     fingerprint_key=matching_key(matching_request, "fingerprint", scope),
                     identity_key=identity_key(matching_request) if config.protocol == "openai-chat-completions" else None,
@@ -986,8 +992,7 @@ class TraceRuntime:
             scope = _scope_from_headers(headers, request_id, body)
         except (ValueError, RecursionError, InvalidOperation, OverflowError) as exc:
             matcher.record_error()
-            handler._send_error(413 if isinstance(exc, OverflowError) else 400, "trace_invalid_request_body")
-            return
+            return handler._send_error(413 if isinstance(exc, OverflowError) else 400, "trace_invalid_request_body")
         request = ProviderRequest(
             method="POST",
             path=handler.path if strict else redact_json(handler.path),

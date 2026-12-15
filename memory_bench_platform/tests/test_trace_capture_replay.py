@@ -100,10 +100,10 @@ def capture_one(tmp_path, protocol, path, payload, mode="strict"):
     with capture.activate() as bindings, patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
         response = upstream.return_value.__enter__.return_value
         response.status, response.headers, response.read.return_value = 200, {"content-type": "application/json"}, b'{"id":"msg_aaaaaaaaaaaa"}'
-        compressed = gzip.compress(payload[:1]) + gzip.compress(payload[1:])
+        compressed = gzip.compress(payload[:1]) + gzip.compress(payload[1:]) + gzip.compress(b" ") * 256
         urlopen(Request(bindings.endpoints["model"] + path, compressed, {"Content-Type": "application/json", "Content-Encoding": "gzip"}), timeout=5).read()
     assert capture.verify_and_collect().valid
-    with patch.object(Path, "read_bytes", side_effect=AssertionError("expected streaming JSONL")):
+    with patch.object(Path, "read_bytes", side_effect=[(tmp_path / "bundle/manifest.json").read_bytes()]):
         return load_bundle(tmp_path / "bundle").records["model"][0]
 
 @pytest.mark.parametrize("mode", ["strict", "fingerprint"])
@@ -525,6 +525,7 @@ def test_trace_runtime_accepts_chunked_request_body():
     )
     with runtime.activate() as bindings:
         endpoint = bindings.endpoints["embedding"]
+        idle = socket.create_connection(runtime._servers["embedding"].server_address, timeout=3)
         connection = http.client.HTTPConnection(
             endpoint.removeprefix("http://"), timeout=5
         )
@@ -537,6 +538,8 @@ def test_trace_runtime_accepts_chunked_request_body():
         )
         response = connection.getresponse()
         payload = json.loads(response.read())
+    with idle:
+        assert idle.recv(1) == b""
     connection.close()
 
     assert response.status == 200

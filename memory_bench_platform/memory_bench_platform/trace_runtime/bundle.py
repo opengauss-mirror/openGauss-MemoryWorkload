@@ -17,7 +17,7 @@ import uuid
 from pydantic import ValidationError
 
 from .matching import reviewed_key
-from .identity import _json, _precise_float
+from .json_codec import _json, _precise_float
 from .protocol import TraceBundleChannel, TraceBundleManifest, TraceRecord
 from .redaction import contains_secret, redact_bytes
 
@@ -140,7 +140,7 @@ class BundleWriter:
         request_id = record.scope.request_id
         _validate_record_secrets(record)
         proof = record.matching
-        if proof and (proof.metadata_message is not None or proof.metadata_lines) and proof.key_version.endswith(("/3", "/4")):
+        if "reviewed" in record.evidence and (proof.metadata_message is not None or proof.metadata_lines):
             key = reviewed_key(record)
             record = record.model_copy(update={"matching": proof.model_copy(update={"identity_key": key})})
         with self._lock:
@@ -154,7 +154,7 @@ class BundleWriter:
             if record.ordinal != expected:
                 record = record.model_copy(update={"ordinal": expected})
             stream = self._streams[record.channel]
-            exact_request = proof and proof.key_version.endswith("/4") and proof.mode in ("strict", "fingerprint")
+            exact_request = "precise" in record.evidence and proof.mode in ("strict", "fingerprint")
             stream.write(_json(record.model_dump(), sort_keys=False) if exact_request or record.response.raw_body_base64 is None else record.model_dump_json())
             stream.write("\n")
             self._counts[record.channel] = expected
@@ -202,11 +202,8 @@ class BundleWriter:
 def load_bundle(path: Path, *, _file_hashes=None) -> LoadedBundle:
     manifest_path = path / "manifest.json"
     try:
-        raw_manifest = manifest_path.read_bytes() if _file_hashes is not None else None
-        if _file_hashes is not None:
-            _file_hashes["manifest.json"] = hashlib.sha256(raw_manifest).hexdigest()
         manifest = TraceBundleManifest.model_validate_json(
-            raw_manifest if raw_manifest is not None else manifest_path.read_text(encoding="utf-8")
+            raw_manifest := manifest_path.read_bytes()
         )
     except (OSError, ValidationError, ValueError) as exc:
         raise ValueError(f"invalid trace bundle manifest: {exc}") from exc
@@ -229,7 +226,6 @@ def load_bundle(path: Path, *, _file_hashes=None) -> LoadedBundle:
             try:
                 yield stream, digest
             except ValueError:
-                # Preserve checksum error priority for corrupt records.
                 if hashlib.file_digest(stream, lambda: digest).hexdigest() == channel.sha256:
                     raise
         actual_sha256 = digest.hexdigest()
@@ -238,8 +234,6 @@ def load_bundle(path: Path, *, _file_hashes=None) -> LoadedBundle:
                 f"trace records sha256 mismatch for {name}: "
                 f"expected {channel.sha256}, got {actual_sha256}"
             )
-        if _file_hashes is not None:
-            _file_hashes[Path(channel.records).as_posix()] = actual_sha256
 
     for name, channel in manifest.channels.items():
         records: list[TraceRecord] = []
@@ -280,4 +274,7 @@ def load_bundle(path: Path, *, _file_hashes=None) -> LoadedBundle:
                 f"expected {channel.record_count}, got {len(records)}"
             )
         records_by_channel[name] = records
+    if _file_hashes is not None:
+        _file_hashes.update({Path(ch.records).as_posix(): ch.sha256 for ch in manifest.channels.values()})
+        _file_hashes["manifest.json"] = hashlib.sha256(raw_manifest).hexdigest()
     return LoadedBundle(path=path, manifest=manifest, records=records_by_channel)

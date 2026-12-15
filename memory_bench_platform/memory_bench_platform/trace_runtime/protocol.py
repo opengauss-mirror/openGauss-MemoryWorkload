@@ -4,7 +4,7 @@ import base64
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, StrictInt
-from .identity import _json
+from .json_codec import _json
 
 
 class TraceScope(BaseModel):
@@ -54,6 +54,9 @@ class TraceTiming(BaseModel):
     upstream_duration_ms: float = Field(ge=0, allow_inf_nan=False)
 
 
+_EVIDENCE = {"1": ("metadata",), "2": ("digest",), "3": ("digest", "metadata", "reviewed"),
+             "4": ("digest", "metadata", "reviewed", "typed", "precise")}
+
 class TraceMatching(BaseModel):
     mode: Literal["strict", "fingerprint", "compat", "ordered"]
     key_version: str
@@ -85,6 +88,10 @@ class TraceRecord(BaseModel):
     matching: TraceMatching | None = None
     redaction: TraceRedaction = Field(default_factory=TraceRedaction)
 
+    @property
+    def evidence(self):
+        protocol, _, version = self.matching.key_version.rpartition("/") if self.matching else ("", "", "")
+        return _EVIDENCE.get(version, ()) if protocol == self.protocol else ()
 
 class TraceBundleChannel(BaseModel):
     protocol: str

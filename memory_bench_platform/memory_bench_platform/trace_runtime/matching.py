@@ -12,6 +12,7 @@ from memory_bench_platform.protocol import TraceCounterSnapshot
 
 from .protocol import ProviderRequest, TraceRecord, TraceScope
 from . import identity
+from .json_codec import _json
 from .redaction import redact_json
 
 
@@ -19,7 +20,7 @@ MatchMode = Literal["strict", "fingerprint", "compat", "ordered"]
 
 
 def _digest(value: object) -> str:
-    canonical = identity._json(value).encode("utf-8")
+    canonical = _json(value).encode("utf-8")
     return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
 def _typed(request, digest):
@@ -27,7 +28,7 @@ def _typed(request, digest):
     return _digest([content_type.partition(";")[0].strip().lower(), digest])
 
 def _stored(record, digest):
-    return digest if record.matching.key_version.endswith("/4") else _typed(record.request, digest)
+    return digest if "typed" in record.evidence else _typed(record.request, digest)
 
 def identity_key(request, layout=None, *, shape=None, legacy=False):
     digest = _digest({"method": request.method.upper(), "path": request.path, "shape": shape or identity._shape(request.body, layout)[0]})
@@ -35,27 +36,24 @@ def identity_key(request, layout=None, *, shape=None, legacy=False):
 
 def reviewed_key(record, bindings=None):
     layout = (bindings or identity.IdentityBindings()).register(record)
-    if layout and not record.matching.key_version.endswith("/1"):
+    if layout and "reviewed" in record.evidence:
         if matching_key(record.request, "strict", record.scope) != _stored(record, record.matching.request_key):
             raise ValueError("metadata_requires_original_request")
-        return identity_key(record.request, layout, legacy=record.matching.key_version.endswith("/3"))
+        return identity_key(record.request, layout, legacy="typed" not in record.evidence)
 
 def _redacted(value):
-    if isinstance(value, str):
-        return "[REDACTED]" in value
-    return any(map(_redacted, value.values() if isinstance(value, dict) else value)) if isinstance(value, (dict, list)) else False
+    children = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return "[REDACTED]" in value if isinstance(value, str) else any(map(_redacted, children))
 
 def strict_evidence(record):
-    proof = record.matching
-    versions = tuple(record.protocol + suffix for suffix in ("/2", "/3", "/4"))
-    if _redacted(record.request.path) and (not proof or proof.key_version not in versions[1:]):
+    proof, rules, req = record.matching, record.evidence, record.request
+    if _redacted(req.path) and "reviewed" not in rules:
         raise ValueError("trace_request_evidence_missing")
     if proof and proof.request_key is not None:
-        if proof.key_version not in versions:
+        if "digest" not in rules:
             raise ValueError("trace_request_evidence_version")
         return proof
-    if ((proof and proof.key_version in versions) or _redacted(record.request.body)
-            or record.request.body is None and record.request.raw_body_base64 is None):
+    if "digest" in rules or _redacted(req.body) or (req.body is None and req.raw_body_base64 is None):
         raise ValueError("trace_request_evidence_missing")
 
 
@@ -141,8 +139,7 @@ class ReplayMatcher:
             if record.matching and (record.matching.metadata_lines and identity_policy != "ogmemory-ids/2"
                                     or record.matching.metadata_message is not None and not identity_policy):
                 raise ValueError("metadata_lines_require_reviewed_policy")
-            if match_mode == "ordered" and order_scope in ("session", "user") and _redacted(
-                    getattr(record.scope, order_scope + "_id")):
+            if match_mode == "ordered" and order_scope in ("session", "user") and _redacted(getattr(record.scope, order_scope + "_id")):
                 raise ValueError("trace_order_scope_redacted")
             proof = strict_evidence(record) if match_mode in ("strict", "fingerprint") else None
             if proof and match_mode == "fingerprint" and proof.fingerprint_key is None:
@@ -160,11 +157,9 @@ class ReplayMatcher:
         self._lock = Lock()
 
     def _index(self, key, record):
-        proof = record.matching
-        shape = self._identities.shape(record.request.body)
+        proof, shape = record.matching, self._identities.shape(record.request.body)
         bucket = _stored(record, proof.identity_key) if proof and proof.request_key else identity_key(record.request, shape=shape[0])
-        self._buckets[key] = bucket
-        self._identity_index[bucket][key] = shape
+        self._buckets[key], self._identity_index[bucket][key] = bucket, shape
 
     def match(
         self,
@@ -200,26 +195,23 @@ class ReplayMatcher:
                 key = matching_key(canonical, self.match_mode, scope, self.order_scope)
             queue = self._queues.get(key)
             if self._buckets:
-                raw_shape = self._identities.shape(request.body)
-                redacted = {}
+                raw_shape, redacted = self._identities.shape(request.body), {}
                 if queue and key in self._buckets:
                     # A strict digest hit binds even IDs hidden by archive redaction to themselves.
                     proposal = self._identities.propose(request.body, request.body, raw_shape, raw_shape)
                     if proposal is None:
                         queue = None
                 if not queue and request.body is not None:
-                    matches = []
-                    bucket = identity_key(request, shape=raw_shape[0])
+                    matches, bucket = [], identity_key(request, shape=raw_shape[0])
                     for candidate_key, expected_shape in self._identity_index.get(bucket, {}).items():
                         record = self._queues[candidate_key][0].record
                         if record.request.path != redact_json(request.path) or record.request.method.upper() != request.method.upper():
                             continue
                         actual_body, actual_shape = request.body, raw_shape
                         if record.matching and record.matching.request_key:
-                            legacy = not record.matching.key_version.endswith("/4")
-                            pointers = record.matching.redact_json_pointers
+                            legacy, pointers = "precise" not in record.evidence, record.matching.redact_json_pointers
                             if (legacy, pointers) not in redacted:
-                                body = redact_json(json.loads(identity._json(request.body)) if legacy else request.body, pointers)
+                                body = redact_json(json.loads(_json(request.body)) if legacy else request.body, pointers)
                                 redacted[legacy, pointers] = (body, self._identities.shape(body))
                             actual_body, actual_shape = redacted[legacy, pointers]
                         if raw_shape[1] != actual_shape[1]:

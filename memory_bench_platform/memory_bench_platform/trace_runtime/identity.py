@@ -1,10 +1,10 @@
 """Opt-in reversible identities in oGMemory model-request metadata."""
-from __future__ import annotations
-
+import base64
 import json
 import re
-from decimal import Context, Decimal, MAX_EMAX, MIN_EMIN
 from urllib.parse import quote, unquote
+from .json_codec import _json, unique_object
+from .protocol import ProviderResponse, TraceStreamFrame
 
 _TOKEN = re.compile(r"(?<![A-Za-z0-9])(?:mbp-(?:user-|agent-|account-|qa-)?[a-f0-9]{24}|memory-bench-[a-f0-9]{24}|msg_[a-f0-9]{12}|[0-9]{8}_[0-9]{6}_[a-f0-9]{8}|[0-9]{14}_[a-f0-9]{8})(?![A-Za-z0-9])")
 _REFERENCE = re.compile(r"(?:prov:[^\s\"']+|ctx://memory-bench-[a-f0-9]{24}/[^\s\"']+)")
@@ -28,20 +28,6 @@ _REFERENCE_LINE = re.compile(
     r"(?m)^(Identity catalog: category=[a-z_]+ directory=|\[(?:(?:Related|Recent) )?[a-z_]+\] URI: )"
     r"(ctx://memory-bench-[a-f0-9]{24}/[^\s]+)$")
 
-def _precise_float(text):
-    number, exact = float(text), Decimal(text)
-    if not exact.is_finite():
-        raise ValueError("nonfinite_json_number")
-    if Decimal(str(number)) == exact:
-        return number
-    return exact.normalize(Context(prec=len(text), Emin=MIN_EMIN, Emax=MAX_EMAX))
-
-def unique_object(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate_json_member")
-    return result
-
 def _rewrite_json(text, start, transform=None, *, root=None):
     """Apply a metadata transform or render string edits in a parsed envelope."""
     if root is None:
@@ -59,8 +45,7 @@ def _rewrite_json(text, start, transform=None, *, root=None):
                 visit(child, path + (_ARRAY,), parent)
         elif isinstance(value, str):
             span = next(spans)
-            original = value if transform else json.loads(span[0])
-            changed = transform(value, path, parent) if transform else value
+            original, changed = (value, transform(value, path, parent)) if transform else (json.loads(span[0]), value)
             if changed != original:
                 edits.append((start + span.start(), start + span.end(), json.dumps(changed, ensure_ascii=False)))
     visit(root)
@@ -153,20 +138,6 @@ def _rewrite(value, replace, layout=None):
             messages[i] = dict(message, content=content)
     return dict(value, messages=messages)
 
-def _json(value, *, sort_keys=True):
-    try:
-        return json.dumps(value, sort_keys=sort_keys, ensure_ascii=False, separators=(",", ":"))
-    except TypeError:
-        # Only lossless numeric literals take this path. Keep numbers distinct from strings.
-        if isinstance(value, Decimal):
-            return str(value) if value.as_tuple().exponent else str(value) + ".0"
-        if isinstance(value, list):
-            return "[" + ",".join(_json(v, sort_keys=sort_keys) for v in value) + "]"
-        if isinstance(value, dict):
-            keys = sorted(value) if sort_keys else value
-            return "{" + ",".join(_json(k) + ":" + _json(value[k], sort_keys=sort_keys) for k in keys) + "}"
-        raise
-
 def _restore_parts(parts, bindings):
     """Restore Chat Completions envelopes and declared tool arguments, including SSE."""
     lines = [part.splitlines(keepends=True) for part in parts]
@@ -179,7 +150,6 @@ def _restore_parts(parts, bindings):
             return
         if isinstance(obj, dict):
             entries.append((obj, text, rows, indices, prefix))
-
     for part, rows in zip(parts, lines):
         if part.lstrip().startswith(b"{"):
             collect(rows, range(len(rows)), b"")
@@ -191,11 +161,9 @@ def _restore_parts(parts, bindings):
             elif indices and not line.rstrip(b"\r\n"):
                 collect(rows, indices, b"data:")
                 indices = []
-
     def protocol_id(obj):
         if isinstance(obj.get("id"), str) and _TOKEN.fullmatch(obj["id"]):
             obj["id"] = bindings.get(obj["id"], obj["id"])
-
     def tool_part(key, function):
         if not isinstance(function, dict):
             return
@@ -204,13 +172,11 @@ def _restore_parts(parts, bindings):
             group["name"] += function["name"]
         if isinstance(function.get("arguments"), str):
             group["parts"].append(function)
-
     def indexed(items):
         if isinstance(items, list):
             for pos, item in enumerate(items):
                 if isinstance(item, dict):
                     yield item["index"] if type(item.get("index")) is int else pos, item
-
     for obj, *_ in entries:
         protocol_id(obj)
         for choice_id, choice in indexed(obj.get("choices")):
@@ -245,8 +211,7 @@ def _restore_parts(parts, bindings):
 def _shape(value, layout=None):
     ids, tokens = {}, []
     def token(m):
-        raw = m[0]
-        tokens.append(raw)
+        tokens.append(raw := m[0])
         kind = "message" if raw.startswith("msg_") else "-".join(raw.split("-")[:-1]) if raw.startswith(("mbp-", "memory-bench-")) else "archive" if "_" in raw[:9] else "memory"
         return ids.setdefault(raw, f"<{kind}-{len(ids)}>")
     body = _rewrite(value, token, layout)
@@ -258,7 +223,6 @@ def _layout_key(text):
     return (tuple(_TOKEN.split(text)), tuple(t[:-24] if t.startswith(("memory-bench-", "mbp-"))
                                             else "message" if t.startswith("msg_") else "timestamp"
                                             for t in _TOKEN.findall(text)))
-
 
 class IdentityBindings:
     """Matcher owns synchronization and commits bindings only on a complete match."""
@@ -272,13 +236,11 @@ class IdentityBindings:
         layout = None
         if index is not None:
             messages = body.get("messages") if isinstance(body, dict) else None
-            if (record.protocol != "openai-chat-completions" or proof.mode != "strict"
-                    or proof.key_version not in (record.protocol + "/1", record.protocol + "/3", record.protocol + "/4")
+            if (record.protocol != "openai-chat-completions" or proof.mode != "strict" or "metadata" not in record.evidence
                     or not isinstance(messages, list) or not 0 <= index < len(messages)):
                 raise ValueError("invalid_metadata_message")
             msg = messages[index]
-            if (not isinstance(msg, dict) or msg.get("role") != "user" or "id" in msg
-                    or not isinstance(msg.get("content"), str)):
+            if not isinstance(msg, dict) or msg.get("role") != "user" or "id" in msg or not isinstance(msg.get("content"), str):
                 raise ValueError("invalid_metadata_message")
             if lines:
                 if (len(messages) != 1 or tuple(sorted(set(lines))) != lines
@@ -320,10 +282,8 @@ class IdentityBindings:
         self.reverse.update(proposal[1])
 
     def response(self, response):
-        from .protocol import ProviderResponse, TraceStreamFrame
         if not self.reverse:
             return response
-        import base64
         frames = _restore_parts([f.body_bytes() for f in response.stream_frames], self.reverse)
         return ProviderResponse(status=response.status, headers=response.headers,
             raw_body_base64=base64.b64encode(_restore_parts([response.body_bytes()], self.reverse)[0]).decode(),
