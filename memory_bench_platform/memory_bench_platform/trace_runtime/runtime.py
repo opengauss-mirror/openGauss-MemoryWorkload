@@ -130,7 +130,7 @@ def _parse_request(raw, headers, config):
     content_type = headers.get("content-type")
     if strict:
         return decoded, *_strict_body(decoded, content_type)
-    body = _parse_body(decoded, content_type)
+    body = _parse_body(decoded, content_type, precise=ordered_body)
     if ordered_body and body is None and (encoding == "deflate" or decoded and decoded.strip() != b"null"):
         raise ValueError("trace_order_body_missing")
     # Deflate is not supported by strict replay. Never publish strict evidence for it.
@@ -150,16 +150,19 @@ def _matching_request(recorded, path, decoded, headers, body, json_null, strict)
     raw = b"null" if json_null else decoded
     return recorded.model_copy(update={
         "path": path,
+        "headers": {"content-type": headers.get("content-type", "")},
         "body": body,
         "raw_body_base64": base64.b64encode(raw).decode() if body is None and raw else None,
     })
 
 
-def _parse_body(raw: bytes, content_type: str | None) -> Any:
+def _parse_body(raw: bytes, content_type: str | None, *, precise=False) -> Any:
     if not raw:
         return None
     if content_type and "json" in content_type.lower():
         try:
+            if precise:
+                return json.loads(raw, parse_float=_precise_float, parse_constant=_precise_float)
             return json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError):
             pass
@@ -1009,7 +1012,7 @@ class TraceRuntime:
                 ),
                 matching=TraceMatching(
                     mode=mode,
-                    key_version=f"{config.protocol}/4",
+                    key_version=f"{config.protocol}/5",
                     key=matching_key(matching_request if strict else provider_request, mode, scope, config.order_scope),
                     request_key=matching_key(matching_request, "strict", scope) if matching_request else None,
                     fingerprint_key=matching_key(matching_request, "fingerprint", scope) if matching_request else None,
@@ -1057,7 +1060,7 @@ class TraceRuntime:
         request = ProviderRequest(
             method="POST",
             path=handler.path if strict else redact_json(handler.path),
-            headers=redact_headers(headers),
+            headers={"content-type": headers.get("content-type", "")} if strict else redact_headers(headers),
             body=public_body,
             raw_body_base64=base64.b64encode(raw_body).decode() if strict and body is None and raw_body else None,
         )

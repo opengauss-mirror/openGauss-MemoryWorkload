@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from email.message import Message
 import base64
 import hashlib
 import json
@@ -23,23 +24,42 @@ def _digest(value: object) -> str:
     canonical = _json(value).encode("utf-8")
     return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
-def _typed(request, digest):
+def _typed(request, digest, *, base_bound=False, parameters=True):
     content_type = next((v for k, v in request.headers.items() if k.lower() == "content-type"), "")
-    return _digest([content_type.partition(";")[0].strip().lower(), digest])
+    media, _, suffix = content_type.partition(";")
+    media = media.strip().lower()
+    if not base_bound:
+        digest = _digest([media, digest])
+    if not parameters or not suffix:
+        return digest
+    # Do not let MIME continuation syntax merge distinct HTTP parameters.
+    if "*" in suffix:
+        return _digest([digest, suffix])
+    message = Message()
+    message["Content-Type"] = content_type
+    params = [(k, v.lower() if k == "charset" else v) for k, v in message.get_params()[1:]]
+    if media.endswith(("/json", "/x-json", "+json")) and sum(k == "charset" for k, _ in params) == 1:
+        params = [pair for pair in params if pair != ("charset", "utf-8")]
+    return _digest([digest, sorted(params, key=lambda pair: pair[0])]) if params else digest
 
 def _stored(record, digest):
-    return digest if "typed" in record.evidence else _typed(record.request, digest)
+    # v4 already binds the base media type. Upgrade earlier proofs from archived headers.
+    if "parameters" in record.evidence:
+        return digest
+    return _typed(record.request, digest, base_bound="typed" in record.evidence)
 
-def identity_key(request, layout=None, *, shape=None, legacy=False):
+def identity_key(request, layout=None, *, shape=None, evidence=None):
     digest = _digest({"method": request.method.upper(), "path": request.path, "shape": shape or identity._shape(request.body, layout)[0]})
-    return digest if legacy else _typed(request, digest)
+    if evidence is not None and "typed" not in evidence:
+        return digest
+    return _typed(request, digest, parameters=evidence is None or "parameters" in evidence)
 
 def reviewed_key(record, bindings=None):
     layout = (bindings or identity.IdentityBindings()).register(record)
     if layout and "reviewed" in record.evidence:
         if matching_key(record.request, "strict", record.scope) != _stored(record, record.matching.request_key):
             raise ValueError("metadata_requires_original_request")
-        return identity_key(record.request, layout, legacy="typed" not in record.evidence)
+        return identity_key(record.request, layout, evidence=record.evidence)
 
 def _redacted(value):
     children = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
@@ -95,7 +115,7 @@ def matching_key(
         # Older captures discarded opaque encoded bodies. They cannot identify a queue.
         if body is None and request.headers.get("content-encoding", "").strip().lower() not in ("", "identity", "gzip"):
             raise ValueError("trace_order_body_missing")
-        return _digest({"path": request.path, "body": body})
+        return _typed(request, _digest({"path": request.path, "body": body}), base_bound=True)
     normalized_body = dict(body) if isinstance(body, dict) else body
     if mode == "fingerprint" and isinstance(normalized_body, dict):
         normalized_body.pop("stream", None)

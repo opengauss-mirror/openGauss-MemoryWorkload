@@ -203,21 +203,30 @@ def test_non_strict_capture_only_publishes_valid_evidence(tmp_path, mode, payloa
                 TraceRuntime.prepare(config)
 
 
-@pytest.mark.parametrize("match_mode", ["compat", "ordered", "strict", "fingerprint"])
-def test_body_matching_replays_in_reverse_order(tmp_path, match_mode):
-    ndjson = match_mode in ("strict", "fingerprint")
-    channel = TraceChannelConfig(protocol="memory-http" if ndjson else "openai-embeddings", match_mode=match_mode,
+@pytest.mark.parametrize("match_mode,kind", [
+    ("compat", "embedding"), ("ordered", "embedding"), ("ordered", "decimal"),
+    ("strict", "ndjson"), ("fingerprint", "ndjson"),
+    ("strict", "multipart"), ("fingerprint", "multipart"), ("ordered", "multipart"),
+])
+def test_body_matching_replays_in_reverse_order(tmp_path, match_mode, kind):
+    channel = TraceChannelConfig(protocol="openai-embeddings" if kind == "embedding" else "memory-http", match_mode=match_mode,
         order_scope="fingerprint", upstream_base_url="http://localhost")
     bundle = str(tmp_path / "bundle")
-    headers = ({"Content-Type": "application/x-ndjson"} if ndjson else
-               {"Content-Type": "application/json", "Content-Encoding": "deflate"})
 
     def check(mode, sizes, **paths):
         runtime = TraceRuntime.prepare(TraceRuntimeConfig(mode=mode, profile_id="test", channels={"model": channel}, **paths))
         with runtime.activate() as bindings:
             for size in sizes:
                 data = json.dumps({"model": f"m{size}", "dimensions": size, "input": ["x"] * size}).encode()
-                payload = b'{"password":"private"}\n' + data + b"\n" if ndjson else zlib.compress(data)
+                if kind == "multipart":
+                    headers = {"Content-Type": f"multipart/form-data; boundary=B{size}"}
+                    payload = b'--B1\r\nContent-Disposition: form-data; name="x"\r\n\r\nvalue\r\n--B1--\r\n'
+                elif kind == "ndjson":
+                    headers = {"Content-Type": "application/x-ndjson"}
+                    payload = b'{"password":"private"}\n' + data + b"\n"
+                else:
+                    headers = {"Content-Type": "application/json", "Content-Encoding": "deflate"}
+                    payload = zlib.compress(b'{"n":0.1234567890123456789%d}' % size if kind == "decimal" else data)
                 request = Request(bindings.endpoints["model"] + "/embeddings", payload, headers)
                 with urlopen(request, timeout=5) as result:
                     assert result.read() == str(size).encode()

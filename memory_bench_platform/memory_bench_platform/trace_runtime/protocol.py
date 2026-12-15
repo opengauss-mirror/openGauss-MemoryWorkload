@@ -55,7 +55,8 @@ class TraceTiming(BaseModel):
 
 
 _EVIDENCE = {"1": ("metadata",), "2": ("digest",), "3": ("digest", "metadata", "reviewed"),
-             "4": ("digest", "metadata", "reviewed", "typed", "precise")}
+             "4": ("digest", "metadata", "reviewed", "typed", "precise"),
+             "5": ("digest", "metadata", "reviewed", "typed", "precise", "parameters")}
 
 class TraceMatching(BaseModel):
     mode: Literal["strict", "fingerprint", "compat", "ordered"]
