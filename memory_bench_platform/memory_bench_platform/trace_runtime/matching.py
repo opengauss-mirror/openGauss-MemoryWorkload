@@ -74,6 +74,23 @@ def body_digest(decoded, body, json_null):
         return hashlib.sha256(b"null" if json_null else decoded).hexdigest()
 
 
+def _legacy_parameter_text(req):
+    # Legacy parsers also stored failed JSON parses as UTF-8 strings. Only
+    # trust wire length for unencoded, unredacted bodies with known framing.
+    headers = {k.lower(): v for k, v in req.headers.items()}
+    length = headers.get("content-length", "").strip()
+    if (req.representation()[2] in ("", "identity") and "transfer-encoding" not in headers
+            and re.fullmatch("[0-9]+", length) and not _redacted(req.body)):
+        size, text_size = int(length), len(req.body.encode())
+        # A quoted value needs two quotes in UTF-8, UTF-16 or UTF-32.
+        quoted_min = min(text_size + 2, 2 * (len(req.body) + 2))
+        if size == text_size and size < quoted_min:
+            return True
+        if size != text_size and size >= quoted_min:
+            return False
+    raise ValueError("trace_request_evidence_missing: re-record this channel")
+
+
 def _body_request(record, ordered):
     """Recover old byte evidence only when the archived representation is unambiguous."""
     req, proof = record.request, record.matching
@@ -100,6 +117,11 @@ def _body_request(record, ordered):
             return req.model_copy(update={"body_sha256": body_digest(b"", None, False)})
         raise ValueError(missing)
     if "json" not in media:
+        if ("json" in req.content_type.lower() and isinstance(req.body, str)
+                and not ("typed" in record.evidence and proof.mode in ("strict", "fingerprint"))):
+            if _legacy_parameter_text(req):
+                raw = base64.b64encode(req.body.encode()).decode()
+                return req.model_copy(update={"body": None, "raw_body_base64": raw})
         return req
     if single_json(media):
         # A /1 JSON string may equally have been an unparseable, unquoted body.
@@ -122,6 +144,26 @@ def _body_request(record, ordered):
     if encoding in ("", "identity") and req.headers.get("content-length", str(len(raw))) != str(len(raw)):
         raise ValueError(missing)
     return req.model_copy(update={"body": None, "raw_body_base64": base64.b64encode(raw).decode()})
+
+
+def _recorded_parser(record, ordered, precise):
+    req = record.request
+    if "json" not in req.content_type.lower():
+        return None
+    media = req.content_type.partition(";")[0].strip().lower()
+    strict = record.matching is not None and record.matching.mode in ("strict", "fingerprint")
+    if "json" in media:
+        if not ordered or single_json(media):
+            return None
+        byte_key = "opaque_body" if strict else "ordered_stream_bytes"
+        return not (precise and byte_key in record.evidence)
+    # Strict evidence ignored JSON in parameters from v4. Ordered replay
+    # follows the recorded body, which may instead be a permissive capture.
+    if "typed" in record.evidence:
+        return ordered and not strict
+    if not ordered and "digest" in record.evidence and isinstance(req.body, str):
+        return not _legacy_parameter_text(req)
+    return True
 
 
 def strict_evidence(record):
@@ -245,29 +287,24 @@ class ReplayMatcher:
             if proof and match_mode == "fingerprint" and proof.fingerprint_key is None:
                 raise ValueError("trace_request_evidence_missing")
             ordered_body = match_mode == "ordered" and order_scope == "fingerprint"
+            body_mode = ordered_body or match_mode in ("strict", "fingerprint")
+            request = record.request
             if proof:
                 key = _stored(record, proof.request_key if match_mode == "strict" else proof.fingerprint_key)
             else:
-                request = record.request
-                if ordered_body or match_mode in ("strict", "fingerprint"):
+                if body_mode:
                     request = _body_request(record, ordered_body)
                 key = matching_key(request, match_mode, record.scope, order_scope)
-            if ordered_body:
+            if body_mode:
                 precise = record.precise_request(recorded_order_scope or order_scope)
-                representation = request.representation()
-                media = representation[0]
-                if not single_json(media) and "json" in request.content_type.lower():
-                    # Reproduce the recorded parser. Strict captures ignored parameters
-                    # from v4 and kept JSON streams opaque from v7, ordered from v8.
-                    strict = record.matching and record.matching.mode in ("strict", "fingerprint")
-                    if "json" in media:
-                        byte_key = "opaque_body" if strict else "ordered_stream_bytes"
-                        parse_json = not (precise and byte_key in record.evidence)
-                    else:
-                        parse_json = not (strict and precise)
-                    if self._json_parsing.setdefault((request.path, representation), parse_json) != parse_json:
-                        kind = "stream" if "json" in media else "parameter"
-                        raise ValueError(f"ambiguous ordered JSON {kind} formats; re-record this channel")
+                parse_json = _recorded_parser(record, ordered_body, precise)
+                if parse_json is not None:
+                    target = (request.path, request.representation())
+                    if self._json_parsing.setdefault(target, parse_json) != parse_json:
+                        kind = "stream" if "json" in target[1][0] else "parameter"
+                        mode = "ordered " if ordered_body else ""
+                        raise ValueError(f"ambiguous {mode}JSON {kind} formats; re-record this channel")
+            if ordered_body:
                 if not record.evidence or precise:
                     precise_orders.append(record.request)
                 elif _has_float(record.request.body):

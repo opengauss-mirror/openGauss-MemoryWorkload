@@ -50,6 +50,17 @@ def test_legacy_body_evidence(mode):
     r.request.body = "hello"
     with pytest.raises(ValueError, match="evidence_missing"):
         ReplayMatcher(records=[r], match_mode=mode, copies=1)
+    r.request.headers = {"content-type": "text/plain; profile=JSON"}
+    with pytest.raises(ValueError, match="evidence_missing"):
+        ReplayMatcher(records=[r], match_mode=mode, copies=1)
+    r.request.headers["content-length"] = "5"
+    quoted = r.model_copy(deep=True)
+    quoted.request.headers["content-length"] = "7"
+    m = ReplayMatcher(records=[r, quoted], match_mode=mode, copies=1)
+    assert m.recorded_json_parsing(r.request) and m.match(quoted.request, r.scope) is quoted
+    text = r.request.model_copy(update={"body": None, "raw_body_base64": base64.b64encode(b"hello").decode()})
+    assert m.match(text, r.scope) is r
+    r.request.headers = {"content-type": "application/json"}
     r.request.headers["content-encoding"], r.request.body = "gzip", None
     with pytest.raises(ValueError, match="re-record"):
         ReplayMatcher(records=[r], match_mode=mode, copies=1)

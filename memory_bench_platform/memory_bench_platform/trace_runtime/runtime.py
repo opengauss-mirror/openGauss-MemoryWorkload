@@ -118,7 +118,7 @@ def _request_body(raw, content_type, *, strict, ordered=False, parse_json=None):
         else:
             value = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        if strict:
+        if strict and "json" in media:
             raise
         return None, False
     return value, value is None
