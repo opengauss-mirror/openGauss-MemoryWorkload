@@ -126,50 +126,19 @@ def _metadata(value, path, parent, replace, *, tool=None):
 
 
 def _request_text(value, replace):
-    if value.startswith(_PROMPTS):
-        if value.startswith(_PROMPTS[0]):
-            marker = "Runtime input (JSON):"
-            if marker not in value:
-                return value
-            start = value.index(marker) + len(marker)
-            while start < len(value) and value[start] in " \t\r\n":
-                start += 1
-        elif '\n{"' in value:
-            start = value.index('\n{"') + 1
-        else:
+    if value.startswith(_PROMPTS[0]):
+        marker = re.search(r"Runtime input \(JSON\):[ \t\r\n]*", value)
+        if not marker:
             return value
-        try:
-            return _rewrite_json(value, start, lambda v, p, parent: _metadata(v, p, parent, replace))
-        except ValueError:
-            return value
-    if value.startswith("== Existing Memories (DO NOT re-extract these — update or extend them) =="):
-        wrapper, newline, rest = value.partition("\n")
-        if not newline:
-            return value
-        # Legacy bodies are unescaped and can impersonate subsequent metadata rows.
-        # Only the first row has a boundary independent of memory content.
-        first, newline, tail = rest.partition("\n")
-        match = _REFERENCE_LINE.fullmatch(first)
-        if match:
-            return wrapper + "\n" + match[1] + _reference(match[2], replace) + newline + tail
-        if first == "== IDENTITY ANCHOR ==":
-            anchor, end, after = tail.partition("\n==\n")
-            lines = anchor.splitlines()
-            if end and len(lines) == 3 and all(_IDENTITY_LINE.fullmatch(line) for line in lines):
-                anchor = _IDENTITY_LINE.sub(lambda m: m[1] + _TOKEN.sub(replace, m[2]) + m[3], anchor)
-                return wrapper + "\n" + first + newline + anchor + end + after
-    return value
-
-
-def _legacy_content(body):
-    messages = body.get("messages") if isinstance(body, dict) else None
-    if isinstance(messages, list) and len(messages) == 1 and isinstance(messages[0], dict):
-        message = messages[0]
-        text = message.get("content")
-        if (message.get("role") == "user" and "id" not in message and isinstance(text, str)
-                and text.startswith("== Existing Memories (DO NOT re-extract these — update or extend them) ==\n")):
-            return text
-    return None
+        start = marker.end()
+    elif value.startswith(_PROMPTS[1:]) and '\n{"' in value:
+        start = value.index('\n{"') + 1
+    else:
+        return value
+    try:
+        return _rewrite_json(value, start, lambda v, p, parent: _metadata(v, p, parent, replace))
+    except ValueError:
+        return value
 
 
 def _reviewed_text(text, positions, replace):
@@ -187,28 +156,21 @@ def _reviewed_text(text, positions, replace):
     return "\n".join(lines)
 
 
-def _rewrite(value, replace, lines=()):
-    if not isinstance(value, dict):
+def _rewrite(value, replace, layout=None):
+    if not isinstance(value, dict) or not isinstance(value.get("messages"), list):
         return value
-    result = dict(value)
-    if isinstance(value.get("content"), str):
-        result["content"] = _request_text(value["content"], replace)
-    if isinstance(value.get("messages"), list):
-        messages = []
-        for message in value["messages"]:
-            if not isinstance(message, dict):
-                messages.append(message)
-                continue
-            changed = dict(message)
-            if "role" in message and isinstance(message.get("id"), str):
-                changed["id"] = _metadata(message["id"], ("messages", _ARRAY, "id"), message, replace)
-            if ("id" not in message and message.get("role") in ("user", "system", "developer")
-                    and isinstance(message.get("content"), str)):
-                changed["content"] = (_reviewed_text(message["content"], lines, replace)
-                                      if lines else _request_text(message["content"], replace))
-            messages.append(changed)
-        result["messages"] = messages
-    return result
+    messages = list(value["messages"])
+    for i, message in enumerate(messages):
+        if not isinstance(message, dict):
+            continue
+        if "role" in message and isinstance(message.get("id"), str):
+            identity = _metadata(message["id"], ("messages", _ARRAY, "id"), message, replace)
+            messages[i] = dict(message, id=identity)
+        elif layout and i == layout[0]:
+            text, lines = message["content"], layout[1]
+            content = _reviewed_text(text, lines, replace) if lines else _request_text(text, replace)
+            messages[i] = dict(message, content=content)
+    return dict(value, messages=messages)
 
 
 def _json(value):
@@ -315,7 +277,7 @@ def _restore_parts(parts, bindings):
     return result
 
 
-def _shape(value, lines=()):
+def _shape(value, layout=None):
     ids = {}
     tokens = []
     def token(m):
@@ -323,11 +285,13 @@ def _shape(value, lines=()):
         tokens.append(raw)
         kind = "message" if raw.startswith("msg_") else "-".join(raw.split("-")[:-1]) if raw.startswith(("mbp-", "memory-bench-")) else "archive" if "_" in raw[:9] else "memory"
         return ids.setdefault(raw, f"<{kind}-{len(ids)}>")
-    return _json(_rewrite(value, token, lines)), tokens
+    return _json(_rewrite(value, token, layout)), tokens
 
 
 def _layout_key(text):
-    # Distinguish placeholders from literal text and preserve the ID category.
+    # Encoded separators in provenance can hide token boundaries. This lookup
+    # only selects a layout, the final comparison still uses the original text.
+    text = _REFERENCE.sub(lambda m: unquote(m[0]) if m[0].startswith("prov:1:") else m[0], text)
     return (tuple(_TOKEN.split(text)), tuple(t[:-24] if t.startswith(("memory-bench-", "mbp-"))
                                             else "message" if t.startswith("msg_") else "timestamp"
                                             for t in _TOKEN.findall(text)))
@@ -341,29 +305,37 @@ class IdentityBindings:
         self.layouts = {}
 
     def register(self, record):
-        body = record.request.body
-        text = _legacy_content(body)
-        lines = record.matching.metadata_lines if record.matching else ()
-        if lines:
-            if (record.protocol != "openai-chat-completions" or not text
-                    or record.matching.key_version != record.protocol + "/1" or record.matching.mode != "strict"
-                    or tuple(sorted(set(lines))) != lines):
-                raise ValueError("invalid_metadata_lines")
-            _reviewed_text(text, lines, lambda m: m[0])
-        if text:
-            # This index only selects a layout. Matching still checks the entire
-            # rewritten request and the per-round bijection before consuming it.
-            key = _layout_key(text)
-            if self.layouts.setdefault(key, lines) != lines:
-                raise ValueError("conflicting_metadata_lines")
+        body, proof = record.request.body, record.matching
+        lines = proof.metadata_lines if proof else ()
+        index = proof.metadata_message if proof and proof.metadata_message is not None else (0 if lines else None)
+        layout = None
+        if index is not None:
+            messages = body.get("messages") if isinstance(body, dict) else None
+            if (record.protocol != "openai-chat-completions" or proof.mode != "strict"
+                    or proof.key_version != record.protocol + "/1" or not isinstance(messages, list)
+                    or not 0 <= index < len(messages)):
+                raise ValueError("invalid_metadata_message")
+            msg = messages[index]
+            if (not isinstance(msg, dict) or msg.get("role") != "user" or "id" in msg
+                    or not isinstance(msg.get("content"), str)):
+                raise ValueError("invalid_metadata_message")
+            if lines:
+                if (len(messages) != 1 or tuple(sorted(set(lines))) != lines
+                        or not msg["content"].startswith("== Existing Memories (DO NOT re-extract these — update or extend them) ==\n")):
+                    raise ValueError("invalid_metadata_lines")
+                _reviewed_text(msg["content"], lines, lambda m: m[0])
+            layout = (index, lines)
+        elif record.protocol != "openai-chat-completions":
+            return
+        key = _layout_key(_json(body))
+        if self.layouts.setdefault(key, layout) != layout:
+            raise ValueError("conflicting_metadata_lines")
 
     def layout(self, body):
-        text = _legacy_content(body) if self.layouts else None
-        return self.layouts.get(_layout_key(text), ()) if text else ()
+        return self.layouts.get(_layout_key(_json(body))) if self.layouts else None
 
     def shape(self, body):
-        lines = self.layout(body)
-        return _shape(body, lines) if lines else _shape(body)
+        return _shape(body, self.layout(body))
 
     def propose(self, expected, actual):
         return self.propose_prepared(expected, actual, self.shape(expected), self.shape(actual))
@@ -371,9 +343,7 @@ class IdentityBindings:
     def propose_prepared(self, expected, actual, prepared_expected, prepared_actual):
         expected_shape, old = prepared_expected
         actual_shape, new = prepared_actual
-        if expected_shape != actual_shape:
-            return None
-        if len(old) != len(new):
+        if expected_shape != actual_shape or len(old) != len(new):
             return None
         forward, reverse = {}, {}
         for current, recorded in zip(new, old):

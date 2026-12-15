@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -482,22 +483,20 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     def __init__(self, *args: Any, concurrency: int, **kwargs: Any):
         self._slots = BoundedSemaphore(concurrency)
         self._stopping = Event()
+        self._deadline = float("inf")
         self._drain = Condition()
         self._active_requests = 0
-        self._cancelled_requests = 0
+        self._timed_out = False
         super().__init__(*args, **kwargs)
 
     def process_request(self, request: Any, client_address: Any) -> None:
-        while not self._stopping.is_set():
+        while time.monotonic() < self._deadline:
             if self._slots.acquire(timeout=0.05):
-                break
+                if time.monotonic() < self._deadline:
+                    break
+                self._slots.release()
         else:
-            self._cancelled_requests += 1
-            self.shutdown_request(request)
-            return
-        if self._stopping.is_set():
-            self._cancelled_requests += 1
-            self._slots.release()
+            self._timed_out = True
             self.shutdown_request(request)
             return
         with self._drain:
@@ -511,7 +510,8 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self._slots.release()
             raise
 
-    def shutdown(self):
+    def shutdown(self, deadline=0):
+        self._deadline = deadline
         self._stopping.set()
         super().shutdown()
 
@@ -520,6 +520,8 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             with self._drain:
+                if self._stopping.is_set() and time.monotonic() >= self._deadline:
+                    self._timed_out = True
                 self._active_requests -= 1
                 self._drain.notify_all()
             self._slots.release()
@@ -532,7 +534,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 if remaining <= 0:
                     return False
                 self._drain.wait(remaining)
-        return self._cancelled_requests == 0
+        return not self._timed_out
 
 
 class _Activation(AbstractContextManager[TraceBindings]):
@@ -672,7 +674,7 @@ class TraceRuntime:
             server = server_class(
                 (self.config.bind_host, 0), handler, concurrency=config.concurrency
             )
-            thread = Thread(target=server.serve_forever, name=f"trace-{name}", daemon=True)
+            thread = Thread(target=server.serve_forever, args=(0.05,), name=f"trace-{name}", daemon=True)
             thread.start()
             self._servers[name] = server
             self._threads[name] = thread
@@ -709,7 +711,7 @@ class TraceRuntime:
             if expected_bundle and payload.get("bundle_id") != expected_bundle:
                 raise ValueError(f"external trace bundle identity mismatch for {name}")
             with urlopen(_control_url(endpoint, "/counters"), timeout=self.config.startup_timeout_seconds) as response:
-                initial = TraceCounterSnapshot.model_validate_json(response.read(), strict=True)
+                initial = _external_counters(response.read())
             if self._bundle and initial.loaded != len(self._bundle.records[name]) * self.config.copies:
                 raise ValueError(f"external trace record count mismatch for {name}")
             if (any(getattr(initial, field) for field in ("matched", "mismatched", "errors", "active", "queued"))
@@ -1079,8 +1081,9 @@ class TraceRuntime:
             self._endpoints.clear()
             return
         deadline = time.monotonic() + self.config.drain_timeout_seconds
-        for server in self._servers.values():
-            server.shutdown()
+        # shutdown() waits for the accept loop, which may be waiting for a slot.
+        with ThreadPoolExecutor(max_workers=len(self._servers) or 1) as pool:
+            list(pool.map(lambda server: server.shutdown(deadline), self._servers.values()))
         drained = True
         for server in self._servers.values():
             if not server.wait_for_drain(max(0, deadline - time.monotonic())):
@@ -1088,7 +1091,7 @@ class TraceRuntime:
         for server in self._servers.values():
             server.server_close()
         for thread in self._threads.values():
-            thread.join(timeout=self.config.drain_timeout_seconds)
+            thread.join(timeout=max(0, deadline - time.monotonic()))
         lingering = [thread.name for thread in self._threads.values() if thread.is_alive()]
         self._servers.clear()
         self._threads.clear()
@@ -1136,9 +1139,7 @@ class TraceRuntime:
                     _control_url(endpoint, "/counters"),
                     timeout=config.request_timeout_seconds,
                 ) as response:
-                    snapshots[name] = TraceCounterSnapshot.model_validate_json(
-                        response.read(), strict=True
-                    )
+                    snapshots[name] = _external_counters(response.read())
         else:
             snapshots = {
                 name: matcher.snapshot() for name, matcher in self._matchers.items()
@@ -1200,6 +1201,14 @@ class TraceRuntime:
             "records_sha256": self._bundle.manifest.channels[channel_name].sha256 if self._bundle else None,
             "bundle_id": self._bundle.manifest.bundle_id if self._bundle else None,
         }
+
+
+def _external_counters(raw):
+    snapshot = TraceCounterSnapshot.model_validate_json(raw, strict=True)
+    required = {"loaded", "matched", "mismatched", "remaining", "errors", "active", "queued"}
+    if not required <= snapshot.model_fields_set:
+        raise ValueError("external trace counters incomplete")
+    return snapshot
 
 
 def _control_url(endpoint: str, path: str) -> str:

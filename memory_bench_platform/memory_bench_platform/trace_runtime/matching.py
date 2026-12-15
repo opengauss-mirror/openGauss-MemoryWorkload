@@ -133,12 +133,11 @@ class ReplayMatcher:
         self._identity_shapes = {}
         self._identity_index = defaultdict(set)
         loaded = 0
-        if identity_policy == "ogmemory-ids/2":
-            records = list(records)
-            for record in records:
-                self._identities.register(record)
         for record in records:
-            if record.matching and record.matching.metadata_lines and identity_policy != "ogmemory-ids/2":
+            if self._identities is not None:
+                self._identities.register(record)
+            if record.matching and (record.matching.metadata_lines and identity_policy != "ogmemory-ids/2"
+                                    or record.matching.metadata_message is not None and not identity_policy):
                 raise ValueError("metadata_lines_require_reviewed_policy")
             if match_mode == "ordered" and order_scope in ("session", "user") and _redacted(
                     getattr(record.scope, order_scope + "_id")):

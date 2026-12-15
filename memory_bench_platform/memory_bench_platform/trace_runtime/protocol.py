@@ -62,6 +62,8 @@ class TraceMatching(BaseModel):
     fingerprint_key: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
     identity_key: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
     redact_json_pointers: tuple[str, ...] = ()
+    # Trusted recording annotation, never derived from an incoming prompt.
+    metadata_message: StrictInt | None = None
     metadata_lines: tuple[StrictInt, ...] = ()
 
 

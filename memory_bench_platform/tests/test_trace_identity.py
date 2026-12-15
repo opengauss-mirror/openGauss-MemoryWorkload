@@ -1,19 +1,16 @@
 import json
 import pytest
 from test_trace_matching import _embedding_record
-from memory_bench_platform.trace_runtime.protocol import ProviderRequest, ProviderResponse, TraceScope
+from memory_bench_platform.trace_runtime.protocol import ProviderRequest, ProviderResponse, TraceMatching, TraceScope
 from memory_bench_platform.trace_runtime.matching import ReplayMatcher
 
 
 def record():
     body = {"model": "deepseek-flash", "temperature": .7, "messages": [{
         "role": "user", "content": "Select the memory types needed.\nRuntime input (JSON):\n" + json.dumps({"current_user": "mbp-user-"+"a"*24,
-            "messages": [{"role": "user", "content": "fact 42", "id": "msg_"+"a"*12}]})},
-        {"role": "system", "content":
-            "== Existing Memories (DO NOT re-extract these — update or extend them) ==\n"
-            "Identity catalog: category=entity directory=ctx://memory-bench-" + "c" * 24 +
-            "/users/mbp-user-" + "a" * 24 + "/memories/entities\n==\n"}]}
+            "messages": [{"role": "user", "content": "fact 42", "id": "msg_"+"a"*12}]})}]}
     return _embedding_record(1).model_copy(update={
+        "matching": TraceMatching(mode="strict", key_version="openai-chat-completions/1", key="test", metadata_message=0),
         "channel": "llm", "protocol": "openai-chat-completions",
         "request": ProviderRequest(method="POST", path="/v1/chat/completions", body=body),
         "response": ProviderResponse(status=200, body={"id": "msg_"+"a"*12})})
@@ -60,9 +57,9 @@ def test_identity_normalization_work_is_linear_in_distinct_requests(monkeypatch,
     from memory_bench_platform.trace_runtime import identity
     calls = []
     original = identity._shape
-    def shape(body):
+    def shape(body, layout=None):
         calls.append(True)
-        return original(body)
+        return original(body, layout)
     monkeypatch.setattr(identity, "_shape", shape)
     records = []
     for index in range(count):
@@ -108,13 +105,15 @@ def test_encoded_provenance_matches_and_restores_all_ids(kind):
     before = prov(archive, "msg_" + "a" * 12 + ",msg_" + "b" * 12) if kind == "archive" else prov(old_uri, "field:detail")
     after = prov(current, "msg_" + "c" * 12 + ",msg_" + "d" * 12) if kind == "archive" else prov(new_uri, "field:detail")
     def request(user, archive_id, ids, ref):
-        return {"content": "Decide identity only for these topic memories\n" + json.dumps({
+        return {"messages": [{"role": "user", "content": "Decide identity only for these topic memories\n" + json.dumps({
             "current_user": user, "archive_id": archive_id,
             "messages": [{"role": "user", "id": i, "content": "same fact"} for i in ids],
-            "draft": {"provenance_ids": [ref]}})}
+            "draft": {"provenance_ids": [ref]}})}]}
     identities = IdentityBindings()
-    proposal = identities.propose(request(old_user, archive, ["msg_" + "a"*12, "msg_" + "b"*12], before),
-                                  request(new_user, current, ["msg_" + "c"*12, "msg_" + "d"*12], after))
+    r = record()
+    r.request.body = request(old_user, archive, ["msg_" + "a"*12, "msg_" + "b"*12], before)
+    identities.register(r)
+    proposal = identities.propose(r.request.body, request(new_user, current, ["msg_" + "c"*12, "msg_" + "d"*12], after))
     assert proposal is not None
     identities.commit(proposal)
     response = ProviderResponse(status=200, body={"choices": [{"message": {"tool_calls": [{
@@ -143,12 +142,18 @@ def test_business_or_protocol_changes_cannot_match(what):
     assert m.match(changed(r,"fact 42"),TraceScope()) is not None
 
 
-def test_id_like_business_text_is_not_metadata():
-    r=record()
-    r.request.body["messages"][0]["content"]="My password hint is msg_aaaaaaaaaaaa"
-    req=r.request.model_copy(deep=True)
-    req.body["messages"][0]["content"]="My password hint is msg_bbbbbbbbbbbb"
-    assert matcher(r).match(req,TraceScope()) is None
+@pytest.mark.parametrize("role", ["user", "system", "developer"])
+@pytest.mark.parametrize("template", [False, True])
+def test_id_like_business_text_is_not_metadata(role, template):
+    r = record()
+    r.matching = None
+    msg = r.request.body["messages"][0]
+    msg["role"] = role
+    if not template:
+        msg["content"] = "My password hint is msg_aaaaaaaaaaaa"
+    m = matcher(r)
+    assert m.match(changed(r, "fact 42"), TraceScope()) is None
+    assert m.match(r.request, TraceScope()) is not None
 
 
 def test_copies_do_not_allow_two_actual_ids_for_one_recorded_id():

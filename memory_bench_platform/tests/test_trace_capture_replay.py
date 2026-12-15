@@ -5,7 +5,7 @@ import gzip
 import http.client
 import json
 import socket
-import time
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
@@ -294,6 +294,10 @@ def test_external_runtime_verifies_managed_server_identity_and_counters(tmp_path
         )
     )
     try:
+        snapshot = type(managed._channel_snapshot("embedding"))
+        with patch.object(snapshot, "model_dump_json", return_value='{"loaded":1,"remaining":1}'):
+            with pytest.raises(ValueError, match="external trace counters incomplete"):
+                external.start()
         external.start()
         status, _body = _post(
             external.bindings().endpoints["embedding"] + "/embeddings",
@@ -301,6 +305,9 @@ def test_external_runtime_verifies_managed_server_identity_and_counters(tmp_path
             request_id="external-replay",
         )
         external.stop()
+        with patch.object(snapshot, "model_dump_json", return_value='{"loaded":1,"matched":1}'):
+            with pytest.raises(ValueError, match="external trace counters incomplete"):
+                external.verify_and_collect()
         summary = external.verify_and_collect()
     finally:
         managed.stop()
@@ -662,7 +669,7 @@ def test_trace_runtime_stop_waits_for_active_capture_request(tmp_path: Path):
             drain_timeout_seconds=5,
             channels={
                 "embedding": TraceChannelConfig(
-                    protocol="openai-embeddings",
+                    protocol="openai-embeddings", concurrency=1,
                     upstream_base_url=f"http://127.0.0.1:{provider.server_address[1]}",
                     match_mode="strict",
                     order_scope="fingerprint",
@@ -680,12 +687,23 @@ def test_trace_runtime_stop_waits_for_active_capture_request(tmp_path: Path):
     request_thread.start()
     assert entered.wait(timeout=5)
 
+    server = runtime._servers["embedding"]
+    waiting, acquire = Event(), server._slots.acquire
+    def wait_for_slot(**kwargs):
+        waiting.set()
+        return acquire(**kwargs)
+    server._slots.acquire = wait_for_slot
+    second = Thread(target=_post, args=(endpoint, {"model": "embed", "input": ["two"]}),
+                    kwargs={"request_id": "capture-two"})
+    second.start()
+    assert waiting.wait(2)
     stop_thread = Thread(target=runtime.stop)
     stop_thread.start()
-    time.sleep(0.1)
+    assert server._stopping.wait(2)
     assert stop_thread.is_alive()
     release.set()
     request_thread.join(timeout=5)
+    second.join(timeout=5)
     stop_thread.join(timeout=5)
     provider.shutdown()
     provider.server_close()
@@ -693,4 +711,5 @@ def test_trace_runtime_stop_waits_for_active_capture_request(tmp_path: Path):
 
     assert not request_thread.is_alive()
     assert not stop_thread.is_alive()
-    assert runtime.verify_and_collect().valid is True
+    summary = runtime.verify_and_collect()
+    assert summary.valid and summary.channels["embedding"].loaded == 2
