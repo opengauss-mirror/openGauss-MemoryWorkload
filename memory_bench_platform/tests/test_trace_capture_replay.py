@@ -5,6 +5,7 @@ import gzip
 import http.client
 import json
 import socket
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -142,38 +143,55 @@ def test_lossy_capture_still_requires_the_original_business_input(tmp_path, prot
     assert snapshot.errors == sum(code == 400 for _, code, _ in invalid)
 
 
+@pytest.mark.parametrize("scope", ["session", "user"])
+def test_redacted_order_scope_never_reaches_upstream(tmp_path, scope):
+    field = scope + "_id"
+    channel = TraceChannelConfig(protocol="memory-http", match_mode="ordered", order_scope=scope,
+        upstream_base_url="http://localhost", redact_json_pointers=["/metadata/" + field])
+    capture = TraceRuntime.prepare(TraceRuntimeConfig(mode="capture", profile_id="test",
+        output_path=str(tmp_path / "bundle"), channels={"memory": channel}))
+    with capture.activate() as bindings, patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
+        body = json.dumps({"metadata": {field: "private"}}).encode()
+        with pytest.raises(HTTPError) as error:
+            urlopen(Request(bindings.endpoints["memory"] + "/save", body, {"Content-Type": "application/json"}), timeout=5)
+        assert error.value.code == 400 and b"trace_order_scope_redacted" in error.value.read()
+        upstream.assert_not_called()
+    assert capture.verify_and_collect().channels["memory"].errors == 1
+
+
 @pytest.mark.parametrize("mode", ["ordered", "compat"])
-@pytest.mark.parametrize("payload", [b"", b'{"input":[],"input":["x"]}', b"null"])
-def test_non_strict_capture_only_publishes_valid_evidence(tmp_path, mode, payload):
-    channel = TraceChannelConfig(
-        protocol="memory-http", match_mode=mode, order_scope="session",
-        upstream_base_url="http://localhost",
-    )
+@pytest.mark.parametrize("payload,encoding", [
+    (b"", None), (b'{"input":[],"input":["x"]}', None), (b"null", None), (zlib.compress(b"null"), "deflate"),
+])
+def test_non_strict_capture_only_publishes_valid_evidence(tmp_path, mode, payload, encoding):
+    channel = TraceChannelConfig(protocol="memory-http", match_mode=mode,
+        order_scope="session", upstream_base_url="http://localhost")
     bundle = str(tmp_path / "bundle")
     capture = TraceRuntime.prepare(TraceRuntimeConfig(
         mode="capture", profile_id="test", output_path=bundle, channels={"memory": channel},
     ))
     headers = {"Content-Type": "application/json", "X-Trace-Session-Id": "session-1"}
-    with capture.activate() as bindings, patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
+    if encoding:
+        headers["Content-Encoding"] = encoding
+
+    def check(runtime):
+        with runtime.activate() as bindings:
+            with urlopen(Request(bindings.endpoints["memory"] + "/save", payload, headers), timeout=5) as result:
+                assert result.read() == b"ok"
+        assert runtime.verify_and_collect().valid
+
+    with patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
         response = upstream.return_value.__enter__.return_value
         response.status, response.headers, response.read.return_value = 200, {}, b"ok"
-        with urlopen(Request(bindings.endpoints["memory"] + "/save", payload, headers), timeout=5) as result:
-            assert result.read() == b"ok"
-        assert upstream.call_args.args[0].data == payload
-    assert capture.verify_and_collect().valid
-
+        check(capture)
+        sent = upstream.call_args.args[0]
+        assert sent.data == payload and sent.get_header("Content-encoding") == encoding
     config = TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test", bundle_path=bundle, channels={})
-    replay = TraceRuntime.prepare(config)
-    with replay.activate() as bindings:
-        with urlopen(Request(bindings.endpoints["memory"] + "/save", payload, headers), timeout=5) as result:
-            assert result.read() == b"ok"
-    assert replay.verify_and_collect().valid
+    check(TraceRuntime.prepare(config))
     for target in ("strict", "fingerprint"):
         config.channels = {"memory": channel.model_copy(update={"match_mode": target})}
         if payload == b"null":
-            with TraceRuntime.prepare(config).activate() as bindings:
-                with urlopen(Request(bindings.endpoints["memory"] + "/save", payload, headers), timeout=5) as result:
-                    assert result.read() == b"ok"
+            check(TraceRuntime.prepare(config))
         else:
             with pytest.raises(ValueError, match="trace_request_evidence_missing"):
                 TraceRuntime.prepare(config)

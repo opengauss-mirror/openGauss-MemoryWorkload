@@ -105,9 +105,14 @@ def _strict_body(raw, content_type):
 
 
 def _parse_request(raw, headers, config):
-    decoded, _ = _decode_response_body(raw, headers.get("content-encoding"), config.max_body_bytes, request=True)
+    strict = config.match_mode in ("strict", "fingerprint")
+    encoding = headers.get("content-encoding", "").strip().lower()
+    if not strict and encoding not in ("", "identity", "gzip"):
+        # Pass opaque bytes upstream, but never archive them or use them as strict evidence.
+        return None, None, False
+    decoded, _ = _decode_response_body(raw, encoding, config.max_body_bytes, request=True)
     content_type = headers.get("content-type")
-    if config.match_mode in ("strict", "fingerprint"):
+    if strict:
         body, json_null = _strict_body(decoded, content_type)
     else:
         body, json_null = _parse_body(decoded, content_type), False
@@ -115,6 +120,8 @@ def _parse_request(raw, headers, config):
 
 
 def _matching_request(recorded, path, decoded, headers, body, json_null, strict) -> ProviderRequest | None:
+    if decoded is None:
+        return None
     if not strict:
         # Permissive capture may still supply evidence for later strict replay.
         # Never derive it from the permissive parser's lossy result.
@@ -822,6 +829,18 @@ class TraceRuntime:
         try:
             try:
                 decoded, request_body, json_null = _parse_request(raw_body, headers, config)
+                provider_request = ProviderRequest(
+                    method="POST", path=redact_json(handler.path), headers=redact_headers(headers),
+                    body=redact_json(request_body, config.redact_json_pointers),
+                )
+                scope = _scope_from_headers(provider_request.headers, request_id, provider_request.body)
+                if config.match_mode == "ordered" and config.order_scope in ("user", "session"):
+                    field = config.order_scope + "_id"
+                    original = _scope_from_headers(headers, request_id, request_body)
+                    value = getattr(scope, field)
+                    if value != getattr(original, field) or "[REDACTED]" in (value or ""):
+                        error = True
+                        return handler._send_error(400, "trace_order_scope_redacted")
             except (ValueError, RecursionError, InvalidOperation, OverflowError) as exc:
                 error = True
                 return handler._send_error(413 if isinstance(exc, OverflowError) else 400, "trace_invalid_request_body")
@@ -905,18 +924,6 @@ class TraceRuntime:
                 recorded_response_headers.pop("content-encoding", None)
                 recorded_response_headers.pop("content-length", None)
             duration_ms = (time.monotonic() - started) * 1000
-            provider_request = ProviderRequest(
-                method="POST",
-                path=redact_json(handler.path),
-                headers=redact_headers(headers),
-                body=redact_json(request_body, config.redact_json_pointers),
-                raw_body_base64=None,
-            )
-            scope = _scope_from_headers(headers, request_id, provider_request.body)
-            if config.match_mode == "ordered" and config.order_scope in ("user", "session"):
-                field = config.order_scope + "_id"
-                if getattr(scope, field) != getattr(_scope_from_headers(headers, request_id, request_body), field):
-                    raise ValueError("trace_order_scope_redacted")
             mode = config.match_mode
             strict = mode in ("strict", "fingerprint")
             matching_request = _matching_request(
