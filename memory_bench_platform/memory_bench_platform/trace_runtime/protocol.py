@@ -51,8 +51,12 @@ class ProviderRequest(BaseModel):
     raw_body_base64: str | None = None
     body_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
+    @property
+    def content_type(self):
+        return next((v for k, v in self.headers.items() if k.lower() == "content-type"), "")
+
     def representation(self):
-        content_type = next((v for k, v in self.headers.items() if k.lower() == "content-type"), "")
+        content_type = self.content_type
         media, _, suffix = content_type.partition(";")
         media = media.strip().lower()
         return media, _media_parameters(content_type, media, suffix), content_encoding(self.headers)

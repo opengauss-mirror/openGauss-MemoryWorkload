@@ -209,6 +209,7 @@ def test_non_strict_capture_only_publishes_valid_evidence(tmp_path, mode, payloa
     ("compat", "embedding"), ("ordered", "embedding"), ("ordered", "decimal"), ("ordered", "string"),
     ("strict", "ndjson"), ("fingerprint", "ndjson"), ("ordered", "ndjson"), ("ordered", "null"),
     ("ordered", "invalid-null"), ("strict", "jsonl"), ("fingerprint", "jsonl"), ("ordered", "jsonl"),
+    ("strict", "parameter"), ("fingerprint", "parameter"), ("ordered", "parameter"),
     ("strict", "gzip"), ("fingerprint", "gzip"), ("ordered", "gzip"), ("ordered", "media"),
     ("strict", "multipart"), ("fingerprint", "multipart"), ("ordered", "multipart"),
 ])
@@ -231,6 +232,9 @@ def test_body_matching_replays_in_reverse_order(tmp_path, match_mode, kind):
                 elif kind == "media":
                     headers = {"Content-Type": "application/json" if size == 1 else "application/problem+json"}
                     payload = b"{}"
+                elif kind == "parameter":
+                    headers = {"Content-Type": "text/plain; profile=JSON"}
+                    payload = b"{}" if size == 1 else b"plain"
                 elif kind == "multipart":
                     headers = {"Content-Type": f"multipart/form-data; boundary=B{size}"}
                     payload = b'--B1\r\nContent-Disposition: form-data; name="x"\r\n\r\nvalue\r\n--B1--\r\n'
@@ -266,7 +270,7 @@ def test_body_matching_replays_in_reverse_order(tmp_path, match_mode, kind):
             response.read.side_effect = [b'%d\n{"password":"private"}\n' % i for i in (1, 2)]
         check("capture", [1, 2], output_path=bundle)
     assert b"private" not in (tmp_path / "bundle/model/records.jsonl").read_bytes()
-    if kind == "jsonl":
+    if kind in ("jsonl", "parameter"):
         channel.match_mode = "ordered"
     check("replay-zero-delay", [2, 1], bundle_path=bundle)
 

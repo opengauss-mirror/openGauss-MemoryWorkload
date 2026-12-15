@@ -227,7 +227,7 @@ class ReplayMatcher:
         self._queues: dict[str, deque[_QueueEntry]] = defaultdict(deque)
         self._buckets, self._identity_index = {}, defaultdict(dict)
         self._legacy_order_keys = set()
-        self._parsed_streams, byte_streams = set(), set()
+        self._json_parsing = {}
         precise_orders = []
         loaded = 0
         for record in records:
@@ -256,14 +256,18 @@ class ReplayMatcher:
                 precise = record.precise_request(recorded_order_scope or order_scope)
                 representation = request.representation()
                 media = representation[0]
-                if "json" in media and not single_json(media):
-                    # Older ordered and scope-only captures parsed single-line streams.
+                if not single_json(media) and "json" in request.content_type.lower():
+                    # Reproduce the recorded parser. Strict captures ignored parameters
+                    # from v4 and kept JSON streams opaque from v7, ordered from v8.
                     strict = record.matching and record.matching.mode in ("strict", "fingerprint")
-                    byte_key = "opaque_body" if strict else "ordered_stream_bytes"
-                    if precise and byte_key in record.evidence:
-                        byte_streams.add((request.path, representation))
+                    if "json" in media:
+                        byte_key = "opaque_body" if strict else "ordered_stream_bytes"
+                        parse_json = not (precise and byte_key in record.evidence)
                     else:
-                        self._parsed_streams.add((request.path, representation))
+                        parse_json = not (strict and precise)
+                    if self._json_parsing.setdefault((request.path, representation), parse_json) != parse_json:
+                        kind = "stream" if "json" in media else "parameter"
+                        raise ValueError(f"ambiguous ordered JSON {kind} formats; re-record this channel")
                 if not record.evidence or precise:
                     precise_orders.append(record.request)
                 elif _has_float(record.request.body):
@@ -275,16 +279,16 @@ class ReplayMatcher:
                     self._index(key, record)
             self._queues[key].append(_QueueEntry(record=record, remaining=copies))
             loaded += copies
-        if byte_streams & self._parsed_streams:
-            raise ValueError("ambiguous ordered JSON stream formats; re-record this channel")
         # A rounded key shared by both formats cannot safely select either queue.
         if self._legacy_order_keys and any(self._legacy_order_key(req) in self._legacy_order_keys for req in precise_orders):
             raise ValueError("ambiguous ordered fingerprints across trace versions; re-record this channel")
         self._counters = _Counters(loaded=loaded)
         self._lock = Lock()
 
-    def parses_stream(self, request):
-        return bool(self._parsed_streams) and (request.path, request.representation()) in self._parsed_streams
+    def recorded_json_parsing(self, request) -> bool | None:
+        if not self._json_parsing:
+            return None
+        return self._json_parsing.get((request.path, request.representation()))
 
     def _legacy_order_key(self, request):
         rounded = request.model_copy(update={"body": json.loads(_json(request.body))})

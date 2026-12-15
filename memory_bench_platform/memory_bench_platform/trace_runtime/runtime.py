@@ -101,13 +101,16 @@ class _CaptureCounters:
             )
 
 
-def _request_body(raw, content_type, *, strict, ordered=False, parse_stream=False):
-    media = (content_type or "").partition(";")[0].strip().lower()
-    if "json" not in (media if strict else (content_type or "").lower()):
-        return _parse_body(raw, None), False
-    if "json" in media and not single_json(media) and (strict or ordered and not parse_stream):
-        # A JSON stream is byte evidence even when it contains just one value.
-        return None, False
+def _request_body(raw, content_type, *, strict, ordered=False, parse_json=None):
+    content_type = (content_type or "").lower()
+    media = content_type.partition(";")[0].strip()
+    if parse_json is None:
+        parse_json = "json" in (media if strict else content_type)
+        if (strict or ordered) and "json" in media and not single_json(media):
+            parse_json = False
+    if not parse_json:
+        # Keep JSON streams opaque. Non-JSON text keeps its original representation.
+        return (None if "json" in media else _parse_body(raw, None)), False
     try:
         if strict or ordered:
             value = json.loads(raw, parse_float=_precise_float, parse_constant=_precise_float,
@@ -121,7 +124,7 @@ def _request_body(raw, content_type, *, strict, ordered=False, parse_stream=Fals
     return value, value is None
 
 
-def _parse_request(raw, headers, config, *, parse_stream=False):
+def _parse_request(raw, headers, config, *, parse_json=None):
     strict = config.match_mode in ("strict", "fingerprint")
     encoding = content_encoding(headers)
     ordered_body = config.match_mode == "ordered" and config.order_scope == "fingerprint"
@@ -141,7 +144,7 @@ def _parse_request(raw, headers, config, *, parse_stream=False):
     else:
         decoded, _ = _decode_response_body(raw, encoding, config.max_body_bytes, request=True)
     return decoded, *_request_body(decoded, headers.get("content-type"), strict=strict,
-                                   ordered=ordered_body, parse_stream=parse_stream)
+                                   ordered=ordered_body, parse_json=parse_json)
 
 
 def _matching_request(recorded, path, decoded, headers, body, json_null, strict) -> ProviderRequest | None:
@@ -1091,7 +1094,9 @@ class TraceRuntime:
             headers=representation_headers(headers) if strict else redact_headers(headers),
         )
         try:
-            raw_body, body, json_null = _parse_request(raw_body, headers, config, parse_stream=matcher.parses_stream(request))
+            raw_body, body, json_null = _parse_request(
+                raw_body, headers, config, parse_json=matcher.recorded_json_parsing(request)
+            )
             request.body = body if strict else redact_json(body, config.redact_json_pointers)
             if config.match_mode == "compat":
                 validate_compat_body(config.protocol, request.body)
