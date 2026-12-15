@@ -128,8 +128,8 @@ def test_prepare_does_not_install_companion(tmp_path, monkeypatch):
 @pytest.mark.parametrize('phase', ['ingest', 'qa'])
 def test_finalize_closes_manual_runtime(tmp_path, monkeypatch, phase):
     capture_states = []
-    monkeypatch.setattr(a, 'configure', lambda root, info, config, capture:
-                        capture_states.append(capture))
+    monkeypatch.setattr(a, 'configure', lambda root, info, config, capture, *, finished=False:
+                        capture_states.append((capture, finished)))
     a.save(tmp_path / 'phase.json', {
         'owner': str(tmp_path), 'scope_id': 'sample', 'phase': phase, 'pending': None,
     })
@@ -141,7 +141,7 @@ def test_finalize_closes_manual_runtime(tmp_path, monkeypatch, phase):
 
     result = dispatch('finalize', {})
     assert result['status'] == 'ok'
-    assert capture_states == [False]
+    assert capture_states == [(False, True)]
     assert json.loads((tmp_path / 'phase.json').read_text())['phase'] == 'finished'
     with pytest.raises(ValueError, match='Active prepared runtime required'):
         dispatch('set_phase', {'phase': phase})
@@ -189,7 +189,7 @@ def result(cid, name, error=False):
 
 
 @pytest.mark.parametrize('name,error,valid', [
-    ('memos_get', False, False), ('memos_search', False, False),
+    ('memos_search', False, True), ('memos_get', False, True), ('memos_timeline', False, False),
     ('read', True, True), ('read', False, False),
     ('memos_skill_install', False, False),
 ])
@@ -375,7 +375,7 @@ def test_configure_switches_memory_and_tools(tmp_path, monkeypatch, capture):
     assert saved['plugins']['entries'][a.PLUGIN]['config'] == {
         'memory_add': {'enabled': capture}, 'memory_search': {'enabled': not capture},
     }
-    assert saved['tools'] == {'deny': ['*']}
+    assert saved['tools'] == ({'deny': ['*']} if capture else {'allow': ['memos_search', 'memos_get']})
 
 
 def test_real_http_error_runs_cleanup_and_next_qa_preserves_usage(tmp_path,monkeypatch):
@@ -545,7 +545,7 @@ def test_managed_sample_switch_discards_old_state_and_rejects_replay(tmp_path, m
         a.dispatch(request, root, info, config)
 
 
-def test_qa_phase_uses_automatic_recall_without_tools_or_history_export(tmp_path, monkeypatch):
+def test_qa_phase_uses_automatic_recall_search_and_get(tmp_path, monkeypatch):
     monkeypatch.setattr(a, 'db_snapshot', lambda db: {'retry_count': 0})
     monkeypatch.setattr(a, 'configure', lambda root, info, config, capture:
                         a.set_phase_config(config, capture))
@@ -555,5 +555,5 @@ def test_qa_phase_uses_automatic_recall_without_tools_or_history_export(tmp_path
                          'runtime_context': {'run_dir': str(tmp_path)}},
                         tmp_path, {}, config)
     assert result['output']['recall'] is True
-    assert config['tools'] == {'deny': ['*']}
+    assert config['tools'] == {'allow': ['memos_search', 'memos_get']}
     assert not (tmp_path / 'qa-workspace').exists()

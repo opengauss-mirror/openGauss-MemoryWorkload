@@ -74,17 +74,21 @@ python -m memory_bench_platform.cli run \
 报告位于 `runs/<run-id>/reports/`：`summary.json`、`case_results.json`、
 `token_summary.json`、`token_summary.md`。同时核对评分覆盖率和运行失败率，未评分不计答错。
 
-## 输入、原生只读工具及审计
+## 输入、主动搜索、详情查询及审计
 
-历史输入保持整段 session 和 `INGEST_OK` 回复。官方 2.0.8 不支持关闭历史阶段召回，
+历史输入保持整段 session。写入阶段允许助手根据对话简短回复，供原生详情查询使用。
+官方 2.0.8 不支持关闭历史阶段召回，
 因此保留原生召回；这与部分其它系统历史阶段关闭召回的条件不同，报告须注明。
 写入由官方 `agent_end` 捕获。QA 原生 `memory_add.enabled=false`，阶段切换重启
 专用 Gateway 使配置生效；核验每题结束后记忆数量和写入水位不变。
 
 QA 配置开启 `memory_search`、关闭 `memory_add`。插件在
-`onTurnStart` 自动召回并注入上下文。OpenClaw 禁用 Agent 工具调用，
-Agent 根据插件注入的上下文直接答题。Workload 校验每题的会话身份和工具回执，
-任何成功执行的 Agent 工具调用都会被标记为违规，答案保留作诊断评分。
+`onTurnStart` 自动召回并注入上下文。Agent 可按需调用 `memos_search` 和 `memos_get`。
+在官方 2.0.8 中，`memos_get(kind="trace")` 的模型可见文本优先返回助手回复。
+历史用户文本仍位于结构化详情中，助手回复可能只覆盖部分原文。
+Workload 使用运行配置中的整题超时，
+并在逐题回执中保留实际工具调用记录。成功执行白名单之外的工具会被标记为违规，
+答案保留作诊断评分。
 升级时使用新部署，并从旧配置移除 `plugin_runtime.options` 中的旧 QA 选项。
 
 原生回执失败或超时仍属于运行失败；迟到召回不视为有效注入。任一必要控制台回执
