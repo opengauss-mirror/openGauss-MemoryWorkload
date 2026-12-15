@@ -203,6 +203,29 @@ def test_non_strict_capture_only_publishes_valid_evidence(tmp_path, mode, payloa
                 TraceRuntime.prepare(config)
 
 
+def test_compat_deflate_replays_embeddings_in_reverse_order(tmp_path):
+    channel = TraceChannelConfig(protocol="openai-embeddings", match_mode="compat",
+        order_scope="fingerprint", upstream_base_url="http://localhost")
+    bundle = str(tmp_path / "bundle")
+    headers = {"Content-Type": "application/json", "Content-Encoding": "deflate"}
+
+    def check(mode, sizes, **paths):
+        runtime = TraceRuntime.prepare(TraceRuntimeConfig(mode=mode, profile_id="test", channels={"model": channel}, **paths))
+        with runtime.activate() as bindings:
+            for size in sizes:
+                data = json.dumps({"model": f"m{size}", "dimensions": size, "input": ["x"] * size}).encode()
+                request = Request(bindings.endpoints["model"] + "/embeddings", zlib.compress(data), headers)
+                with urlopen(request, timeout=5) as result:
+                    assert result.read() == str(size).encode()
+        assert runtime.verify_and_collect().valid
+
+    with patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
+        response = upstream.return_value.__enter__.return_value
+        response.status, response.headers, response.read.side_effect = 200, {}, [b"1", b"2"]
+        check("capture", [1, 2], output_path=bundle)
+    check("replay-zero-delay", [2, 1], bundle_path=bundle)
+
+
 def test_stop_preserves_request_between_peek_and_busy_registration():
     runtime = TraceRuntime.prepare(TraceRuntimeConfig(
         mode="mock-fixed", profile_id="test", drain_timeout_seconds=5,

@@ -57,6 +57,15 @@ def strict_evidence(record):
         raise ValueError("trace_request_evidence_missing")
 
 
+def validate_compat_body(protocol, body):
+    if protocol != "openai-embeddings":
+        return
+    if not isinstance(body, dict) or not isinstance(body.get("input"), (list, str)):
+        raise ValueError("trace_compat_input_missing")
+    if body["input"] == "[REDACTED]" or any(_redacted(body.get(k)) for k in ("model", "encoding_format", "dimensions")):
+        raise ValueError("trace_compat_fields_redacted")
+
+
 def matching_key(
     request: ProviderRequest,
     mode: MatchMode,
@@ -141,6 +150,8 @@ class ReplayMatcher:
                 raise ValueError("metadata_lines_require_reviewed_policy")
             if match_mode == "ordered" and order_scope in ("session", "user") and _redacted(getattr(record.scope, order_scope + "_id")):
                 raise ValueError("trace_order_scope_redacted")
+            if match_mode == "compat":
+                validate_compat_body(record.protocol, record.request.body)
             proof = strict_evidence(record) if match_mode in ("strict", "fingerprint") else None
             if proof and match_mode == "fingerprint" and proof.fingerprint_key is None:
                 raise ValueError("trace_request_evidence_missing")

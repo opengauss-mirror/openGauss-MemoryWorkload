@@ -30,7 +30,7 @@ from memory_bench_platform.protocol import (
 )
 
 from .bundle import BundleWriter, LoadedBundle, load_bundle
-from .matching import ReplayMatcher, matching_key, identity_key
+from .matching import ReplayMatcher, matching_key, identity_key, validate_compat_body
 from .json_codec import unique_object, _precise_float
 from .protocol import (
     ProviderRequest,
@@ -107,6 +107,18 @@ def _strict_body(raw, content_type):
 def _parse_request(raw, headers, config):
     strict = config.match_mode in ("strict", "fingerprint")
     encoding = headers.get("content-encoding", "").strip().lower()
+    if config.match_mode == "compat" and encoding == "deflate":
+        decoder = zlib.decompressobj()
+        try:
+            decoded = decoder.decompress(raw, config.max_body_bytes + 1)
+        except zlib.error as exc:
+            raise ValueError("invalid deflate request") from exc
+        if len(decoded) > config.max_body_bytes:
+            raise OverflowError("decompressed request exceeds trace limit")
+        if not decoder.eof or decoder.unused_data:
+            raise ValueError("invalid deflate request")
+        # Only compat understands deflate. Do not publish strict replay evidence.
+        return None, _parse_body(decoded, headers.get("content-type")), False
     if not strict and encoding not in ("", "identity", "gzip"):
         # Pass opaque bytes upstream, but never archive them or use them as strict evidence.
         return None, None, False
@@ -833,6 +845,8 @@ class TraceRuntime:
                     method="POST", path=redact_json(handler.path), headers=redact_headers(headers),
                     body=redact_json(request_body, config.redact_json_pointers),
                 )
+                if config.match_mode == "compat":
+                    validate_compat_body(config.protocol, provider_request.body)
                 scope = _scope_from_headers(provider_request.headers, request_id, provider_request.body)
                 if config.match_mode == "ordered" and config.order_scope in ("user", "session"):
                     field = config.order_scope + "_id"
@@ -1028,6 +1042,8 @@ class TraceRuntime:
         try:
             raw_body, body, json_null = _parse_request(raw_body, headers, config)
             public_body = body if strict else redact_json(body, config.redact_json_pointers)
+            if config.match_mode == "compat":
+                validate_compat_body(config.protocol, public_body)
             scope = _scope_from_headers(headers, request_id, body)
         except (ValueError, RecursionError, InvalidOperation, OverflowError) as exc:
             matcher.record_error()
