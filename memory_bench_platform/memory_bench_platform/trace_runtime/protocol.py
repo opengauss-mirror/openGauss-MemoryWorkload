@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from email.message import Message
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, StrictInt
@@ -16,12 +17,40 @@ class TraceScope(BaseModel):
     request_id: str | None = None
 
 
+def representation_headers(headers: dict[str, str]) -> dict[str, str]:
+    return {k.lower(): v for k, v in headers.items() if k.lower() in ("content-type", "content-encoding")}
+
+
+def content_encoding(headers: dict[str, str]) -> str:
+    return next((v.strip().lower() for k, v in headers.items() if k.lower() == "content-encoding"), "")
+
+
+def _media_parameters(content_type, media, suffix):
+    if not suffix:
+        return ()
+    # Do not let MIME continuation syntax merge distinct HTTP parameters.
+    if "*" in suffix:
+        return suffix
+    message = Message()
+    message["Content-Type"] = content_type
+    params = [(k, v.lower() if k == "charset" else v) for k, v in message.get_params()[1:]]
+    if media.endswith(("/json", "/x-json", "+json")) and sum(k == "charset" for k, _ in params) == 1:
+        params = [pair for pair in params if pair != ("charset", "utf-8")]
+    return tuple(sorted(params, key=lambda pair: pair[0]))
+
+
 class ProviderRequest(BaseModel):
     method: str
     path: str
     headers: dict[str, str] = Field(default_factory=dict)
     body: Any = None
     raw_body_base64: str | None = None
+
+    def representation(self):
+        content_type = next((v for k, v in self.headers.items() if k.lower() == "content-type"), "")
+        media, _, suffix = content_type.partition(";")
+        media = media.strip().lower()
+        return media, _media_parameters(content_type, media, suffix), content_encoding(self.headers)
 
 
 class TraceStreamFrame(BaseModel):
@@ -57,6 +86,11 @@ class TraceTiming(BaseModel):
 _EVIDENCE = {"1": ("metadata",), "2": ("digest",), "3": ("digest", "metadata", "reviewed"),
              "4": ("digest", "metadata", "reviewed", "typed", "precise"),
              "5": ("digest", "metadata", "reviewed", "typed", "precise", "parameters", "precise_ordered")}
+
+KEY_VERSION = "6"
+CURRENT_EVIDENCE = _EVIDENCE["5"] + ("encoding",)
+_EVIDENCE[KEY_VERSION] = CURRENT_EVIDENCE
+
 
 class TraceMatching(BaseModel):
     mode: Literal["strict", "fingerprint", "compat", "ordered"]

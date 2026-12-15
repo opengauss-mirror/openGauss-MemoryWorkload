@@ -135,6 +135,8 @@ def test_lossy_capture_still_requires_the_original_business_input(tmp_path, prot
         compressed = gzip.compress(b" " + payload.replace(b"891", b"8910")) + gzip.compress(b"\n")
         invalid.extend((raw, 400, {"Content-Encoding": "gzip"}) for raw in (payload, compressed[:-1], compressed + b"x"))
         for changed, status, headers in invalid:
+            if status == 409:
+                changed, headers["Content-Encoding"] = gzip.compress(changed), "gzip"
             with pytest.raises(HTTPError, match=f"HTTP Error {status}"):
                 urlopen(Request(url, changed, {"Content-Type": "application/json", **headers}), timeout=5)
         urlopen(Request(url, compressed, {"Content-Type": "application/json", "Content-Encoding": "gzip"}), timeout=5).read()
@@ -206,6 +208,7 @@ def test_non_strict_capture_only_publishes_valid_evidence(tmp_path, mode, payloa
 @pytest.mark.parametrize("match_mode,kind", [
     ("compat", "embedding"), ("ordered", "embedding"), ("ordered", "decimal"),
     ("strict", "ndjson"), ("fingerprint", "ndjson"),
+    ("strict", "gzip"), ("fingerprint", "gzip"), ("ordered", "gzip"), ("ordered", "media"),
     ("strict", "multipart"), ("fingerprint", "multipart"), ("ordered", "multipart"),
 ])
 def test_body_matching_replays_in_reverse_order(tmp_path, match_mode, kind):
@@ -218,7 +221,16 @@ def test_body_matching_replays_in_reverse_order(tmp_path, match_mode, kind):
         with runtime.activate() as bindings:
             for size in sizes:
                 data = json.dumps({"model": f"m{size}", "dimensions": size, "input": ["x"] * size}).encode()
-                if kind == "multipart":
+                if kind == "gzip":
+                    headers = {"Content-Type": "application/json"}
+                    payload = b'{"input":"same"}'
+                    if size == 2:
+                        headers["Content-Encoding"] = "GZip" if mode == "capture" else "gzip"
+                        payload = gzip.compress(payload)
+                elif kind == "media":
+                    headers = {"Content-Type": "application/json" if size == 1 else "application/problem+json"}
+                    payload = b"{}"
+                elif kind == "multipart":
                     headers = {"Content-Type": f"multipart/form-data; boundary=B{size}"}
                     payload = b'--B1\r\nContent-Disposition: form-data; name="x"\r\n\r\nvalue\r\n--B1--\r\n'
                 elif kind == "ndjson":

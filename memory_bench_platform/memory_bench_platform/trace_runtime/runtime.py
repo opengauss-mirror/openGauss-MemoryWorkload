@@ -33,6 +33,7 @@ from .bundle import BundleWriter, LoadedBundle, load_bundle
 from .matching import ReplayMatcher, matching_key, identity_key, validate_compat_body
 from .json_codec import unique_object, _precise_float
 from .protocol import (
+    KEY_VERSION,
     ProviderRequest,
     ProviderResponse,
     TraceMatching,
@@ -40,6 +41,8 @@ from .protocol import (
     TraceScope,
     TraceStreamFrame,
     TraceTiming,
+    content_encoding,
+    representation_headers,
 )
 from .redaction import redact_bytes, redact_headers, redact_json
 
@@ -110,7 +113,7 @@ def _strict_body(raw, content_type):
 
 def _parse_request(raw, headers, config):
     strict = config.match_mode in ("strict", "fingerprint")
-    encoding = headers.get("content-encoding", "").strip().lower()
+    encoding = content_encoding(headers)
     ordered_body = config.match_mode == "ordered" and config.order_scope == "fingerprint"
     if encoding == "deflate" and (config.match_mode == "compat" or ordered_body):
         decoder = zlib.decompressobj()
@@ -150,7 +153,7 @@ def _matching_request(recorded, path, decoded, headers, body, json_null, strict)
     raw = b"null" if json_null else decoded
     return recorded.model_copy(update={
         "path": path,
-        "headers": {"content-type": headers.get("content-type", "")},
+        "headers": representation_headers(headers),
         "body": body,
         "raw_body_base64": base64.b64encode(raw).decode() if body is None and raw else None,
     })
@@ -1013,7 +1016,7 @@ class TraceRuntime:
                 ),
                 matching=TraceMatching(
                     mode=mode,
-                    key_version=f"{config.protocol}/5",
+                    key_version=f"{config.protocol}/{KEY_VERSION}",
                     key=matching_key(matching_request if strict else provider_request, mode, scope, config.order_scope),
                     request_key=matching_key(matching_request, "strict", scope) if matching_request else None,
                     fingerprint_key=matching_key(matching_request, "fingerprint", scope) if matching_request else None,
@@ -1061,7 +1064,7 @@ class TraceRuntime:
         request = ProviderRequest(
             method="POST",
             path=handler.path if strict else redact_json(handler.path),
-            headers={"content-type": headers.get("content-type", "")} if strict else redact_headers(headers),
+            headers=representation_headers(headers) if strict else redact_headers(headers),
             body=public_body,
             raw_body_base64=base64.b64encode(raw_body).decode() if strict and body is None and raw_body else None,
         )

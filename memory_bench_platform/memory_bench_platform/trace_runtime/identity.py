@@ -224,7 +224,7 @@ def _layout_key(request):
     kinds = tuple(t[:-24] if t.startswith(("memory-bench-", "mbp-"))
                   else "message" if t.startswith("msg_") else "timestamp"
                   for t in _TOKEN.findall(text))
-    return request.method.upper(), request.path, tuple(_TOKEN.split(text)), kinds
+    return request.method.upper(), request.path, request.representation(), tuple(_TOKEN.split(text)), kinds
 
 class IdentityBindings:
     """Matcher owns synchronization and commits bindings only on a complete match."""

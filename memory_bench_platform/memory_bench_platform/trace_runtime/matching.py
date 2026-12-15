@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from email.message import Message
 import base64
 import hashlib
 import json
@@ -11,7 +10,7 @@ from typing import Iterable, Literal
 
 from memory_bench_platform.protocol import TraceCounterSnapshot
 
-from .protocol import ProviderRequest, TraceRecord, TraceScope
+from .protocol import CURRENT_EVIDENCE, ProviderRequest, TraceRecord, TraceScope, content_encoding
 from . import identity
 from .json_codec import _json
 from .redaction import redact_json
@@ -24,35 +23,31 @@ def _digest(value: object) -> str:
     canonical = _json(value).encode("utf-8")
     return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
-def _typed(request, digest, *, base_bound=False, parameters=True):
-    content_type = next((v for k, v in request.headers.items() if k.lower() == "content-type"), "")
-    media, _, suffix = content_type.partition(";")
-    media = media.strip().lower()
-    if not base_bound:
-        digest = _digest([media, digest])
-    if not parameters or not suffix:
+
+def _typed(request, digest, *, bound=(), evidence=None):
+    # Apply the same layers, in order, to live keys and partially bound legacy proofs.
+    if evidence is None:
+        evidence = CURRENT_EVIDENCE
+    if bound == evidence:
         return digest
-    # Do not let MIME continuation syntax merge distinct HTTP parameters.
-    if "*" in suffix:
-        return _digest([digest, suffix])
-    message = Message()
-    message["Content-Type"] = content_type
-    params = [(k, v.lower() if k == "charset" else v) for k, v in message.get_params()[1:]]
-    if media.endswith(("/json", "/x-json", "+json")) and sum(k == "charset" for k, _ in params) == 1:
-        params = [pair for pair in params if pair != ("charset", "utf-8")]
-    return _digest([digest, sorted(params, key=lambda pair: pair[0])]) if params else digest
+    media, params, encoding = request.representation()
+    if "typed" in evidence and "typed" not in bound:
+        digest = _digest([media, digest])
+    if params and "parameters" in evidence and "parameters" not in bound:
+        digest = _digest([digest, params])
+    if encoding and "encoding" in evidence and "encoding" not in bound:
+        digest = _digest(["content-encoding", encoding, digest])
+    return digest
+
 
 def _stored(record, digest):
-    # v4 already binds the base media type. Upgrade earlier proofs from archived headers.
-    if "parameters" in record.evidence:
-        return digest
-    return _typed(record.request, digest, base_bound="typed" in record.evidence)
+    return _typed(record.request, digest, bound=record.evidence)
+
 
 def identity_key(request, layout=None, *, shape=None, evidence=None):
     digest = _digest({"method": request.method.upper(), "path": request.path, "shape": shape or identity._shape(request.body, layout)[0]})
-    if evidence is not None and "typed" not in evidence:
-        return digest
-    return _typed(request, digest, parameters=evidence is None or "parameters" in evidence)
+    return _typed(request, digest, evidence=evidence)
+
 
 def reviewed_key(record, bindings=None):
     layout = (bindings or identity.IdentityBindings()).register(record)
@@ -121,9 +116,9 @@ def matching_key(
         if order_scope == "global":
             return "global"
         # Older captures discarded opaque encoded bodies. They cannot identify a queue.
-        if body is None and request.headers.get("content-encoding", "").strip().lower() not in ("", "identity", "gzip"):
+        if body is None and content_encoding(request.headers) not in ("", "identity", "gzip"):
             raise ValueError("trace_order_body_missing")
-        return _typed(request, _digest({"path": request.path, "body": body}), base_bound=True)
+        return _typed(request, _digest({"path": request.path, "body": body}))
     normalized_body = dict(body) if isinstance(body, dict) else body
     if mode == "fingerprint" and isinstance(normalized_body, dict):
         normalized_body.pop("stream", None)
