@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
-import socket
+import selectors
 from threading import BoundedSemaphore, Condition, Event, Lock, Thread
 import time
 from types import TracebackType
@@ -97,13 +97,38 @@ class _CaptureCounters:
             )
 
 
-def _parse_evidence(raw, headers, config, strict=True):
-    raw, _ = _decode_response_body(raw, headers.get("content-encoding"), config.max_body_bytes, request=True)
-    content_type = headers.get("content-type")
-    if strict and "json" in (content_type or "").partition(";")[0].lower():
+def _strict_body(raw, content_type):
+    if "json" in (content_type or "").partition(";")[0].lower():
         value = json.loads(raw, parse_float=_precise_float, parse_constant=_precise_float, object_pairs_hook=unique_object)
-        return raw, value, value is None
-    return raw, _parse_body(raw, None if strict else content_type), False
+        return value, value is None
+    return _parse_body(raw, None), False
+
+
+def _parse_request(raw, headers, config):
+    decoded, _ = _decode_response_body(raw, headers.get("content-encoding"), config.max_body_bytes, request=True)
+    content_type = headers.get("content-type")
+    if config.match_mode in ("strict", "fingerprint"):
+        body, json_null = _strict_body(decoded, content_type)
+    else:
+        body, json_null = _parse_body(decoded, content_type), False
+    return decoded, body, json_null
+
+
+def _matching_request(recorded, path, decoded, headers, body, json_null, strict) -> ProviderRequest | None:
+    if not strict:
+        # Permissive capture may still supply evidence for later strict replay.
+        # Never derive it from the permissive parser's lossy result.
+        try:
+            body, json_null = _strict_body(decoded, headers.get("content-type"))
+        except (ValueError, RecursionError, InvalidOperation, OverflowError):
+            return None
+    raw = b"null" if json_null else decoded
+    return recorded.model_copy(update={
+        "path": path,
+        "body": body,
+        "raw_body_base64": base64.b64encode(raw).decode() if body is None and raw else None,
+    })
+
 
 def _parse_body(raw: bytes, content_type: str | None) -> Any:
     if not raw:
@@ -482,7 +507,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self._stopping, self._deadline = Event(), float("inf")
         self._drain = Condition()
         self._active_requests = 0
-        self._busy, self._idle, self._queued, self._timed_out = set(), set(), Event(), False
+        self._busy, self._queued, self._timed_out = set(), Event(), False
         super().__init__(*args, **kwargs)
 
     def process_request(self, request: Any, client_address: Any) -> None:
@@ -507,17 +532,25 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             raise
 
     def begin_request(self, conn, reader):
-        with self._drain:
-            stopping, timeout = self._stopping.is_set(), conn.gettimeout()
-            if stopping:
-                conn.setblocking(False)  # Only drain requests already queued.
-            self._idle.add(conn)
-        if not reader.peek(1):
-            return False
-        if stopping:
+        # Only the reader decides whether a connection is idle. Never shut down
+        # its read side while the first bytes may already be in the Python buffer.
+        timeout = conn.gettimeout()
+        conn.setblocking(False)
+        try:
+            if not reader.peek(1):
+                deadline = time.monotonic() + timeout
+                with selectors.DefaultSelector() as selector:
+                    selector.register(conn, selectors.EVENT_READ)
+                    while not self._stopping.is_set():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or selector.select(min(remaining, 0.05)):
+                            break
+                # Include bytes queued before shutdown, without waiting for new ones.
+                if not reader.peek(1):
+                    return False
+        finally:
             conn.settimeout(timeout)
         with self._drain:
-            self._idle.discard(conn)
             self._busy.add(conn)
         return True
 
@@ -535,11 +568,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def shutdown(self, deadline=0):
         self._deadline = deadline
-        with self._drain:
-            self._stopping.set()
-            for conn in self._idle:
-                with suppress(OSError):
-                    conn.shutdown(socket.SHUT_RD)
+        self._stopping.set()
         super().shutdown()
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
@@ -548,7 +577,6 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         finally:
             with self._drain:
                 self._timed_out |= time.monotonic() >= self._deadline
-                self._idle.discard(request)
                 self._active_requests -= 1
                 self._drain.notify_all()
             self._slots.release()
@@ -793,7 +821,7 @@ class TraceRuntime:
         error = False
         try:
             try:
-                decoded, evidence, json_null = _parse_evidence(raw_body, headers, config)
+                decoded, request_body, json_null = _parse_request(raw_body, headers, config)
             except (ValueError, RecursionError, InvalidOperation, OverflowError) as exc:
                 error = True
                 return handler._send_error(413 if isinstance(exc, OverflowError) else 400, "trace_invalid_request_body")
@@ -877,7 +905,6 @@ class TraceRuntime:
                 recorded_response_headers.pop("content-encoding", None)
                 recorded_response_headers.pop("content-length", None)
             duration_ms = (time.monotonic() - started) * 1000
-            request_body = evidence if config.match_mode in ("strict", "fingerprint") else _parse_body(decoded, headers.get("content-type"))
             provider_request = ProviderRequest(
                 method="POST",
                 path=redact_json(handler.path),
@@ -890,8 +917,11 @@ class TraceRuntime:
                 field = config.order_scope + "_id"
                 if getattr(scope, field) != getattr(_scope_from_headers(headers, request_id, request_body), field):
                     raise ValueError("trace_order_scope_redacted")
-            matching_request = provider_request.model_copy(update={"path": handler.path, "body": evidence,
-                "raw_body_base64": base64.b64encode(b"null" if json_null else decoded).decode() if evidence is None and decoded else None})
+            mode = config.match_mode
+            strict = mode in ("strict", "fingerprint")
+            matching_request = _matching_request(
+                provider_request, handler.path, decoded, headers, request_body, json_null, strict
+            )
             parsed_response = _parse_body(
                 decoded_response_body, response_headers.get("content-type")
             )
@@ -929,7 +959,6 @@ class TraceRuntime:
                     ensure_ascii=False,
                     separators=(",", ":"),
                 ).encode("utf-8")
-            mode = config.match_mode
             record = TraceRecord(
                 trace_id=str(uuid.uuid4()),
                 ordinal=self._next_ordinal(channel_name),
@@ -951,10 +980,10 @@ class TraceRuntime:
                 matching=TraceMatching(
                     mode=mode,
                     key_version=f"{config.protocol}/4",
-                    key=matching_key(matching_request if mode in ("strict", "fingerprint") else provider_request, mode, scope, config.order_scope),
-                    request_key=matching_key(matching_request, "strict", scope),
-                    fingerprint_key=matching_key(matching_request, "fingerprint", scope),
-                    identity_key=identity_key(matching_request) if config.protocol == "openai-chat-completions" else None,
+                    key=matching_key(matching_request if strict else provider_request, mode, scope, config.order_scope),
+                    request_key=matching_key(matching_request, "strict", scope) if matching_request else None,
+                    fingerprint_key=matching_key(matching_request, "fingerprint", scope) if matching_request else None,
+                    identity_key=identity_key(matching_request) if matching_request and config.protocol == "openai-chat-completions" else None,
                     redact_json_pointers=tuple(config.redact_json_pointers),
                 ),
             )
@@ -987,7 +1016,7 @@ class TraceRuntime:
         config = self._channel_configs[channel_name]
         strict = config.match_mode in ("strict", "fingerprint")
         try:
-            raw_body, body, json_null = _parse_evidence(raw_body, headers, config, strict)
+            raw_body, body, json_null = _parse_request(raw_body, headers, config)
             public_body = body if strict else redact_json(body, config.redact_json_pointers)
             scope = _scope_from_headers(headers, request_id, body)
         except (ValueError, RecursionError, InvalidOperation, OverflowError) as exc:

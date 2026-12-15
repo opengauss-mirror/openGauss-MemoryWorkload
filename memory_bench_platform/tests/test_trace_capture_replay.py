@@ -5,6 +5,7 @@ import gzip
 import http.client
 import json
 import socket
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -139,6 +140,91 @@ def test_lossy_capture_still_requires_the_original_business_input(tmp_path, prot
     summary = replay.verify_and_collect()
     assert not summary.valid and (snapshot := summary.channels["model"]).matched == 1 and snapshot.mismatched == sum(code == 409 for _, code, _ in invalid)
     assert snapshot.errors == sum(code == 400 for _, code, _ in invalid)
+
+
+@pytest.mark.parametrize("mode", ["ordered", "compat"])
+@pytest.mark.parametrize("payload", [b"", b'{"input":[],"input":["x"]}', b"null"])
+def test_non_strict_capture_only_publishes_valid_evidence(tmp_path, mode, payload):
+    channel = TraceChannelConfig(
+        protocol="memory-http", match_mode=mode, order_scope="session",
+        upstream_base_url="http://localhost",
+    )
+    bundle = str(tmp_path / "bundle")
+    capture = TraceRuntime.prepare(TraceRuntimeConfig(
+        mode="capture", profile_id="test", output_path=bundle, channels={"memory": channel},
+    ))
+    headers = {"Content-Type": "application/json", "X-Trace-Session-Id": "session-1"}
+    with capture.activate() as bindings, patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
+        response = upstream.return_value.__enter__.return_value
+        response.status, response.headers, response.read.return_value = 200, {}, b"ok"
+        with urlopen(Request(bindings.endpoints["memory"] + "/save", payload, headers), timeout=5) as result:
+            assert result.read() == b"ok"
+        assert upstream.call_args.args[0].data == payload
+    assert capture.verify_and_collect().valid
+
+    config = TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test", bundle_path=bundle, channels={})
+    replay = TraceRuntime.prepare(config)
+    with replay.activate() as bindings:
+        with urlopen(Request(bindings.endpoints["memory"] + "/save", payload, headers), timeout=5) as result:
+            assert result.read() == b"ok"
+    assert replay.verify_and_collect().valid
+    for target in ("strict", "fingerprint"):
+        config.channels = {"memory": channel.model_copy(update={"match_mode": target})}
+        if payload == b"null":
+            with TraceRuntime.prepare(config).activate() as bindings:
+                with urlopen(Request(bindings.endpoints["memory"] + "/save", payload, headers), timeout=5) as result:
+                    assert result.read() == b"ok"
+        else:
+            with pytest.raises(ValueError, match="trace_request_evidence_missing"):
+                TraceRuntime.prepare(config)
+
+
+def test_stop_preserves_request_between_peek_and_busy_registration():
+    runtime = TraceRuntime.prepare(TraceRuntimeConfig(
+        mode="mock-fixed", profile_id="test", drain_timeout_seconds=5,
+        channels={"embedding": TraceChannelConfig(
+            protocol="openai-embeddings", match_mode="strict", order_scope="fingerprint",
+        )},
+    ))
+    runtime.start()
+    server = runtime._servers["embedding"]
+    begin, drain = server.begin_request, server.wait_for_drain
+    peeked, draining = Event(), Event()
+
+    def pause_after_peek(conn, reader):
+        peek = reader.peek
+
+        def paused(size):
+            data = peek(size)
+            if data:
+                peeked.set()
+                assert draining.wait(3)
+            return data
+
+        with patch.object(reader, "peek", paused):
+            return begin(conn, reader)
+
+    def signal_drain(timeout):
+        draining.set()
+        return drain(timeout)
+
+    with patch.object(server, "begin_request", pause_after_peek), patch.object(server, "wait_for_drain", signal_drain):
+        with socket.create_connection(server.server_address, timeout=5) as client:
+            body = b'{"input":["one"]}'
+            client.sendall(b"POST /v1/embeddings HTTP/1.1\r\nContent-Type: application/json\r\n"
+                           b"Content-Length: %d\r\n\r\n" % len(body))
+            assert peeked.wait(3)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                stop = pool.submit(runtime.stop)
+                assert draining.wait(3)
+                client.sendall(body)
+                with http.client.HTTPResponse(client) as response:
+                    response.begin()
+                    assert response.status == 200
+                    assert len(json.loads(response.read())["data"]) == 1
+                stop.result(timeout=5)
+    assert runtime.verify_and_collect().valid
+
 
 def test_chat_and_embedding_capture_then_replay(tmp_path: Path):
     provider = ThreadingHTTPServer(("127.0.0.1", 0), _ProviderHandler)
