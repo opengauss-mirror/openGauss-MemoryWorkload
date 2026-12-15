@@ -7,7 +7,7 @@ from .json_codec import _json, unique_object
 from .protocol import ProviderResponse, TraceStreamFrame
 
 _TOKEN = re.compile(r"(?<![A-Za-z0-9])(?:mbp-(?:user-|agent-|account-|qa-)?[a-f0-9]{24}|memory-bench-[a-f0-9]{24}|msg_[a-f0-9]{12}|[0-9]{8}_[0-9]{6}_[a-f0-9]{8}|[0-9]{14}_[a-f0-9]{8})(?![A-Za-z0-9])")
-_REFERENCE = re.compile(r"(?:prov:[^\s\"']+|ctx://memory-bench-[a-f0-9]{24}/[^\s\"']+)")
+_REFERENCE = re.compile(r"(?:prov:1:[^\s\"']+|ctx://memory-bench-[a-f0-9]{24}/[^\s\"']+)")
 _KEYS = {"current_user", "user_id", "account_id", "agent_id", "provenance_ids", "archive_id", "session_id"}
 _IDENTITY_LINE = re.compile(
     r"(?m)^(The user \(the human you serve\) is identified as '|"
@@ -34,8 +34,9 @@ def _rewrite_json(text, start, transform=None, *, root=None):
         root = json.loads(text[start:], object_pairs_hook=unique_object)
     # Unique keys let us visit string spans (including keys) in source order.
     spans = re.finditer(r'"(?:[^"\\]++|\\.)*+"', text[start:])
-    edits = []
+    parts, cursor = [], 0
     def visit(value, path=(), parent=None):
+        nonlocal cursor
         if isinstance(value, dict):
             for key, child in value.items():
                 next(spans)
@@ -47,11 +48,11 @@ def _rewrite_json(text, start, transform=None, *, root=None):
             span = next(spans)
             original, changed = (value, transform(value, path, parent)) if transform else (json.loads(span[0]), value)
             if changed != original:
-                edits.append((start + span.start(), start + span.end(), json.dumps(changed, ensure_ascii=False)))
+                parts.extend((text[cursor:start + span.start()], json.dumps(changed, ensure_ascii=False)))
+                cursor = start + span.end()
     visit(root)
-    for left, right, replacement in reversed(edits):
-        text = text[:left] + replacement + text[right:]
-    return text
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 def _reference(value, replace):
     if value.startswith("prov:1:"):

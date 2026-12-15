@@ -45,6 +45,7 @@ class ProviderRequest(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     body: Any = None
     raw_body_base64: str | None = None
+    body_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     def representation(self):
         content_type = next((v for k, v in self.headers.items() if k.lower() == "content-type"), "")
@@ -87,8 +88,9 @@ _EVIDENCE = {"1": ("metadata",), "2": ("digest",), "3": ("digest", "metadata", "
              "4": ("digest", "metadata", "reviewed", "typed", "precise"),
              "5": ("digest", "metadata", "reviewed", "typed", "precise", "parameters", "precise_ordered")}
 
-KEY_VERSION = "6"
-CURRENT_EVIDENCE = _EVIDENCE["5"] + ("encoding",)
+_EVIDENCE["6"] = _EVIDENCE["5"] + ("encoding",)
+KEY_VERSION = "7"
+CURRENT_EVIDENCE = _EVIDENCE["6"] + ("opaque_body",)
 _EVIDENCE[KEY_VERSION] = CURRENT_EVIDENCE
 
 

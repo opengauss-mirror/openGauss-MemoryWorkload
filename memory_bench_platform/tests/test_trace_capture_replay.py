@@ -206,8 +206,8 @@ def test_non_strict_capture_only_publishes_valid_evidence(tmp_path, mode, payloa
 
 
 @pytest.mark.parametrize("match_mode,kind", [
-    ("compat", "embedding"), ("ordered", "embedding"), ("ordered", "decimal"),
-    ("strict", "ndjson"), ("fingerprint", "ndjson"),
+    ("compat", "embedding"), ("ordered", "embedding"), ("ordered", "decimal"), ("ordered", "string"),
+    ("strict", "ndjson"), ("fingerprint", "ndjson"), ("ordered", "ndjson"), ("ordered", "null"),
     ("strict", "gzip"), ("fingerprint", "gzip"), ("ordered", "gzip"), ("ordered", "media"),
     ("strict", "multipart"), ("fingerprint", "multipart"), ("ordered", "multipart"),
 ])
@@ -234,19 +234,30 @@ def test_body_matching_replays_in_reverse_order(tmp_path, match_mode, kind):
                     headers = {"Content-Type": f"multipart/form-data; boundary=B{size}"}
                     payload = b'--B1\r\nContent-Disposition: form-data; name="x"\r\n\r\nvalue\r\n--B1--\r\n'
                 elif kind == "ndjson":
-                    headers = {"Content-Type": "application/x-ndjson"}
-                    payload = b'{"password":"private"}\n' + data + b"\n"
+                    headers = {"Content-Type": "application/x-ndjson", "Content-Encoding": "gzip"}
+                    payload = gzip.compress(b'{"password":"private"}\n' + data + b"\n")
+                elif kind == "null":
+                    headers = {"Content-Type": "application/json"}
+                    payload = b"" if size == 1 else b"null"
                 else:
                     headers = {"Content-Type": "application/json", "Content-Encoding": "deflate"}
+                    if kind == "string":
+                        data = b'"value%d"' % size
                     payload = zlib.compress(b'{"n":0.1234567890123456789%d}' % size if kind == "decimal" else data)
                 request = Request(bindings.endpoints["model"] + "/embeddings", payload, headers)
                 with urlopen(request, timeout=5) as result:
-                    assert result.read() == str(size).encode()
+                    expected = str(size).encode()
+                    if kind == "ndjson":
+                        expected += b'\n{"password":"%s"}\n' % (b"private" if mode == "capture" else b"[REDACTED]")
+                    assert result.read() == expected
         assert runtime.verify_and_collect().valid
 
     with patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
         response = upstream.return_value.__enter__.return_value
         response.status, response.headers, response.read.side_effect = 200, {}, [b"1", b"2"]
+        if kind == "ndjson":
+            response.headers = {"content-type": "application/x-ndjson"}
+            response.read.side_effect = [b'%d\n{"password":"private"}\n' % i for i in (1, 2)]
         check("capture", [1, 2], output_path=bundle)
     assert b"private" not in (tmp_path / "bundle/model/records.jsonl").read_bytes()
     check("replay-zero-delay", [2, 1], bundle_path=bundle)
@@ -287,6 +298,7 @@ def test_stop_preserves_request_between_peek_and_busy_registration():
             client.sendall(b"POST /v1/embeddings HTTP/1.1\r\nContent-Type: application/json\r\n"
                            b"Content-Length: %d\r\n\r\n" % len(body))
             assert peeked.wait(3)
+            assert server.counters(runtime, "embedding").active == 1
             with ThreadPoolExecutor(max_workers=1) as pool:
                 stop = pool.submit(runtime.stop)
                 assert draining.wait(3)

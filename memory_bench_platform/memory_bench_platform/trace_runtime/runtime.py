@@ -30,8 +30,8 @@ from memory_bench_platform.protocol import (
 )
 
 from .bundle import BundleWriter, LoadedBundle, load_bundle
-from .matching import ReplayMatcher, matching_key, identity_key, validate_compat_body
-from .json_codec import unique_object, _precise_float
+from .matching import ReplayMatcher, body_digest, matching_key, identity_key, validate_compat_body
+from .json_codec import _json, unique_object, _precise_float
 from .protocol import (
     KEY_VERSION,
     ProviderRequest,
@@ -133,15 +133,13 @@ def _parse_request(raw, headers, config):
     content_type = headers.get("content-type")
     if strict:
         return decoded, *_strict_body(decoded, content_type)
-    body = _parse_body(decoded, content_type, precise=ordered_body)
-    if ordered_body and body is None and (encoding == "deflate" or decoded and decoded.strip() != b"null"):
-        raise ValueError("trace_order_body_missing")
-    # Deflate is not supported by strict replay. Never publish strict evidence for it.
-    return (None if encoding == "deflate" else decoded), body, False
+    body = _parse_body(decoded, content_type, precise=ordered_body, request=True)
+    return decoded, body, body is None and decoded.strip() == b"null"
 
 
 def _matching_request(recorded, path, decoded, headers, body, json_null, strict) -> ProviderRequest | None:
-    if decoded is None:
+    # Deflate is not supported by strict replay. Never publish strict evidence for it.
+    if decoded is None or content_encoding(headers) == "deflate":
         return None
     if not strict:
         # Permissive capture may still supply evidence for later strict replay.
@@ -159,7 +157,7 @@ def _matching_request(recorded, path, decoded, headers, body, json_null, strict)
     })
 
 
-def _parse_body(raw: bytes, content_type: str | None, *, precise=False) -> Any:
+def _parse_body(raw: bytes, content_type: str | None, *, precise=False, request=False) -> Any:
     if not raw:
         return None
     if content_type and "json" in content_type.lower():
@@ -168,11 +166,30 @@ def _parse_body(raw: bytes, content_type: str | None, *, precise=False) -> Any:
                 return json.loads(raw, parse_float=_precise_float, parse_constant=_precise_float)
             return json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError):
-            pass
+            if request:
+                # A JSON stream or malformed document cannot be redacted as plain text.
+                return None
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         return None
+
+
+def _redact_ndjson(raw, pointers):
+    # An upstream may echo request fields. Keep framing and unchanged lines intact.
+    lines = raw.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line, parse_float=_precise_float, parse_constant=_precise_float, object_pairs_hook=unique_object)
+            public = redact_json(value, pointers)
+            if public == value:
+                continue
+        except ValueError:
+            public = "[REDACTED]"
+        lines[i] = _json(public, sort_keys=False).encode() + line[len(line.rstrip(b"\r\n")):]
+    return b"".join(lines)
 
 
 def _decode_response_body(
@@ -552,11 +569,13 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
                     self._slots.release()
                 self._timed_out = True
                 return self.shutdown_request(request)
+            self._busy.add(request)  # Hand off queued work without an idle counter window.
             self._active_requests += 1
         try:
             super().process_request(request, client_address)
         except BaseException:
             with self._drain:
+                self._busy.discard(request)
                 self._active_requests -= 1
                 self._drain.notify_all()
             self._slots.release()
@@ -565,10 +584,16 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     def begin_request(self, conn, reader):
         # Only the reader decides whether a connection is idle. Never shut down
         # its read side while the first bytes may already be in the Python buffer.
+        def peek():
+            with self._drain:
+                self._busy.add(conn)
+            return reader.peek(1)
+
         timeout = conn.gettimeout()
         conn.setblocking(False)
         try:
-            if not reader.peek(1):
+            if not peek():
+                self.end_request(conn)  # Idle keep-alives do not count while waiting.
                 deadline = time.monotonic() + timeout
                 with selectors.DefaultSelector() as selector:
                     selector.register(conn, selectors.EVENT_READ)
@@ -577,12 +602,10 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
                         if remaining <= 0 or selector.select(min(remaining, 0.05)):
                             break
                 # Include bytes queued before shutdown, without waiting for new ones.
-                if not reader.peek(1):
+                if not peek():
                     return False
         finally:
             conn.settimeout(timeout)
-        with self._drain:
-            self._busy.add(conn)
         return True
 
     def end_request(self, conn):
@@ -607,6 +630,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             with self._drain:
+                self._busy.discard(request)
                 self._timed_out |= time.monotonic() >= self._deadline
                 self._active_requests -= 1
                 self._drain.notify_all()
@@ -857,6 +881,7 @@ class TraceRuntime:
                 provider_request = ProviderRequest(
                     method="POST", path=redact_json(handler.path), headers=redact_headers(headers),
                     body=redact_json(request_body, config.redact_json_pointers),
+                    body_sha256=body_digest(decoded, request_body, json_null),
                 )
                 if config.match_mode == "compat":
                     validate_compat_body(config.protocol, provider_request.body)
@@ -980,6 +1005,11 @@ class TraceRuntime:
                     frame.body_bytes() for frame in stream_frames
                 )
                 redacted_response = [frame.data for frame in stream_frames]
+            elif response_headers.get("content-type", "").partition(";")[0].strip().lower().endswith(
+                ("/ndjson", "/x-ndjson", "/jsonl", "/x-jsonl")
+            ):
+                recorded_response_body = _redact_ndjson(decoded_response_body, config.redact_json_pointers)
+                redacted_response = _parse_body(recorded_response_body, response_headers["content-type"])
             elif redacted_response != parsed_response:
                 recorded_response_body = (
                     redacted_response.encode("utf-8")
@@ -1066,6 +1096,7 @@ class TraceRuntime:
             path=handler.path if strict else redact_json(handler.path),
             headers=representation_headers(headers) if strict else redact_headers(headers),
             body=public_body,
+            body_sha256=body_digest(raw_body, body, json_null),
             raw_body_base64=base64.b64encode(raw_body).decode() if strict and body is None and raw_body else None,
         )
         try:

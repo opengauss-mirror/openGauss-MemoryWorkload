@@ -1,3 +1,4 @@
+import base64
 import json
 from decimal import Decimal
 import pytest
@@ -11,7 +12,7 @@ from test_trace_capture_replay import capture_one
 def test_cli_replay_restores_marked_ids(tmp_path):
     raw = json.dumps(record().request.body).replace("0.7", "1e400").encode()
     r = capture_one(tmp_path, "openai-chat-completions", "/v1/chat/completions", raw)
-    assert r.matching.key_version.endswith("/6") and str(r.request.body["temperature"]) == "1E+400"
+    assert r.matching.key_version.endswith("/7") and str(r.request.body["temperature"]) == "1E+400"
     r.response.raw_body_base64 = None
     r.response.body["score"] = Decimal("0.12345678901234567891")
     r.matching.metadata_message = 0
@@ -40,6 +41,22 @@ def test_cli_replay_restores_marked_ids(tmp_path):
     assert m.match(request, r.scope) is None
     assert m.match(plain.request, plain.scope) is not None
     assert m.snapshot().matched == 2 and m.snapshot().remaining == 2
+
+@pytest.mark.parametrize("mode", ["strict", "fingerprint", "ordered"])
+def test_legacy_body_evidence(mode):
+    r = record()
+    r.matching.metadata_message, r.matching.mode = None, mode
+    r.request.headers = {"content-type": "application/json"}
+    r.request.body = "hello"
+    with pytest.raises(ValueError, match="evidence_missing"):
+        ReplayMatcher(records=[r], match_mode=mode, copies=1)
+    r.request.headers["content-encoding"], r.request.body = "gzip", None
+    with pytest.raises(ValueError, match="re-record"):
+        ReplayMatcher(records=[r], match_mode=mode, copies=1)
+    r.request.headers, r.request.body = {"content-type": "application/x-ndjson"}, '{}\n{"i":2}\n'
+    live = r.request.model_copy(update={"body": None, "raw_body_base64": base64.b64encode(r.request.body.encode()).decode()})
+    assert ReplayMatcher(records=[r], match_mode=mode, copies=1).match(live, r.scope) is r
+
 
 @pytest.mark.parametrize("version", [1, 4])
 def test_ordered_precision_is_scoped_to_legacy_records(version):

@@ -67,7 +67,7 @@ def test_identity_proposals_extend_bindings_without_copying_history():
     assert bindings.forward["msg_" + "b" * 12] == "msg_" + "a" * 12
     assert bindings.reverse["msg_" + "c" * 12] == "msg_" + "d" * 12
 
-@pytest.mark.parametrize("kind", ["archive", "memory"])
+@pytest.mark.parametrize("kind", ["archive", "memory", "unknown"])
 def test_encoded_provenance_matches_and_restores_all_ids(kind):
     from urllib.parse import quote
     def sample(user, archive, chars):
@@ -75,6 +75,8 @@ def test_encoded_provenance_matches_and_restores_all_ids(kind):
         uri = "ctx://memory-bench-" + "c" * 24 + "/users/" + user + "/memories/entities/mbp-user-" + "a" * 24
         source, detail = (archive, ",".join(ids)) if kind == "archive" else (uri, "field:detail")
         ref = f"prov:1:{kind}:{quote(source, safe='')}:{quote(detail, safe='')}"
+        if kind == "unknown":
+            ref = "prov:2:custom:" + ids[0]
         data = {"current_user": user, "archive_id": archive, "draft": {"provenance_ids": [ref]},
                 "messages": [{"role": "user", "id": i, "content": "same fact"} for i in ids]}
         r = record()
@@ -82,6 +84,9 @@ def test_encoded_provenance_matches_and_restores_all_ids(kind):
         return r, ref
     r, before = sample("mbp-user-" + "a" * 24, "20261208_123456_aaaaaaaa", "ab")
     actual, after = sample("mbp-user-" + "b" * 24, "20261209_123456_bbbbbbbb", "cd")
+    if kind == "unknown":
+        assert matcher(r).match(actual.request, TraceScope()) is None
+        return
     r.response = ProviderResponse(status=200, body={"choices": [{"message": {"tool_calls": [{
         "function": {"name": "extract_entity", "arguments": json.dumps({
             "provenance_ids": [before], "content": before})}}]}}]})

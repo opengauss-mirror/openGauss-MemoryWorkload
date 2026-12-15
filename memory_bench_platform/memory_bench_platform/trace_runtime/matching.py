@@ -10,7 +10,7 @@ from typing import Iterable, Literal
 
 from memory_bench_platform.protocol import TraceCounterSnapshot
 
-from .protocol import CURRENT_EVIDENCE, ProviderRequest, TraceRecord, TraceScope, content_encoding
+from .protocol import CURRENT_EVIDENCE, ProviderRequest, TraceRecord, TraceScope
 from . import identity
 from .json_codec import _json
 from .redaction import redact_json
@@ -68,6 +68,58 @@ def _has_float(value):
     return isinstance(value, float)
 
 
+def body_digest(decoded, body, json_null):
+    if body is None and decoded is not None:
+        return hashlib.sha256(b"null" if json_null else decoded).hexdigest()
+
+
+def _body_request(record, ordered):
+    """Recover old byte evidence only when the archived representation is unambiguous."""
+    req, proof = record.request, record.matching
+    missing = "trace_request_evidence_missing: re-record this channel"
+    if ordered and "opaque_body" in record.evidence:
+        if req.body is None and not req.body_sha256:
+            raise ValueError(missing)
+        return req
+    media, _, encoding = req.representation()
+    single_json = media.endswith(("/json", "/x-json", "+json"))
+    if req.body is None and req.raw_body_base64 is not None:
+        return req
+    if req.body is None:
+        # Older captures dropped compressed or binary bytes. A null digest can
+        # still prove a JSON null, but the archived None alone cannot.
+        if ordered and proof and proof.request_key and single_json:
+            null = req.model_copy(update={"raw_body_base64": base64.b64encode(b"null").decode()})
+            if matching_key(null, "strict", record.scope) == _stored(record, proof.request_key):
+                return null
+        if ordered and encoding in ("", "identity") and req.headers.get("content-length") == "0":
+            return req.model_copy(update={"body_sha256": body_digest(b"", None, False)})
+        raise ValueError(missing)
+    if "json" not in media:
+        return req
+    if single_json:
+        # A /1 JSON string may equally have been an unparseable, unquoted body.
+        if isinstance(req.body, str) and not (proof and proof.request_key):
+            raise ValueError(missing)
+        return req
+    if not isinstance(req.body, str):
+        if ordered:
+            return req
+        raise ValueError(missing)  # Parsed single values lost the original stream bytes.
+    lines = [line for line in req.body.split("\n") if line.strip()]
+    if len(lines) < 2 or _redacted(req.body):
+        raise ValueError(missing)
+    try:
+        for line in lines:
+            json.loads(line)
+    except ValueError as exc:
+        raise ValueError(missing) from exc
+    raw = req.body.encode()
+    if encoding in ("", "identity") and req.headers.get("content-length", str(len(raw))) != str(len(raw)):
+        raise ValueError(missing)
+    return req.model_copy(update={"body": None, "raw_body_base64": base64.b64encode(raw).decode()})
+
+
 def strict_evidence(record):
     proof, rules, req = record.matching, record.evidence, record.request
     if _redacted(req.path) and "reviewed" not in rules:
@@ -76,8 +128,8 @@ def strict_evidence(record):
         if "digest" not in rules:
             raise ValueError("trace_request_evidence_version")
         return proof
-    if "digest" in rules or _redacted(req.body) or (req.body is None and req.raw_body_base64 is None):
-        raise ValueError("trace_request_evidence_missing")
+    if "digest" in rules or _redacted(req.body):
+        raise ValueError("trace_request_evidence_missing: re-record this channel")
 
 
 def validate_compat_body(protocol, body):
@@ -115,10 +167,11 @@ def matching_key(
             return scope.user_id or "missing-user"
         if order_scope == "global":
             return "global"
-        # Older captures discarded opaque encoded bodies. They cannot identify a queue.
-        if body is None and content_encoding(request.headers) not in ("", "identity", "gzip"):
-            raise ValueError("trace_order_body_missing")
-        return _typed(request, _digest({"path": request.path, "body": body}))
+        fields = {"path": request.path, "body": body}
+        if body is None:
+            fields["body_sha256"] = request.body_sha256 or body_digest(
+                base64.b64decode(request.raw_body_base64 or "", validate=True), None, False)
+        return _typed(request, _digest(fields))
     normalized_body = dict(body) if isinstance(body, dict) else body
     if mode == "fingerprint" and isinstance(normalized_body, dict):
         normalized_body.pop("stream", None)
@@ -184,9 +237,15 @@ class ReplayMatcher:
             proof = strict_evidence(record) if match_mode in ("strict", "fingerprint") else None
             if proof and match_mode == "fingerprint" and proof.fingerprint_key is None:
                 raise ValueError("trace_request_evidence_missing")
-            key = (_stored(record, proof.request_key if match_mode == "strict" else proof.fingerprint_key)
-                   if proof else matching_key(record.request, match_mode, record.scope, order_scope))
-            if match_mode == "ordered" and order_scope == "fingerprint":
+            ordered_body = match_mode == "ordered" and order_scope == "fingerprint"
+            if proof:
+                key = _stored(record, proof.request_key if match_mode == "strict" else proof.fingerprint_key)
+            else:
+                request = record.request
+                if ordered_body or match_mode in ("strict", "fingerprint"):
+                    request = _body_request(record, ordered_body)
+                key = matching_key(request, match_mode, record.scope, order_scope)
+            if ordered_body:
                 if not record.evidence or record.precise_request(recorded_order_scope or order_scope):
                     precise_orders.append(record.request)
                 elif _has_float(record.request.body):
