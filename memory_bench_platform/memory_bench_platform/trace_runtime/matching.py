@@ -92,6 +92,9 @@ def matching_key(
             return scope.user_id or "missing-user"
         if order_scope == "global":
             return "global"
+        # Older captures discarded opaque encoded bodies. They cannot identify a queue.
+        if body is None and request.headers.get("content-encoding", "").strip().lower() not in ("", "identity", "gzip"):
+            raise ValueError("trace_order_body_missing")
         return _digest({"path": request.path, "body": body})
     normalized_body = dict(body) if isinstance(body, dict) else body
     if mode == "fingerprint" and isinstance(normalized_body, dict):

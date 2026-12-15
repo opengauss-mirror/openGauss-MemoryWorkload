@@ -98,16 +98,21 @@ class _CaptureCounters:
 
 
 def _strict_body(raw, content_type):
-    if "json" in (content_type or "").partition(";")[0].lower():
+    media_type = (content_type or "").partition(";")[0].strip().lower()
+    if media_type.endswith(("/json", "/x-json", "+json")):
         value = json.loads(raw, parse_float=_precise_float, parse_constant=_precise_float, object_pairs_hook=unique_object)
         return value, value is None
+    if "json" in media_type:
+        # Keep JSON streams opaque. Only the digest of the original bytes is archived.
+        return None, False
     return _parse_body(raw, None), False
 
 
 def _parse_request(raw, headers, config):
     strict = config.match_mode in ("strict", "fingerprint")
     encoding = headers.get("content-encoding", "").strip().lower()
-    if config.match_mode == "compat" and encoding == "deflate":
+    ordered_body = config.match_mode == "ordered" and config.order_scope == "fingerprint"
+    if encoding == "deflate" and (config.match_mode == "compat" or ordered_body):
         decoder = zlib.decompressobj()
         try:
             decoded = decoder.decompress(raw, config.max_body_bytes + 1)
@@ -117,18 +122,19 @@ def _parse_request(raw, headers, config):
             raise OverflowError("decompressed request exceeds trace limit")
         if not decoder.eof or decoder.unused_data:
             raise ValueError("invalid deflate request")
-        # Only compat understands deflate. Do not publish strict replay evidence.
-        return None, _parse_body(decoded, headers.get("content-type")), False
-    if not strict and encoding not in ("", "identity", "gzip"):
+    elif not strict and not ordered_body and encoding not in ("", "identity", "gzip"):
         # Pass opaque bytes upstream, but never archive them or use them as strict evidence.
         return None, None, False
-    decoded, _ = _decode_response_body(raw, encoding, config.max_body_bytes, request=True)
+    else:
+        decoded, _ = _decode_response_body(raw, encoding, config.max_body_bytes, request=True)
     content_type = headers.get("content-type")
     if strict:
-        body, json_null = _strict_body(decoded, content_type)
-    else:
-        body, json_null = _parse_body(decoded, content_type), False
-    return decoded, body, json_null
+        return decoded, *_strict_body(decoded, content_type)
+    body = _parse_body(decoded, content_type)
+    if ordered_body and body is None and (encoding == "deflate" or decoded and decoded.strip() != b"null"):
+        raise ValueError("trace_order_body_missing")
+    # Deflate is not supported by strict replay. Never publish strict evidence for it.
+    return (None if encoding == "deflate" else decoded), body, False
 
 
 def _matching_request(recorded, path, decoded, headers, body, json_null, strict) -> ProviderRequest | None:
