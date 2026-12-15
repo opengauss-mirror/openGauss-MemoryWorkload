@@ -154,10 +154,7 @@ class BundleWriter:
             if record.ordinal != expected:
                 record = record.model_copy(update={"ordinal": expected})
             stream = self._streams[record.channel]
-            exact_request = "precise" in record.evidence and (
-                proof.mode in ("strict", "fingerprint")
-                or proof.mode == "ordered" and self.channels[record.channel]["order_scope"] == "fingerprint"
-            )
+            exact_request = record.precise_request(self.channels[record.channel]["order_scope"])
             stream.write(_json(record.model_dump(), sort_keys=False) if exact_request or record.response.raw_body_base64 is None else record.model_dump_json())
             stream.write("\n")
             self._counts[record.channel] = expected

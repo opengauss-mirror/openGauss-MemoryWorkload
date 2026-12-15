@@ -56,7 +56,7 @@ class TraceTiming(BaseModel):
 
 _EVIDENCE = {"1": ("metadata",), "2": ("digest",), "3": ("digest", "metadata", "reviewed"),
              "4": ("digest", "metadata", "reviewed", "typed", "precise"),
-             "5": ("digest", "metadata", "reviewed", "typed", "precise", "parameters")}
+             "5": ("digest", "metadata", "reviewed", "typed", "precise", "parameters", "precise_ordered")}
 
 class TraceMatching(BaseModel):
     mode: Literal["strict", "fingerprint", "compat", "ordered"]
@@ -93,6 +93,14 @@ class TraceRecord(BaseModel):
     def evidence(self):
         protocol, _, version = self.matching.key_version.rpartition("/") if self.matching else ("", "", "")
         return _EVIDENCE.get(version, ()) if protocol == self.protocol else ()
+
+    def precise_request(self, order_scope: str) -> bool:
+        if not self.matching:
+            return False
+        if self.matching.mode == "ordered":
+            return order_scope == "fingerprint" and "precise_ordered" in self.evidence
+        return "precise" in self.evidence and self.matching.mode in ("strict", "fingerprint")
+
 
 class TraceBundleChannel(BaseModel):
     protocol: str

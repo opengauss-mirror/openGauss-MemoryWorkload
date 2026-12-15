@@ -1,5 +1,8 @@
 import json
 from decimal import Decimal
+import pytest
+from memory_bench_platform.trace_runtime.matching import ReplayMatcher
+from memory_bench_platform.trace_runtime.protocol import TraceMatching
 from memory_bench_platform import cli
 from memory_bench_platform.trace_runtime.bundle import BundleWriter
 from test_trace_identity import record, changed
@@ -34,3 +37,18 @@ def test_cli_replay_restores_marked_ids(tmp_path):
     assert m.match(request, r.scope) is None
     assert m.match(plain.request, plain.scope) is not None
     assert m.snapshot().matched == 2 and m.snapshot().remaining == 2
+
+@pytest.mark.parametrize("version", [1, 4])
+def test_ordered_precision_is_scoped_to_legacy_records(version):
+    old = record()
+    value = Decimal("0.12345678901234567891")
+    old.request.body = {"data": [float(value)]}
+    old.matching = TraceMatching(mode="ordered", key_version=f"{old.protocol}/{version}", key="legacy")
+    new = old.model_copy(deep=True)
+    new.matching.key_version = f"{old.protocol}/5"
+    actual = old.request.model_copy(update={"body": {"data": [value]}})
+    assert ReplayMatcher(records=[old], match_mode="ordered", copies=1).match(actual, old.scope) is old
+    assert ReplayMatcher(records=[new], match_mode="ordered", copies=1).match(actual, new.scope) is None
+    new.request = actual
+    with pytest.raises(ValueError, match="ambiguous ordered fingerprints"):
+        ReplayMatcher(records=[old, new], match_mode="ordered", copies=1)

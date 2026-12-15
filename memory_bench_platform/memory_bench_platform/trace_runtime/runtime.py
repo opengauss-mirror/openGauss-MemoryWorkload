@@ -730,6 +730,7 @@ class TraceRuntime:
                     copies=self.config.copies,
                     order_scope=config.order_scope,
                     identity_policy=config.identity_policy,
+                    recorded_order_scope=manifest_channel.order_scope,
                 )
 
     def activate(self) -> _Activation:

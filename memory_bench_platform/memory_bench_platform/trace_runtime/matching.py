@@ -65,6 +65,14 @@ def _redacted(value):
     children = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
     return "[REDACTED]" in value if isinstance(value, str) else any(map(_redacted, children))
 
+def _has_float(value):
+    if isinstance(value, dict):
+        return any(map(_has_float, value.values()))
+    if isinstance(value, list):
+        return any(map(_has_float, value))
+    return isinstance(value, float)
+
+
 def strict_evidence(record):
     proof, rules, req = record.matching, record.evidence, record.request
     if _redacted(req.path) and "reviewed" not in rules:
@@ -155,6 +163,7 @@ class ReplayMatcher:
         copies: int,
         order_scope: Literal["global", "session", "user", "fingerprint"] = "fingerprint",
         identity_policy: str | None = None,
+        recorded_order_scope: str | None = None,
     ):
         if identity_policy not in (None, "ogmemory-ids/1", "ogmemory-ids/2") or identity_policy and match_mode != "strict":
             raise ValueError("invalid_identity_policy")
@@ -163,6 +172,8 @@ class ReplayMatcher:
         self.order_scope = order_scope
         self._queues: dict[str, deque[_QueueEntry]] = defaultdict(deque)
         self._buckets, self._identity_index = {}, defaultdict(dict)
+        self._legacy_order_keys = set()
+        precise_orders = []
         loaded = 0
         for record in records:
             reviewed = reviewed_key(record, self._identities) if self._identities else None
@@ -180,6 +191,11 @@ class ReplayMatcher:
                 raise ValueError("trace_request_evidence_missing")
             key = (_stored(record, proof.request_key if match_mode == "strict" else proof.fingerprint_key)
                    if proof else matching_key(record.request, match_mode, record.scope, order_scope))
+            if match_mode == "ordered" and order_scope == "fingerprint":
+                if not record.evidence or record.precise_request(recorded_order_scope or order_scope):
+                    precise_orders.append(record.request)
+                elif _has_float(record.request.body):
+                    self._legacy_order_keys.add(key)
             if self._identities is not None and record.protocol != "openai-embeddings":
                 if proof and proof.identity_key is None:
                     raise ValueError("trace_request_evidence_missing")
@@ -187,8 +203,15 @@ class ReplayMatcher:
                     self._index(key, record)
             self._queues[key].append(_QueueEntry(record=record, remaining=copies))
             loaded += copies
+        # A rounded key shared by both formats cannot safely select either queue.
+        if self._legacy_order_keys and any(self._legacy_order_key(req) in self._legacy_order_keys for req in precise_orders):
+            raise ValueError("ambiguous ordered fingerprints across trace versions; re-record this channel")
         self._counters = _Counters(loaded=loaded)
         self._lock = Lock()
+
+    def _legacy_order_key(self, request):
+        rounded = request.model_copy(update={"body": json.loads(_json(request.body))})
+        return matching_key(rounded, self.match_mode, TraceScope(), self.order_scope)
 
     def _index(self, key, record):
         proof, shape = record.matching, self._identities.shape(record.request)
@@ -204,6 +227,10 @@ class ReplayMatcher:
         json_null: bool = False,
     ) -> TraceRecord | None:
         key = matching_key(request, self.match_mode, scope, self.order_scope)
+        if self._legacy_order_keys and key not in self._queues:
+            legacy = self._legacy_order_key(request)
+            if legacy in self._legacy_order_keys:
+                key = legacy
         with self._lock:
             self._counters.active += 1
             self._counters.peak_active = max(
