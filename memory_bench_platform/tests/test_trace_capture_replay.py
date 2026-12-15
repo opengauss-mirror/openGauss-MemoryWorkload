@@ -144,17 +144,23 @@ def test_lossy_capture_still_requires_the_original_business_input(tmp_path, prot
 
 
 @pytest.mark.parametrize("scope", ["session", "user"])
-def test_redacted_order_scope_never_reaches_upstream(tmp_path, scope):
+@pytest.mark.parametrize("opaque", [False, True])
+def test_unusable_order_scope_never_reaches_upstream(tmp_path, scope, opaque):
     field = scope + "_id"
     channel = TraceChannelConfig(protocol="memory-http", match_mode="ordered", order_scope=scope,
-        upstream_base_url="http://localhost", redact_json_pointers=["/metadata/" + field])
+        upstream_base_url="http://localhost", redact_json_pointers=[] if opaque else ["/metadata/" + field])
     capture = TraceRuntime.prepare(TraceRuntimeConfig(mode="capture", profile_id="test",
         output_path=str(tmp_path / "bundle"), channels={"memory": channel}))
     with capture.activate() as bindings, patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
         body = json.dumps({"metadata": {field: "private"}}).encode()
+        headers = {"Content-Type": "application/json"}
+        if opaque:
+            headers["Content-Encoding"] = "deflate"
+            body = zlib.compress(body)
         with pytest.raises(HTTPError) as error:
-            urlopen(Request(bindings.endpoints["memory"] + "/save", body, {"Content-Type": "application/json"}), timeout=5)
-        assert error.value.code == 400 and b"trace_order_scope_redacted" in error.value.read()
+            urlopen(Request(bindings.endpoints["memory"] + "/save", body, headers), timeout=5)
+        expected = "trace_order_scope_missing" if opaque else "trace_order_scope_redacted"
+        assert error.value.code == 400 and json.load(error.value)["error"]["type"] == expected
         upstream.assert_not_called()
     assert capture.verify_and_collect().channels["memory"].errors == 1
 

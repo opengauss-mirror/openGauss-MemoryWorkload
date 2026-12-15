@@ -157,7 +157,7 @@ class ReplayMatcher:
         self._lock = Lock()
 
     def _index(self, key, record):
-        proof, shape = record.matching, self._identities.shape(record.request.body)
+        proof, shape = record.matching, self._identities.shape(record.request)
         bucket = _stored(record, proof.identity_key) if proof and proof.request_key else identity_key(record.request, shape=shape[0])
         self._buckets[key], self._identity_index[bucket][key] = bucket, shape
 
@@ -195,7 +195,7 @@ class ReplayMatcher:
                 key = matching_key(canonical, self.match_mode, scope, self.order_scope)
             queue = self._queues.get(key)
             if self._buckets:
-                raw_shape, redacted = self._identities.shape(request.body), {}
+                raw_shape, redacted = self._identities.shape(request), {}
                 if queue and key in self._buckets:
                     # A strict digest hit binds even IDs hidden by archive redaction to themselves.
                     proposal = self._identities.propose(request.body, request.body, raw_shape, raw_shape)
@@ -212,7 +212,8 @@ class ReplayMatcher:
                             legacy, pointers = "precise" not in record.evidence, record.matching.redact_json_pointers
                             if (legacy, pointers) not in redacted:
                                 body = redact_json(json.loads(_json(request.body)) if legacy else request.body, pointers)
-                                redacted[legacy, pointers] = (body, self._identities.shape(body))
+                                projected = request.model_copy(update={"body": body})
+                                redacted[legacy, pointers] = (body, self._identities.shape(projected))
                             actual_body, actual_shape = redacted[legacy, pointers]
                         if raw_shape[1] != actual_shape[1]:
                             continue  # Redaction must not hide any identity occurrence used by this match.

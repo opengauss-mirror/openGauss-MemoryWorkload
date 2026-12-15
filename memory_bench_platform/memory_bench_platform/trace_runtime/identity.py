@@ -215,14 +215,16 @@ def _shape(value, layout=None):
         kind = "message" if raw.startswith("msg_") else "-".join(raw.split("-")[:-1]) if raw.startswith(("mbp-", "memory-bench-")) else "archive" if "_" in raw[:9] else "memory"
         return ids.setdefault(raw, f"<{kind}-{len(ids)}>")
     body = _rewrite(value, token, layout)
-    return _json([layout, body] if layout else body), tokens
+    return _json([layout, body] if layout else body), tokens, layout
 
-def _layout_key(text):
+def _layout_key(request):
+    text = _json(request.body)
     # Decode provenance separators only for layout lookup, never for comparison.
     text = _REFERENCE.sub(lambda m: unquote(m[0]) if m[0].startswith("prov:1:") else m[0], text)
-    return (tuple(_TOKEN.split(text)), tuple(t[:-24] if t.startswith(("memory-bench-", "mbp-"))
-                                            else "message" if t.startswith("msg_") else "timestamp"
-                                            for t in _TOKEN.findall(text)))
+    kinds = tuple(t[:-24] if t.startswith(("memory-bench-", "mbp-"))
+                  else "message" if t.startswith("msg_") else "timestamp"
+                  for t in _TOKEN.findall(text))
+    return request.method.upper(), request.path, tuple(_TOKEN.split(text)), kinds
 
 class IdentityBindings:
     """Matcher owns synchronization and commits bindings only on a complete match."""
@@ -250,20 +252,18 @@ class IdentityBindings:
             layout = (index, lines)
         elif record.protocol != "openai-chat-completions":
             return
-        key = _layout_key(_json(body))
+        key = _layout_key(record.request)
         if self.layouts.setdefault(key, layout) != layout:
             raise ValueError("conflicting_metadata_lines")
         return layout
 
-    def layout(self, body):
-        return self.layouts.get(_layout_key(_json(body))) if self.layouts else None
-
-    def shape(self, body):
-        return _shape(body, self.layout(body))
+    def shape(self, request):
+        layout = self.layouts.get(_layout_key(request)) if self.layouts else None
+        return _shape(request.body, layout)
 
     def propose(self, expected, actual, prepared_expected=None, prepared_actual=None):
-        expected_shape, old = prepared_expected or self.shape(expected)
-        actual_shape, new = prepared_actual or self.shape(actual)
+        expected_shape, old, _ = prepared_expected or _shape(expected)
+        actual_shape, new, layout = prepared_actual or _shape(actual)
         if expected_shape != actual_shape or len(old) != len(new):
             return None
         forward, reverse = {}, {}
@@ -273,7 +273,7 @@ class IdentityBindings:
                 return None
             if current not in self.forward:
                 forward[current], reverse[recorded] = recorded, current
-        if _rewrite(actual, lambda m: self.forward.get(m[0], forward.get(m[0], m[0])), self.layout(actual)) != expected:
+        if _rewrite(actual, lambda m: self.forward.get(m[0], forward.get(m[0], m[0])), layout) != expected:
             return None
         return forward, reverse
 

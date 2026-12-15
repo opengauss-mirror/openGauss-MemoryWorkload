@@ -841,6 +841,9 @@ class TraceRuntime:
                     if value != getattr(original, field) or "[REDACTED]" in (value or ""):
                         error = True
                         return handler._send_error(400, "trace_order_scope_redacted")
+                    if not value:
+                        error = True
+                        return handler._send_error(400, "trace_order_scope_missing")
             except (ValueError, RecursionError, InvalidOperation, OverflowError) as exc:
                 error = True
                 return handler._send_error(413 if isinstance(exc, OverflowError) else 400, "trace_invalid_request_body")
