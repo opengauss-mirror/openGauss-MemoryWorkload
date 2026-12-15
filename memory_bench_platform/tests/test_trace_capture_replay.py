@@ -114,27 +114,37 @@ def capture_one(tmp_path, protocol, path, payload, mode="strict"):
 
 
 @pytest.mark.parametrize("mode", ["strict", "fingerprint"])
-@pytest.mark.parametrize("protocol,path", [("openai-embeddings", "/v1/embeddings"),
-                                            ("openai-chat-completions", "/v1/chat/completions")])
-def test_lossy_capture_still_requires_the_original_business_input(tmp_path, protocol, path, mode):
-    message = "https://example.test/?token=alpha"
-    data = {"messages": [{"role": "user", "content": message}]} if "chat" in path else {"input": [message]}
-    payload = json.dumps(dict(data, n="number")).replace('"number"', '0.12345678901234567891').encode()
+@pytest.mark.parametrize("protocol,path,data", [
+    ("openai-embeddings", "/v1/embeddings", {"input": ["https://example.test/?token=alpha"]}),
+    ("openai-chat-completions", "/v1/chat/completions", {"messages": [{"role": "user", "content": "https://example.test/?token=alpha"}]}),
+    ("openai-chat-completions", "/v1/chat/completions", "hello"),
+])
+def test_lossy_capture_still_requires_the_original_business_input(tmp_path, protocol, path, data, mode):
+    payload = json.dumps(data).encode()
+    invalid = [(b"hello", 400), (b"NaN", 400), (b"", 400)]
+    if isinstance(data, dict):
+        payload = b'{"n":0.12345678901234567891,' + payload[1:]
+        invalid += [(payload.replace(b"alpha", b"beta"), 409), (payload.replace(b"891", b"892"), 409),
+                    (b'{"n":0,' + payload[1:], 400), (b'{"nested":{"x":1,"x":2},' + payload[1:], 400)]
+    else:
+        with pytest.raises(HTTPError) as error:
+            capture_one(tmp_path / "invalid", protocol, path, b"hello", mode)
+        assert error.value.code == 400
     capture_one(tmp_path, protocol, path, payload, mode)
     text = (tmp_path / "bundle/model/records.jsonl").read_text()
-    assert "alpha" not in text and "[REDACTED]" in text
-    replay = TraceRuntime.prepare(TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test", bundle_path=str(tmp_path / "bundle"),
-        channels={}))
+    assert "alpha" not in text and (isinstance(data, str) or "[REDACTED]" in text)
+    replay = TraceRuntime.prepare(TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test",
+        bundle_path=str(tmp_path / "bundle"), channels={}))
     with replay.activate() as bindings:
-        for changed, status in [(payload.replace(b"alpha", b"beta"), 409), (payload.replace(b"891", b"892"), 409),
-                                (b'{"n":0,' + payload[1:], 400), (b'{"nested":{"x":1,"x":2},' + payload[1:], 400)]:
+        for changed, status in invalid:
             with pytest.raises(HTTPError) as error:
                 _post(bindings.endpoints["model"] + path, changed, request_id="different")
             assert error.value.code == status
         _post(bindings.endpoints["model"] + path, payload.replace(b"891", b"8910"), request_id="correct")
     summary = replay.verify_and_collect()
-    assert summary.channels["model"].matched == 1 and summary.channels["model"].mismatched == 2
-    assert not summary.valid
+    snapshot = summary.channels["model"]
+    assert not summary.valid and snapshot.matched == 1 and snapshot.mismatched == sum(code == 409 for _, code in invalid)
+    assert snapshot.errors == sum(code == 400 for _, code in invalid)
 
 
 def test_chat_and_embedding_capture_then_replay(tmp_path: Path):

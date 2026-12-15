@@ -34,14 +34,12 @@ def unique_object(pairs):
         raise ValueError("duplicate_json_member")
     return result
 
-def _rewrite_json(text, start, transform):
-    """Edit allowed string values while retaining all other JSON text verbatim."""
-    decoder = json.JSONDecoder(object_pairs_hook=unique_object)
-    root, end = decoder.raw_decode(text, start)
-    if text[end:].strip(" \t\r\n"):
-        raise ValueError("invalid_metadata_json")
+def _rewrite_json(text, start, transform=None, *, root=None):
+    """Apply a metadata transform or render string edits in a parsed envelope."""
+    if root is None:
+        root = json.loads(text[start:], object_pairs_hook=unique_object)
     # Unique keys let us visit string spans (including keys) in source order.
-    spans = iter(re.finditer(r'"(?:[^"\\]++|\\.)*+"', text[start:end]))
+    spans = re.finditer(r'"(?:[^"\\]++|\\.)*+"', text[start:])
     edits = []
     def visit(value, path=(), parent=None):
         if isinstance(value, dict):
@@ -53,8 +51,9 @@ def _rewrite_json(text, start, transform):
                 visit(child, path + (_ARRAY,), parent)
         elif isinstance(value, str):
             span = next(spans)
-            changed = transform(value, path, parent)
-            if changed != value:
+            original = value if transform else json.loads(span[0])
+            changed = transform(value, path, parent) if transform else value
+            if changed != original:
                 edits.append((start + span.start(), start + span.end(), json.dumps(changed, ensure_ascii=False)))
     visit(root)
     for left, right, replacement in reversed(edits):
@@ -162,34 +161,31 @@ def _json(value):
 def _restore_parts(parts, bindings):
     """Restore Chat Completions envelopes and declared tool arguments, including SSE."""
     lines = [part.splitlines(keepends=True) for part in parts]
-    entries = []
-    for index, part in enumerate(parts):
+    entries, groups = [], {}
+    def collect(rows, indices, prefix):
         try:
-            obj = json.loads(part)
-        except (ValueError, UnicodeDecodeError):
-            data_indices = []
-            for line_index, line in enumerate(lines[index] + [b"\n"]):
-                if line.startswith(b"data:"):
-                    data_indices.append(line_index)
-                if line.rstrip(b"\r\n") or not data_indices:
-                    continue
-                indices, data_indices = data_indices, []
-                data = b"\n".join(lines[index][i][5:].lstrip().rstrip(b"\r\n") for i in indices)
-                try:
-                    obj = json.loads(data)
-                except (ValueError, UnicodeDecodeError):
-                    continue
-                if isinstance(obj, dict):
-                    entries.append((index, indices, obj, _json(obj)))
-        else:
-            if isinstance(obj, dict):
-                entries.append((index, None, obj, _json(obj)))
+            text = b"\n".join(rows[i][len(prefix):].rstrip(b"\r\n") for i in indices).decode()
+            obj = json.loads(text, object_pairs_hook=unique_object)
+        except ValueError:
+            return
+        if isinstance(obj, dict):
+            entries.append((obj, text, rows, indices, prefix))
+
+    for part, rows in zip(parts, lines):
+        if part.lstrip().startswith(b"{"):
+            collect(rows, range(len(rows)), b"")
+            continue
+        indices = []
+        for i, line in enumerate(rows + [b"\n"]):
+            if line.startswith(b"data:"):
+                indices.append(i)
+            elif indices and not line.rstrip(b"\r\n"):
+                collect(rows, indices, b"data:")
+                indices = []
 
     def protocol_id(obj):
         if isinstance(obj.get("id"), str) and _TOKEN.fullmatch(obj["id"]):
             obj["id"] = bindings.get(obj["id"], obj["id"])
-
-    groups = {}
 
     def tool_part(key, function):
         if not isinstance(function, dict):
@@ -206,7 +202,7 @@ def _restore_parts(parts, bindings):
                 if isinstance(item, dict):
                     yield item["index"] if type(item.get("index")) is int else pos, item
 
-    for _, _, obj, _ in entries:
+    for obj, *_ in entries:
         protocol_id(obj)
         for choice_id, choice in indexed(obj.get("choices")):
             for field in ("message", "delta"):
@@ -222,7 +218,7 @@ def _restore_parts(parts, bindings):
             continue
         arguments = "".join(p["arguments"] for p in group["parts"])
         try:
-            restored = _rewrite_json(arguments, len(arguments) - len(arguments.lstrip(" \t\r\n")),
+            restored = _rewrite_json(arguments, 0,
                 lambda v, path, parent: _metadata(v, path, parent, lambda m: bindings.get(m[0], m[0]), tool=group["name"]))
         except ValueError:
             continue  # Keep malformed model output available to the ordinary fallback.
@@ -231,21 +227,11 @@ def _restore_parts(parts, bindings):
             end = offset + len(part["arguments"]) if index + 1 < len(group["parts"]) else len(restored)
             part["arguments"] = restored[offset:end]
             offset = end
-    result = list(parts)
-    for index, indices, obj, original in entries:
-        encoded = _json(obj)
-        if encoded == original:
-            continue
-        if indices is None:
-            result[index] = encoded.encode("utf-8")
-        else:
-            line = lines[index][indices[0]]
-            ending = line[len(line.rstrip(b"\r\n")):]
-            lines[index][indices[0]] = b"data: " + encoded.encode("utf-8") + ending
-            for line_index in indices[1:]:
-                lines[index][line_index] = b""
-            result[index] = b"".join(lines[index])
-    return result
+    for obj, text, rows, indices, prefix in entries:
+        restored = _rewrite_json(text, 0, root=obj).encode()
+        for i, line in zip(indices, restored.split(b"\n")):
+            rows[i] = prefix + line + rows[i][len(rows[i].rstrip(b"\r\n")):]
+    return [b"".join(rows) for rows in lines]
 
 def _shape(value, layout=None):
     ids, tokens = {}, []

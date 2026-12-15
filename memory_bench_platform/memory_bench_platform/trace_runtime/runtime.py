@@ -97,18 +97,22 @@ class _CaptureCounters:
 
 def _precise_float(text):
     number, exact = float(text), Decimal(text)
+    if not exact.is_finite():
+        raise ValueError("nonfinite_json_number")
     if Decimal(str(number)) == exact:
         return number
     return exact.normalize(Context(prec=len(text), Emin=MIN_EMIN, Emax=MAX_EMAX))
 
 
 def _parse_body(raw: bytes, content_type: str | None, *, precise=False) -> Any:
+    if precise and content_type and "json" in content_type.lower():
+        return json.loads(raw, parse_float=_precise_float, parse_constant=_precise_float, object_pairs_hook=unique_object)
     if not raw:
         return None
     if content_type and "json" in content_type.lower():
         try:
-            return json.loads(raw, parse_float=_precise_float, object_pairs_hook=unique_object) if precise else json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError, InvalidOperation):
+            return json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
             pass
     try:
         return raw.decode("utf-8")
@@ -788,7 +792,7 @@ class TraceRuntime:
         try:
             try:
                 evidence = _parse_body(raw_body, headers.get("content-type"), precise=True)
-            except (ValueError, RecursionError):
+            except (ValueError, RecursionError, InvalidOperation):
                 error = True
                 handler._send_error(400, "trace_invalid_request_body")
                 return
@@ -986,7 +990,7 @@ class TraceRuntime:
             body = _parse_body(raw_body, headers.get("content-type"), precise=strict)
             public_body = body if strict else redact_json(body, config.redact_json_pointers)
             scope = _scope_from_headers(headers, request_id, body)
-        except (ValueError, RecursionError):
+        except (ValueError, RecursionError, InvalidOperation):
             matcher.record_error()
             handler._send_error(400, "trace_invalid_request_body")
             return

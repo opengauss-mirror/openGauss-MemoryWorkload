@@ -2,6 +2,7 @@ import json
 from unittest.mock import patch
 import pytest
 from test_trace_matching import _embedding_record
+from memory_bench_platform.trace_runtime import identity
 from memory_bench_platform.trace_runtime.protocol import ProviderRequest, ProviderResponse, TraceMatching, TraceScope
 from memory_bench_platform.trace_runtime.matching import ReplayMatcher
 
@@ -44,7 +45,6 @@ def test_identity_exact_candidates_keep_their_own_responses(ambiguous):
 
 @pytest.mark.parametrize("count", [8, 32])
 def test_identity_normalization_work_is_linear_in_distinct_requests(count):
-    from memory_bench_platform.trace_runtime import identity
     records = [record() for _ in range(count)]
     for index, r in enumerate(records):
         r.request.body["temperature"] = index / count
@@ -59,13 +59,12 @@ def test_identity_normalization_work_is_linear_in_distinct_requests(count):
 
 def test_identity_proposals_extend_bindings_without_copying_history():
     from collections import UserDict
-    from memory_bench_platform.trace_runtime.identity import IdentityBindings
     class LookupOnly(UserDict):
         def __iter__(self):
             raise AssertionError("proposal traversed all historical bindings")
     def request(char):
         return {"messages": [{"role": "user", "id": "msg_" + char * 12, "content": "same"}]}
-    bindings = IdentityBindings()
+    bindings = identity.IdentityBindings()
     bindings.commit(bindings.propose(request("a"), request("b")))
     bindings.forward, bindings.reverse = LookupOnly(bindings.forward), LookupOnly(bindings.reverse)
     assert bindings.propose(request("a"), request("c")) is None
@@ -126,3 +125,9 @@ def test_id_like_business_text_is_not_metadata(role, template):
 def test_identity_policy_requires_strict_single_run():
     with pytest.raises(ValueError):
         matcher(record(), mode="compat")
+
+
+@pytest.mark.parametrize("prefix", [b"", b"event: update\r\ndata:\rdata:\n: comment\nid: 3\r\ndata: "])
+def test_identity_preserves_json_literals(prefix):
+    raw = prefix + b'{"id": "msg_aaaaaaaaaaaa", "logprob": -0.12345678901234567899, "content":"\\u0061"}\r\n\r\n'
+    assert identity._restore_parts([raw], {"msg_aaaaaaaaaaaa": "msg_bbbbbbbbbbbb"}) == [raw.replace(b"a"*12, b"b"*12)]
