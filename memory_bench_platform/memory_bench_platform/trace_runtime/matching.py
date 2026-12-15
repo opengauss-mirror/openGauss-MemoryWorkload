@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from dataclasses import dataclass
+import base64
 import hashlib
 import json
 from threading import Lock
@@ -171,6 +172,7 @@ class ReplayMatcher:
         scope: TraceScope,
         *,
         hold_active: bool = False,
+        json_null: bool = False,
     ) -> TraceRecord | None:
         key = matching_key(request, self.match_mode, scope, self.order_scope)
         with self._lock:
@@ -192,6 +194,10 @@ class ReplayMatcher:
                     self._counters.active -= 1
                 return None
             proposal = None
+            # Try the original bytes first for older recordings of whitespace-padded JSON null.
+            if json_null and request.body is None and request.raw_body_base64 and not self._queues.get(key):
+                canonical = request.model_copy(update={"raw_body_base64": base64.b64encode(b"null").decode()})
+                key = matching_key(canonical, self.match_mode, scope, self.order_scope)
             queue = self._queues.get(key)
             if self._buckets:
                 raw_shape = self._identities.shape(request.body)

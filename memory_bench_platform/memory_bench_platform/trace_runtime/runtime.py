@@ -95,12 +95,16 @@ class _CaptureCounters:
             )
 
 
-def _parse_body(raw: bytes, content_type: str | None, *, precise=False) -> Any:
-    if precise and content_type and "json" in content_type.partition(";")[0].lower():
-        return json.loads(raw, parse_float=_precise_float, parse_constant=_precise_float, object_pairs_hook=unique_object)
+def _parse_evidence(raw, content_type):
+    if "json" in (content_type or "").partition(";")[0].lower():
+        value = json.loads(raw, parse_float=_precise_float, parse_constant=_precise_float, object_pairs_hook=unique_object)
+        return value, value is None
+    return _parse_body(raw, None), False
+
+def _parse_body(raw: bytes, content_type: str | None) -> Any:
     if not raw:
         return None
-    if not precise and content_type and "json" in content_type.lower():
+    if content_type and "json" in content_type.lower():
         try:
             return json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -782,7 +786,7 @@ class TraceRuntime:
         error = False
         try:
             try:
-                evidence = _parse_body(raw_body, headers.get("content-type"), precise=True)
+                evidence, json_null = _parse_evidence(raw_body, headers.get("content-type"))
             except (ValueError, RecursionError, InvalidOperation):
                 error = True
                 handler._send_error(400, "trace_invalid_request_body")
@@ -881,7 +885,7 @@ class TraceRuntime:
                 if getattr(scope, field) != getattr(_scope_from_headers(headers, request_id, request_body), field):
                     raise ValueError("trace_order_scope_redacted")
             matching_request = provider_request.model_copy(update={"path": handler.path, "body": evidence,
-                "raw_body_base64": base64.b64encode(raw_body).decode() if request_body is None and raw_body else None})
+                "raw_body_base64": base64.b64encode(b"null" if json_null else raw_body).decode() if evidence is None and raw_body else None})
             parsed_response = _parse_body(
                 decoded_response_body, response_headers.get("content-type")
             )
@@ -978,7 +982,8 @@ class TraceRuntime:
         config = self._channel_configs[channel_name]
         strict = config.match_mode in ("strict", "fingerprint")
         try:
-            body = _parse_body(raw_body, headers.get("content-type"), precise=strict)
+            content_type = headers.get("content-type")
+            body, json_null = _parse_evidence(raw_body, content_type) if strict else (_parse_body(raw_body, content_type), False)
             public_body = body if strict else redact_json(body, config.redact_json_pointers)
             scope = _scope_from_headers(headers, request_id, body)
         except (ValueError, RecursionError, InvalidOperation):
@@ -993,7 +998,7 @@ class TraceRuntime:
             raw_body_base64=base64.b64encode(raw_body).decode() if strict and body is None and raw_body else None,
         )
         try:
-            record = matcher.match(request, scope, hold_active=True)
+            record = matcher.match(request, scope, hold_active=True, json_null=json_null)
         except Exception:
             matcher.record_error()
             matcher.finish_request()
@@ -1002,7 +1007,7 @@ class TraceRuntime:
             with self._mismatch_lock:
                 if len(self._mismatches) < 10_000:
                     pointers = self._diagnostic_pointers[channel_name]
-                    diagnostic_scope = _scope_from_headers(headers, request_id, redact_json(body, pointers))
+                    scope = _scope_from_headers(headers, request_id, redact_json(body, pointers))
                     self._mismatches.append(
                         {
                             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -1011,10 +1016,10 @@ class TraceRuntime:
                             "matching_key": matching_key(
                                 request,
                                 self._channel_configs[channel_name].match_mode,
-                                diagnostic_scope,
+                                scope,
                                 self._channel_configs[channel_name].order_scope,
                             ),
-                            "scope": redact_json(diagnostic_scope.model_dump(mode="json", exclude_none=True)),
+                            "scope": redact_json(scope.model_dump(mode="json", exclude_none=True)),
                         }
                     )
             try:

@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import base64
-import json
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, StrictInt
+from .identity import _json
 
 
 class TraceScope(BaseModel):
@@ -46,7 +46,7 @@ class ProviderResponse(BaseModel):
             return base64.b64decode(self.raw_body_base64)
         if isinstance(self.body, str):
             return self.body.encode("utf-8")
-        return json.dumps(self.body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return _json(self.body, sort_keys=False).encode("utf-8")
 
 
 class TraceTiming(BaseModel):

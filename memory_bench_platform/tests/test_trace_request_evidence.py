@@ -1,4 +1,5 @@
 import json
+from decimal import Decimal
 from memory_bench_platform import cli
 from memory_bench_platform.trace_runtime.bundle import BundleWriter
 from test_trace_identity import record, changed
@@ -8,6 +9,8 @@ def test_cli_replay_restores_marked_ids(tmp_path):
     raw = json.dumps(record().request.body).replace("0.7", "1e400").encode()
     r = capture_one(tmp_path, "openai-chat-completions", "/v1/chat/completions", raw)
     assert r.matching.key_version.endswith("/4") and str(r.request.body["temperature"]) == "1E+400"
+    r.response.raw_body_base64 = None
+    r.response.body["score"] = Decimal("0.12345678901234567891")
     r.matching.metadata_message = 0
     path = tmp_path / "reviewed"
     writer = BundleWriter(path, bundle_id="b", profile_id="openai-compatible@1",
@@ -21,7 +24,7 @@ def test_cli_replay_restores_marked_ids(tmp_path):
     request.headers["content-type"] = "application/problem+json"
     assert m.match(request, r.scope) is None
     request.headers["content-type"] = "Application/JSON; charset=utf-8"
-    assert b'"id":"msg_bbbbbbbbbbbb"' in m.match(request, r.scope).response.body_bytes()
+    assert m.match(request, r.scope).response.body_bytes() == b'{"id":"msg_bbbbbbbbbbbb","score":0.12345678901234567891}'
     assert r.response.body["id"] == "msg_aaaaaaaaaaaa"
     msg = request.body["messages"][0]
     msg["content"] = msg["content"].replace("b" * 24, "c" * 24)

@@ -153,17 +153,18 @@ def _rewrite(value, replace, layout=None):
             messages[i] = dict(message, content=content)
     return dict(value, messages=messages)
 
-def _json(value):
+def _json(value, *, sort_keys=True):
     try:
-        return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return json.dumps(value, sort_keys=sort_keys, ensure_ascii=False, separators=(",", ":"))
     except TypeError:
         # Only lossless numeric literals take this path. Keep numbers distinct from strings.
         if isinstance(value, Decimal):
             return str(value) if value.as_tuple().exponent else str(value) + ".0"
         if isinstance(value, list):
-            return "[" + ",".join(map(_json, value)) + "]"
+            return "[" + ",".join(_json(v, sort_keys=sort_keys) for v in value) + "]"
         if isinstance(value, dict):
-            return "{" + ",".join(_json(k) + ":" + _json(value[k]) for k in sorted(value)) + "}"
+            keys = sorted(value) if sort_keys else value
+            return "{" + ",".join(_json(k) + ":" + _json(value[k], sort_keys=sort_keys) for k in keys) + "}"
         raise
 
 def _restore_parts(parts, bindings):

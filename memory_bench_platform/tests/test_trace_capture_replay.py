@@ -28,7 +28,7 @@ class _ProviderHandler(BaseHTTPRequestHandler):
         payload = json.loads(request_body)
         if self.path == "/v1/chat/completions":
             response = {
-                "id": "msg_aaaaaaaaaaaa",
+                "id": "chat-1",
                 "choices": [{"message": {"content": "captured"}}],
                 "access_token": "response-token-must-not-be-recorded",
             }
@@ -95,20 +95,13 @@ def _post(url: str, payload: dict | bytes, *, request_id: str) -> tuple[int, byt
 
 
 def capture_one(tmp_path, protocol, path, payload, mode="strict"):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _ProviderHandler)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    channel = TraceChannelConfig(protocol=protocol, match_mode=mode, order_scope="fingerprint",
-                                 upstream_base_url=f"http://127.0.0.1:{server.server_address[1]}")
+    channel = TraceChannelConfig(protocol=protocol, match_mode=mode, order_scope="fingerprint", upstream_base_url="http://localhost")
     capture = TraceRuntime.prepare(TraceRuntimeConfig(mode="capture", profile_id="test", output_path=str(tmp_path / "bundle"),
                                                      channels={"model": channel}))
-    try:
-        with capture.activate() as bindings:
-            _post(bindings.endpoints["model"] + path, payload, request_id="source")
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+    with capture.activate() as bindings, patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
+        response = upstream.return_value.__enter__.return_value
+        response.status, response.headers, response.read.return_value = 200, {"content-type": "application/json"}, b'{"id":"msg_aaaaaaaaaaaa"}'
+        _post(bindings.endpoints["model"] + path, payload, request_id="source")
     assert capture.verify_and_collect().valid
     return load_bundle(tmp_path / "bundle").records["model"][0]
 
@@ -117,6 +110,7 @@ def capture_one(tmp_path, protocol, path, payload, mode="strict"):
     ("openai-embeddings", "/v1/embeddings", {"input": ["https://example.test/?token=alpha"]}),
     ("openai-chat-completions", "/v1/chat/completions", {"messages": [{"role": "user", "content": "https://example.test/?token=alpha"}]}),
     ("openai-chat-completions", "/v1/chat/completions", "hello"),
+    ("openai-chat-completions", "/v1/chat/completions", None),
 ])
 def test_lossy_capture_still_requires_the_original_business_input(tmp_path, protocol, path, data, mode):
     payload = json.dumps(data).encode()
@@ -125,27 +119,24 @@ def test_lossy_capture_still_requires_the_original_business_input(tmp_path, prot
         payload = b'{"n":0.12345678901234567891,' + payload[1:]
         invalid += [(payload.replace(b"alpha", b"beta"), 409), (payload.replace(b"891", b"892"), 409),
                     (b'{"n":0,' + payload[1:], 400), (b'{"nested":{"x":1,"x":2},' + payload[1:], 400)]
-    else:
-        with pytest.raises(HTTPError) as error:
+    elif isinstance(data, str):
+        with pytest.raises(HTTPError, match="HTTP Error 400"):
             capture_one(tmp_path / "invalid", protocol, path, b"hello", mode)
-        assert error.value.code == 400
     capture_one(tmp_path, protocol, path, payload, mode)
     text = (tmp_path / "bundle/model/records.jsonl").read_text()
-    assert "alpha" not in text and (isinstance(data, str) or "[REDACTED]" in text)
+    assert "alpha" not in text and (not isinstance(data, dict) or "[REDACTED]" in text)
     replay = TraceRuntime.prepare(TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test", bundle_path=str(tmp_path / "bundle"), channels={}))
     with replay.activate() as bindings:
-        if isinstance(data, str):
-            with pytest.raises(HTTPError) as wrong:
-                urlopen(Request(bindings.endpoints["model"] + path, b"hello", {"Content-Type": "text/plain"}))
-            assert wrong.value.code == 409
+        if not isinstance(data, dict):
+            with pytest.raises(HTTPError, match="HTTP Error 409"):
+                urlopen(Request(bindings.endpoints["model"] + path, payload.strip(b'"'), {"Content-Type": "text/plain"}))
         for changed, status in invalid:
-            with pytest.raises(HTTPError) as error:
+            with pytest.raises(HTTPError, match=f"HTTP Error {status}"):
                 _post(bindings.endpoints["model"] + path, changed, request_id="different")
-            assert error.value.code == status
-        _post(bindings.endpoints["model"] + path, payload.replace(b"891", b"8910"), request_id="correct")
+        _post(bindings.endpoints["model"] + path, b" " + payload.replace(b"891", b"8910") + b"\n", request_id="correct")
     summary = replay.verify_and_collect()
     snapshot = summary.channels["model"]
-    assert not summary.valid and snapshot.matched == 1 and snapshot.mismatched == (1 if isinstance(data, str) else 2)
+    assert not summary.valid and snapshot.matched == 1 and snapshot.mismatched == (2 if isinstance(data, dict) else 1)
     assert snapshot.errors == sum(code == 400 for _, code in invalid)
 
 
