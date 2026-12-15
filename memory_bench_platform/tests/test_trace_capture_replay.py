@@ -208,6 +208,7 @@ def test_non_strict_capture_only_publishes_valid_evidence(tmp_path, mode, payloa
 @pytest.mark.parametrize("match_mode,kind", [
     ("compat", "embedding"), ("ordered", "embedding"), ("ordered", "decimal"), ("ordered", "string"),
     ("strict", "ndjson"), ("fingerprint", "ndjson"), ("ordered", "ndjson"), ("ordered", "null"),
+    ("ordered", "invalid-null"), ("strict", "jsonl"), ("fingerprint", "jsonl"), ("ordered", "jsonl"),
     ("strict", "gzip"), ("fingerprint", "gzip"), ("ordered", "gzip"), ("ordered", "media"),
     ("strict", "multipart"), ("fingerprint", "multipart"), ("ordered", "multipart"),
 ])
@@ -236,9 +237,14 @@ def test_body_matching_replays_in_reverse_order(tmp_path, match_mode, kind):
                 elif kind == "ndjson":
                     headers = {"Content-Type": "application/x-ndjson", "Content-Encoding": "gzip"}
                     payload = gzip.compress(b'{"password":"private"}\n' + data + b"\n")
-                elif kind == "null":
+                elif kind == "jsonl":
+                    headers = {"Content-Type": "application/x-ndjson"}
+                    payload = b'{"password":"private"}' + (b"\n" if size == 1 else b"\r\n")
+                elif kind in ("null", "invalid-null"):
                     headers = {"Content-Type": "application/json"}
-                    payload = b"" if size == 1 else b"null"
+                    payload = b"" if kind == "null" else b"\vnull"
+                    if size == 2:
+                        payload = b"null" if mode == "capture" else b" null\r\n"
                 else:
                     headers = {"Content-Type": "application/json", "Content-Encoding": "deflate"}
                     if kind == "string":
@@ -260,6 +266,8 @@ def test_body_matching_replays_in_reverse_order(tmp_path, match_mode, kind):
             response.read.side_effect = [b'%d\n{"password":"private"}\n' % i for i in (1, 2)]
         check("capture", [1, 2], output_path=bundle)
     assert b"private" not in (tmp_path / "bundle/model/records.jsonl").read_bytes()
+    if kind == "jsonl":
+        channel.match_mode = "ordered"
     check("replay-zero-delay", [2, 1], bundle_path=bundle)
 
 

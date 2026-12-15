@@ -25,6 +25,10 @@ def content_encoding(headers: dict[str, str]) -> str:
     return next((v.strip().lower() for k, v in headers.items() if k.lower() == "content-encoding"), "")
 
 
+def single_json(media: str) -> bool:
+    return media.endswith(("/json", "/x-json", "+json"))
+
+
 def _media_parameters(content_type, media, suffix):
     if not suffix:
         return ()
@@ -34,7 +38,7 @@ def _media_parameters(content_type, media, suffix):
     message = Message()
     message["Content-Type"] = content_type
     params = [(k, v.lower() if k == "charset" else v) for k, v in message.get_params()[1:]]
-    if media.endswith(("/json", "/x-json", "+json")) and sum(k == "charset" for k, _ in params) == 1:
+    if single_json(media) and sum(k == "charset" for k, _ in params) == 1:
         params = [pair for pair in params if pair != ("charset", "utf-8")]
     return tuple(sorted(params, key=lambda pair: pair[0]))
 
@@ -89,8 +93,9 @@ _EVIDENCE = {"1": ("metadata",), "2": ("digest",), "3": ("digest", "metadata", "
              "5": ("digest", "metadata", "reviewed", "typed", "precise", "parameters", "precise_ordered")}
 
 _EVIDENCE["6"] = _EVIDENCE["5"] + ("encoding",)
-KEY_VERSION = "7"
-CURRENT_EVIDENCE = _EVIDENCE["6"] + ("opaque_body",)
+_EVIDENCE["7"] = _EVIDENCE["6"] + ("opaque_body",)
+KEY_VERSION = "8"
+CURRENT_EVIDENCE = _EVIDENCE["7"] + ("ordered_stream_bytes",)
 _EVIDENCE[KEY_VERSION] = CURRENT_EVIDENCE
 
 

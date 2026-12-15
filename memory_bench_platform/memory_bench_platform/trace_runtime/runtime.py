@@ -43,6 +43,7 @@ from .protocol import (
     TraceTiming,
     content_encoding,
     representation_headers,
+    single_json,
 )
 from .redaction import redact_bytes, redact_headers, redact_json
 
@@ -100,18 +101,27 @@ class _CaptureCounters:
             )
 
 
-def _strict_body(raw, content_type):
-    media_type = (content_type or "").partition(";")[0].strip().lower()
-    if media_type.endswith(("/json", "/x-json", "+json")):
-        value = json.loads(raw, parse_float=_precise_float, parse_constant=_precise_float, object_pairs_hook=unique_object)
-        return value, value is None
-    if "json" in media_type:
-        # Keep JSON streams opaque. Only the digest of the original bytes is archived.
+def _request_body(raw, content_type, *, strict, ordered=False, parse_stream=False):
+    media = (content_type or "").partition(";")[0].strip().lower()
+    if "json" not in (media if strict else (content_type or "").lower()):
+        return _parse_body(raw, None), False
+    if "json" in media and not single_json(media) and (strict or ordered and not parse_stream):
+        # A JSON stream is byte evidence even when it contains just one value.
         return None, False
-    return _parse_body(raw, None), False
+    try:
+        if strict or ordered:
+            value = json.loads(raw, parse_float=_precise_float, parse_constant=_precise_float,
+                               object_pairs_hook=unique_object if strict else None)
+        else:
+            value = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        if strict:
+            raise
+        return None, False
+    return value, value is None
 
 
-def _parse_request(raw, headers, config):
+def _parse_request(raw, headers, config, *, parse_stream=False):
     strict = config.match_mode in ("strict", "fingerprint")
     encoding = content_encoding(headers)
     ordered_body = config.match_mode == "ordered" and config.order_scope == "fingerprint"
@@ -130,11 +140,8 @@ def _parse_request(raw, headers, config):
         return None, None, False
     else:
         decoded, _ = _decode_response_body(raw, encoding, config.max_body_bytes, request=True)
-    content_type = headers.get("content-type")
-    if strict:
-        return decoded, *_strict_body(decoded, content_type)
-    body = _parse_body(decoded, content_type, precise=ordered_body, request=True)
-    return decoded, body, body is None and decoded.strip() == b"null"
+    return decoded, *_request_body(decoded, headers.get("content-type"), strict=strict,
+                                   ordered=ordered_body, parse_stream=parse_stream)
 
 
 def _matching_request(recorded, path, decoded, headers, body, json_null, strict) -> ProviderRequest | None:
@@ -145,7 +152,7 @@ def _matching_request(recorded, path, decoded, headers, body, json_null, strict)
         # Permissive capture may still supply evidence for later strict replay.
         # Never derive it from the permissive parser's lossy result.
         try:
-            body, json_null = _strict_body(decoded, headers.get("content-type"))
+            body, json_null = _request_body(decoded, headers.get("content-type"), strict=True)
         except (ValueError, RecursionError, InvalidOperation, OverflowError):
             return None
     raw = b"null" if json_null else decoded
@@ -157,18 +164,14 @@ def _matching_request(recorded, path, decoded, headers, body, json_null, strict)
     })
 
 
-def _parse_body(raw: bytes, content_type: str | None, *, precise=False, request=False) -> Any:
+def _parse_body(raw: bytes, content_type: str | None) -> Any:
     if not raw:
         return None
     if content_type and "json" in content_type.lower():
         try:
-            if precise:
-                return json.loads(raw, parse_float=_precise_float, parse_constant=_precise_float)
             return json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError):
-            if request:
-                # A JSON stream or malformed document cannot be redacted as plain text.
-                return None
+            pass
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -1082,23 +1085,23 @@ class TraceRuntime:
         request_id = headers.get("x-request-id") or str(uuid.uuid4())
         config = self._channel_configs[channel_name]
         strict = config.match_mode in ("strict", "fingerprint")
-        try:
-            raw_body, body, json_null = _parse_request(raw_body, headers, config)
-            public_body = body if strict else redact_json(body, config.redact_json_pointers)
-            if config.match_mode == "compat":
-                validate_compat_body(config.protocol, public_body)
-            scope = _scope_from_headers(headers, request_id, body)
-        except (ValueError, RecursionError, InvalidOperation, OverflowError) as exc:
-            matcher.record_error()
-            return handler._send_error(413 if isinstance(exc, OverflowError) else 400, "trace_invalid_request_body")
         request = ProviderRequest(
             method="POST",
             path=handler.path if strict else redact_json(handler.path),
             headers=representation_headers(headers) if strict else redact_headers(headers),
-            body=public_body,
-            body_sha256=body_digest(raw_body, body, json_null),
-            raw_body_base64=base64.b64encode(raw_body).decode() if strict and body is None and raw_body else None,
         )
+        try:
+            raw_body, body, json_null = _parse_request(raw_body, headers, config, parse_stream=matcher.parses_stream(request))
+            request.body = body if strict else redact_json(body, config.redact_json_pointers)
+            if config.match_mode == "compat":
+                validate_compat_body(config.protocol, request.body)
+            scope = _scope_from_headers(headers, request_id, body)
+        except (ValueError, RecursionError, InvalidOperation, OverflowError) as exc:
+            matcher.record_error()
+            return handler._send_error(413 if isinstance(exc, OverflowError) else 400, "trace_invalid_request_body")
+        request.body_sha256 = body_digest(raw_body, body, json_null)
+        if strict and body is None and raw_body:
+            request.raw_body_base64 = base64.b64encode(raw_body).decode()
         try:
             record = matcher.match(request, scope, hold_active=True, json_null=json_null)
         except Exception:

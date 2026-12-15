@@ -5,12 +5,13 @@ from dataclasses import dataclass
 import base64
 import hashlib
 import json
+import re
 from threading import Lock
 from typing import Iterable, Literal
 
 from memory_bench_platform.protocol import TraceCounterSnapshot
 
-from .protocol import CURRENT_EVIDENCE, ProviderRequest, TraceRecord, TraceScope
+from .protocol import CURRENT_EVIDENCE, ProviderRequest, TraceRecord, TraceScope, single_json
 from . import identity
 from .json_codec import _json
 from .redaction import redact_json
@@ -82,22 +83,25 @@ def _body_request(record, ordered):
             raise ValueError(missing)
         return req
     media, _, encoding = req.representation()
-    single_json = media.endswith(("/json", "/x-json", "+json"))
     if req.body is None and req.raw_body_base64 is not None:
         return req
     if req.body is None:
         # Older captures dropped compressed or binary bytes. A null digest can
         # still prove a JSON null, but the archived None alone cannot.
-        if ordered and proof and proof.request_key and single_json:
+        if ordered and proof and proof.request_key and single_json(media):
             null = req.model_copy(update={"raw_body_base64": base64.b64encode(b"null").decode()})
             if matching_key(null, "strict", record.scope) == _stored(record, proof.request_key):
                 return null
-        if ordered and encoding in ("", "identity") and req.headers.get("content-length") == "0":
+        # The legacy reader consumed zero bytes without either framing header.
+        headers = {k.lower(): v for k, v in req.headers.items()}
+        length = headers.get("content-length", "0").strip()
+        if (ordered and encoding in ("", "identity") and "transfer-encoding" not in headers
+                and re.fullmatch("0+", length)):
             return req.model_copy(update={"body_sha256": body_digest(b"", None, False)})
         raise ValueError(missing)
     if "json" not in media:
         return req
-    if single_json:
+    if single_json(media):
         # A /1 JSON string may equally have been an unparseable, unquoted body.
         if isinstance(req.body, str) and not (proof and proof.request_key):
             raise ValueError(missing)
@@ -168,7 +172,9 @@ def matching_key(
         if order_scope == "global":
             return "global"
         fields = {"path": request.path, "body": body}
-        if body is None:
+        if body is None or request.body_sha256:
+            # A root redaction may have replaced the opaque body with a marker.
+            fields["body"] = None
             fields["body_sha256"] = request.body_sha256 or body_digest(
                 base64.b64decode(request.raw_body_base64 or "", validate=True), None, False)
         return _typed(request, _digest(fields))
@@ -221,6 +227,7 @@ class ReplayMatcher:
         self._queues: dict[str, deque[_QueueEntry]] = defaultdict(deque)
         self._buckets, self._identity_index = {}, defaultdict(dict)
         self._legacy_order_keys = set()
+        self._parsed_streams, byte_streams = set(), set()
         precise_orders = []
         loaded = 0
         for record in records:
@@ -246,7 +253,18 @@ class ReplayMatcher:
                     request = _body_request(record, ordered_body)
                 key = matching_key(request, match_mode, record.scope, order_scope)
             if ordered_body:
-                if not record.evidence or record.precise_request(recorded_order_scope or order_scope):
+                precise = record.precise_request(recorded_order_scope or order_scope)
+                representation = request.representation()
+                media = representation[0]
+                if "json" in media and not single_json(media):
+                    # Older ordered and scope-only captures parsed single-line streams.
+                    strict = record.matching and record.matching.mode in ("strict", "fingerprint")
+                    byte_key = "opaque_body" if strict else "ordered_stream_bytes"
+                    if precise and byte_key in record.evidence:
+                        byte_streams.add((request.path, representation))
+                    else:
+                        self._parsed_streams.add((request.path, representation))
+                if not record.evidence or precise:
                     precise_orders.append(record.request)
                 elif _has_float(record.request.body):
                     self._legacy_order_keys.add(key)
@@ -257,11 +275,16 @@ class ReplayMatcher:
                     self._index(key, record)
             self._queues[key].append(_QueueEntry(record=record, remaining=copies))
             loaded += copies
+        if byte_streams & self._parsed_streams:
+            raise ValueError("ambiguous ordered JSON stream formats; re-record this channel")
         # A rounded key shared by both formats cannot safely select either queue.
         if self._legacy_order_keys and any(self._legacy_order_key(req) in self._legacy_order_keys for req in precise_orders):
             raise ValueError("ambiguous ordered fingerprints across trace versions; re-record this channel")
         self._counters = _Counters(loaded=loaded)
         self._lock = Lock()
+
+    def parses_stream(self, request):
+        return bool(self._parsed_streams) and (request.path, request.representation()) in self._parsed_streams
 
     def _legacy_order_key(self, request):
         rounded = request.model_copy(update={"body": json.loads(_json(request.body))})
