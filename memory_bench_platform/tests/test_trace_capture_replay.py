@@ -96,12 +96,12 @@ def _post(url: str, payload: dict, *, request_id: str) -> tuple[int, bytes]:
 
 def capture_one(tmp_path, protocol, path, payload, mode="strict"):
     channel = TraceChannelConfig(protocol=protocol, match_mode=mode, order_scope="fingerprint", upstream_base_url="http://localhost")
-    capture = TraceRuntime.prepare(TraceRuntimeConfig(mode="capture", profile_id="test", output_path=str(tmp_path / "bundle"),
-                                                     channels={"model": channel}))
+    capture = TraceRuntime.prepare(TraceRuntimeConfig(mode="capture", profile_id="test", output_path=str(tmp_path / "bundle"), channels={"model": channel}))
     with capture.activate() as bindings, patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
         response = upstream.return_value.__enter__.return_value
         response.status, response.headers, response.read.return_value = 200, {"content-type": "application/json"}, b'{"id":"msg_aaaaaaaaaaaa"}'
-        urlopen(Request(bindings.endpoints["model"] + path, gzip.compress(payload), {"Content-Type": "application/json", "Content-Encoding": "gzip"}), timeout=5).read()
+        compressed = gzip.compress(payload[:1]) + gzip.compress(payload[1:])
+        urlopen(Request(bindings.endpoints["model"] + path, compressed, {"Content-Type": "application/json", "Content-Encoding": "gzip"}), timeout=5).read()
     assert capture.verify_and_collect().valid
     with patch.object(Path, "read_bytes", side_effect=AssertionError("expected streaming JSONL")):
         return load_bundle(tmp_path / "bundle").records["model"][0]
@@ -130,14 +130,14 @@ def test_lossy_capture_still_requires_the_original_business_input(tmp_path, prot
     with replay.activate() as bindings:
         url = bindings.endpoints["model"] + path
         invalid.append((payload.strip(b'"'), 409, {"Content-Type": "text/plain"}))
-        invalid.append((payload, 400, {"Content-Encoding": "gzip"}))
+        compressed = gzip.compress(b" " + payload.replace(b"891", b"8910")) + gzip.compress(b"\n")
+        invalid.extend((raw, 400, {"Content-Encoding": "gzip"}) for raw in (payload, compressed[:-1], compressed + b"x"))
         for changed, status, headers in invalid:
             with pytest.raises(HTTPError, match=f"HTTP Error {status}"):
                 urlopen(Request(url, changed, {"Content-Type": "application/json", **headers}), timeout=5)
-        urlopen(Request(url, b" " + payload.replace(b"891", b"8910") + b"\n", {"Content-Type": "application/json"}), timeout=5).read()
+        urlopen(Request(url, compressed, {"Content-Type": "application/json", "Content-Encoding": "gzip"}), timeout=5).read()
     summary = replay.verify_and_collect()
-    snapshot = summary.channels["model"]
-    assert not summary.valid and snapshot.matched == 1 and snapshot.mismatched == sum(code == 409 for _, code, _ in invalid)
+    assert not summary.valid and (snapshot := summary.channels["model"]).matched == 1 and snapshot.mismatched == sum(code == 409 for _, code, _ in invalid)
     assert snapshot.errors == sum(code == 400 for _, code, _ in invalid)
 
 def test_chat_and_embedding_capture_then_replay(tmp_path: Path):
@@ -512,6 +512,7 @@ def test_trace_runtime_accepts_chunked_request_body():
     runtime = TraceRuntime.prepare(
         TraceRuntimeConfig(
             mode="mock-fixed",
+            drain_timeout_seconds=2,
             profile_id="openai-compatible@1",
             channels={
                 "embedding": TraceChannelConfig(
@@ -536,7 +537,7 @@ def test_trace_runtime_accepts_chunked_request_body():
         )
         response = connection.getresponse()
         payload = json.loads(response.read())
-        connection.close()
+    connection.close()
 
     assert response.status == 200
     assert len(payload["data"]) == 1
@@ -744,14 +745,9 @@ def test_trace_runtime_stop_waits_for_active_capture_request(tmp_path: Path):
     assert entered.wait(timeout=5)
 
     server = runtime._servers["embedding"]
-    waiting, acquire = Event(), server._slots.acquire
-    def wait_for_slot(**kwargs):
-        waiting.set()
-        return acquire(**kwargs)
-    server._slots.acquire = wait_for_slot
     second = Thread(target=_post, args=(endpoint, {"model": "embed", "input": ["two"]}), kwargs={"request_id": "capture-two"})
     second.start()
-    assert waiting.wait(2) and server._queued == 1
+    assert server._queued.wait(2)
     stop_thread = Thread(target=runtime.stop)
     stop_thread.start()
     assert server._stopping.wait(2)

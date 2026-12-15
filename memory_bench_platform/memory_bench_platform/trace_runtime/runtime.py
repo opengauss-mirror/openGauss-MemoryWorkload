@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import InvalidOperation
@@ -10,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import socket
 from threading import BoundedSemaphore, Condition, Event, Lock, Thread
 import time
 from types import TracebackType
@@ -125,6 +127,13 @@ def _decode_response_body(
         return raw, False
     if encoding != "gzip":
         raise ValueError(f"unsupported upstream content encoding: {encoding}")
+    decoded, tail = _gzip_member(raw, max_body_bytes)
+    while request and tail:
+        member, tail = _gzip_member(tail, max_body_bytes - len(decoded))
+        decoded.extend(member)
+    return bytes(decoded), True
+
+def _gzip_member(raw, max_body_bytes):
     decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
     try:
         decoded = bytearray(decoder.decompress(raw, max_body_bytes + 1))
@@ -135,9 +144,9 @@ def _decode_response_body(
         raise ValueError("invalid gzip upstream response") from exc
     if len(decoded) > max_body_bytes:
         raise OverflowError("decompressed upstream response exceeds trace limit")
-    if not decoder.eof or request and decoder.unused_data:
+    if not decoder.eof:
         raise ValueError("incomplete gzip upstream response")
-    return bytes(decoded), True
+    return decoded, decoder.unused_data
 
 
 def _scope_from_headers(
@@ -301,11 +310,10 @@ def _stream_frame(
     )
 
 
+@dataclass
 class _HeaderReader:
     """http.client accepts EOF as a header terminator; model accesses must be complete."""
-    def __init__(self, reader):
-        self.reader = reader
-
+    reader: Any
     def readline(self, limit=-1):
         line = self.reader.readline(limit)
         if not line.endswith(b"\n") and (limit < 0 or len(line) < limit):
@@ -331,6 +339,7 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             with self.server._drain:
+                self.server._idle.discard(self.connection)
                 self.server._busy.add(self.connection)
             self._requestline_pending = True
             super().handle_one_request()
@@ -343,28 +352,25 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
                 self.runtime._record_request_error(self.channel_name)
             with self.server._drain:
                 self.server._busy.discard(self.connection)
+                self.close_connection |= self.server._stopping.is_set()
+                if not self.close_connection:
+                    self.server._idle.add(self.connection)
 
     def parse_request(self):
-        self._requestline_pending = False
-        reader = self.rfile
+        if not self.raw_requestline.endswith(b"\n") or not self.raw_requestline.strip():
+            raise ConnectionError("invalid request line")
+        self.rfile = _HeaderReader(self.rfile)
         try:
-            if not self.raw_requestline.endswith(b"\n") or not self.raw_requestline.strip():
-                raise ConnectionError("invalid request line")
-            self.rfile = _HeaderReader(reader)
-            return super().parse_request()
-        except OSError:
-            self.close_connection = True
-            self.runtime._record_request_error(self.channel_name)
-            return False
+            parsed = super().parse_request()
+            self._requestline_pending = False
+            return parsed
         finally:
-            self.rfile = reader
+            self.rfile = self.rfile.reader
 
     def do_GET(self) -> None:
         if "transfer-encoding" in self.headers or any(
                 value.strip() != "0" for value in self.headers.get_all("content-length", [])):
-            self.close_connection = True
-            self.send_error(400, "Control requests must have no body")
-            return
+            return self.send_error(400, "Control requests must have no body")
         with self.server._drain:
             self.server._busy.discard(self.connection)
         if self.path == "/info" and self.channel_name in getattr(self.runtime, "model_info", {}):
@@ -384,7 +390,7 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
             with self.server._drain:
                 snapshot = self.runtime._channel_snapshot(self.channel_name)
                 snapshot.active = max(snapshot.active, len(self.server._busy))
-                snapshot.queued += self.server._queued
+                snapshot.queued += self.server._queued.is_set()
             body = snapshot.model_dump_json().encode()
             self.send_response(200)
             self.send_header("content-type", "application/json")
@@ -396,12 +402,10 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
         self._send_error(404, "trace_endpoint_not_found")
 
     def send_error(self, code, message=None, explain=None):
-        self._requestline_pending = False
+        self._requestline_pending, self.close_connection = False, True
         self.runtime._record_request_error(self.channel_name)
-        try:
+        with suppress(OSError):
             super().send_error(code, message, explain)
-        except OSError:
-            self.close_connection = True
 
     def do_POST(self) -> None:
         headers = {key.lower(): value for key, value in self.headers.items()}
@@ -491,30 +495,24 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     def __init__(self, *args: Any, concurrency: int, **kwargs: Any):
         self._slots = BoundedSemaphore(concurrency)
-        self._stopping = Event()
-        self._deadline = float("inf")
+        self._stopping, self._deadline = Event(), float("inf")
         self._drain = Condition()
         self._active_requests = 0
         self._timed_out = False
-        self._busy, self._queued = set(), 0
+        self._busy, self._idle, self._queued = set(), set(), Event()
         super().__init__(*args, **kwargs)
 
     def process_request(self, request: Any, client_address: Any) -> None:
+        self._queued.set()  # Only the accept loop waits for a worker.
+        while not (acquired := self._slots.acquire(timeout=0.05)) and time.monotonic() < self._deadline:
+            pass
         with self._drain:
-            self._queued += 1
-        while time.monotonic() < self._deadline:
-            if self._slots.acquire(timeout=0.05):
-                if time.monotonic() < self._deadline:
-                    break
-                self._slots.release()
-        else:
-            with self._drain:
-                self._queued -= 1
+            self._queued.clear()
+            if time.monotonic() >= self._deadline:
+                if acquired:
+                    self._slots.release()
                 self._timed_out = True
-            self.shutdown_request(request)
-            return
-        with self._drain:
-            self._queued -= 1
+                return self.shutdown_request(request)
             self._busy.add(request)
             self._active_requests += 1
         try:
@@ -529,7 +527,11 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def shutdown(self, deadline=0):
         self._deadline = deadline
-        self._stopping.set()
+        with self._drain:
+            self._stopping.set()
+            for conn in self._idle:
+                with suppress(OSError):
+                    conn.shutdown(socket.SHUT_RD)
         super().shutdown()
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
@@ -537,8 +539,8 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             with self._drain:
-                if self._stopping.is_set() and time.monotonic() >= self._deadline:
-                    self._timed_out = True
+                self._timed_out |= time.monotonic() >= self._deadline
+                self._idle.discard(request)
                 self._busy.discard(request)
                 self._active_requests -= 1
                 self._drain.notify_all()
