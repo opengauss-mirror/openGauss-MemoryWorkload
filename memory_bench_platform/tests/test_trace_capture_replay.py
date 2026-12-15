@@ -77,8 +77,8 @@ class _GzipProviderHandler(BaseHTTPRequestHandler):
         return
 
 
-def _post(url: str, payload: dict | bytes, *, request_id: str) -> tuple[int, bytes]:
-    body = payload if isinstance(payload, bytes) else json.dumps(payload, separators=(",", ":")).encode()
+def _post(url: str, payload: dict, *, request_id: str) -> tuple[int, bytes]:
+    body = json.dumps(payload, separators=(",", ":")).encode()
     request = Request(
         url,
         data=body,
@@ -101,7 +101,7 @@ def capture_one(tmp_path, protocol, path, payload, mode="strict"):
     with capture.activate() as bindings, patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
         response = upstream.return_value.__enter__.return_value
         response.status, response.headers, response.read.return_value = 200, {"content-type": "application/json"}, b'{"id":"msg_aaaaaaaaaaaa"}'
-        _post(bindings.endpoints["model"] + path, payload, request_id="source")
+        urlopen(Request(bindings.endpoints["model"] + path, gzip.compress(payload), {"Content-Type": "application/json", "Content-Encoding": "gzip"}), timeout=5).read()
     assert capture.verify_and_collect().valid
     return load_bundle(tmp_path / "bundle").records["model"][0]
 
@@ -114,11 +114,11 @@ def capture_one(tmp_path, protocol, path, payload, mode="strict"):
 ])
 def test_lossy_capture_still_requires_the_original_business_input(tmp_path, protocol, path, data, mode):
     payload = json.dumps(data).encode()
-    invalid = [(b"hello", 400), (b"NaN", 400), (b"", 400)]
+    invalid = [(raw, 400, {}) for raw in (b"hello", b"NaN", b"")]
     if isinstance(data, dict):
         payload = b'{"n":0.12345678901234567891,' + payload[1:]
-        invalid += [(payload.replace(b"alpha", b"beta"), 409), (payload.replace(b"891", b"892"), 409),
-                    (b'{"n":0,' + payload[1:], 400), (b'{"nested":{"x":1,"x":2},' + payload[1:], 400)]
+        invalid += [(payload.replace(b"alpha", b"beta"), 409, {}), (payload.replace(b"891", b"892"), 409, {}),
+                    (b'{"n":0,' + payload[1:], 400, {}), (b'{"nested":{"x":1,"x":2},' + payload[1:], 400, {})]
     elif isinstance(data, str):
         with pytest.raises(HTTPError, match="HTTP Error 400"):
             capture_one(tmp_path / "invalid", protocol, path, b"hello", mode)
@@ -127,17 +127,17 @@ def test_lossy_capture_still_requires_the_original_business_input(tmp_path, prot
     assert "alpha" not in text and (not isinstance(data, dict) or "[REDACTED]" in text)
     replay = TraceRuntime.prepare(TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test", bundle_path=str(tmp_path / "bundle"), channels={}))
     with replay.activate() as bindings:
-        if not isinstance(data, dict):
-            with pytest.raises(HTTPError, match="HTTP Error 409"):
-                urlopen(Request(bindings.endpoints["model"] + path, payload.strip(b'"'), {"Content-Type": "text/plain"}))
-        for changed, status in invalid:
+        url = bindings.endpoints["model"] + path
+        invalid.append((payload.strip(b'"'), 409, {"Content-Type": "text/plain"}))
+        invalid.append((payload, 400, {"Content-Encoding": "gzip"}))
+        for changed, status, headers in invalid:
             with pytest.raises(HTTPError, match=f"HTTP Error {status}"):
-                _post(bindings.endpoints["model"] + path, changed, request_id="different")
-        _post(bindings.endpoints["model"] + path, b" " + payload.replace(b"891", b"8910") + b"\n", request_id="correct")
+                urlopen(Request(url, changed, {"Content-Type": "application/json", **headers}), timeout=5)
+        urlopen(Request(url, b" " + payload.replace(b"891", b"8910") + b"\n", {"Content-Type": "application/json"}), timeout=5).read()
     summary = replay.verify_and_collect()
     snapshot = summary.channels["model"]
-    assert not summary.valid and snapshot.matched == 1 and snapshot.mismatched == (2 if isinstance(data, dict) else 1)
-    assert snapshot.errors == sum(code == 400 for _, code in invalid)
+    assert not summary.valid and snapshot.matched == 1 and snapshot.mismatched == sum(code == 409 for _, code, _ in invalid)
+    assert snapshot.errors == sum(code == 400 for _, code, _ in invalid)
 
 
 def test_chat_and_embedding_capture_then_replay(tmp_path: Path):

@@ -95,11 +95,13 @@ class _CaptureCounters:
             )
 
 
-def _parse_evidence(raw, content_type):
-    if "json" in (content_type or "").partition(";")[0].lower():
+def _parse_evidence(raw, headers, config, strict=True):
+    raw, _ = _decode_response_body(raw, headers.get("content-encoding"), config.max_body_bytes, request=True)
+    content_type = headers.get("content-type")
+    if strict and "json" in (content_type or "").partition(";")[0].lower():
         value = json.loads(raw, parse_float=_precise_float, parse_constant=_precise_float, object_pairs_hook=unique_object)
-        return value, value is None
-    return _parse_body(raw, None), False
+        return raw, value, value is None
+    return raw, _parse_body(raw, None if strict else content_type), False
 
 def _parse_body(raw: bytes, content_type: str | None) -> Any:
     if not raw:
@@ -116,7 +118,7 @@ def _parse_body(raw: bytes, content_type: str | None) -> Any:
 
 
 def _decode_response_body(
-    raw: bytes, content_encoding: str | None, max_body_bytes: int
+    raw: bytes, content_encoding: str | None, max_body_bytes: int, *, request=False
 ) -> tuple[bytes, bool]:
     encoding = (content_encoding or "identity").strip().lower()
     if encoding in {"", "identity"}:
@@ -133,7 +135,7 @@ def _decode_response_body(
         raise ValueError("invalid gzip upstream response") from exc
     if len(decoded) > max_body_bytes:
         raise OverflowError("decompressed upstream response exceeds trace limit")
-    if not decoder.eof:
+    if not decoder.eof or request and decoder.unused_data:
         raise ValueError("incomplete gzip upstream response")
     return bytes(decoded), True
 
@@ -195,8 +197,7 @@ def _split_sse_frames(raw: bytes) -> list[bytes]:
 
 def _read_request_body(handler: BaseHTTPRequestHandler, max_bytes: int) -> bytes:
     transfer_encoding = handler.headers.get("transfer-encoding", "").strip().lower()
-    if (len(handler.headers.get_all("content-type", [])) > 1 or len(handler.headers.get_all("content-length", [])) > 1
-            or len(handler.headers.get_all("transfer-encoding", [])) > 1
+    if (any(len(handler.headers.get_all(h, [])) > 1 for h in ("content-type", "content-encoding", "content-length", "transfer-encoding"))
             or "transfer-encoding" in handler.headers and (transfer_encoding != "chunked" or "content-length" in handler.headers)):
         raise ValueError("unsupported transfer-encoding")
     if "chunked" in transfer_encoding:
@@ -786,10 +787,10 @@ class TraceRuntime:
         error = False
         try:
             try:
-                evidence, json_null = _parse_evidence(raw_body, headers.get("content-type"))
-            except (ValueError, RecursionError, InvalidOperation):
+                decoded, evidence, json_null = _parse_evidence(raw_body, headers, config)
+            except (ValueError, RecursionError, InvalidOperation, OverflowError) as exc:
                 error = True
-                handler._send_error(400, "trace_invalid_request_body")
+                handler._send_error(413 if isinstance(exc, OverflowError) else 400, "trace_invalid_request_body")
                 return
             forwarded_headers = {
                 key: value
@@ -871,7 +872,7 @@ class TraceRuntime:
                 recorded_response_headers.pop("content-encoding", None)
                 recorded_response_headers.pop("content-length", None)
             duration_ms = (time.monotonic() - started) * 1000
-            request_body = evidence if config.match_mode in ("strict", "fingerprint") else _parse_body(raw_body, headers.get("content-type"))
+            request_body = evidence if config.match_mode in ("strict", "fingerprint") else _parse_body(decoded, headers.get("content-type"))
             provider_request = ProviderRequest(
                 method="POST",
                 path=redact_json(handler.path),
@@ -885,7 +886,7 @@ class TraceRuntime:
                 if getattr(scope, field) != getattr(_scope_from_headers(headers, request_id, request_body), field):
                     raise ValueError("trace_order_scope_redacted")
             matching_request = provider_request.model_copy(update={"path": handler.path, "body": evidence,
-                "raw_body_base64": base64.b64encode(b"null" if json_null else raw_body).decode() if evidence is None and raw_body else None})
+                "raw_body_base64": base64.b64encode(b"null" if json_null else decoded).decode() if evidence is None and decoded else None})
             parsed_response = _parse_body(
                 decoded_response_body, response_headers.get("content-type")
             )
@@ -982,13 +983,12 @@ class TraceRuntime:
         config = self._channel_configs[channel_name]
         strict = config.match_mode in ("strict", "fingerprint")
         try:
-            content_type = headers.get("content-type")
-            body, json_null = _parse_evidence(raw_body, content_type) if strict else (_parse_body(raw_body, content_type), False)
+            raw_body, body, json_null = _parse_evidence(raw_body, headers, config, strict)
             public_body = body if strict else redact_json(body, config.redact_json_pointers)
             scope = _scope_from_headers(headers, request_id, body)
-        except (ValueError, RecursionError, InvalidOperation):
+        except (ValueError, RecursionError, InvalidOperation, OverflowError) as exc:
             matcher.record_error()
-            handler._send_error(400, "trace_invalid_request_body")
+            handler._send_error(413 if isinstance(exc, OverflowError) else 400, "trace_invalid_request_body")
             return
         request = ProviderRequest(
             method="POST",
