@@ -36,6 +36,7 @@ class TraceChannelConfig(BaseModel):
     idle_connection_timeout_seconds: float = Field(
         default=30, gt=0, allow_inf_nan=False
     )
+    identity_policy: Literal["ogmemory-ids/1", "ogmemory-ids/2"] | None = None
     max_body_bytes: int = Field(default=16 * 1024 * 1024, gt=0)
     redact_json_pointers: list[str] = Field(default_factory=list)
 
@@ -54,6 +55,7 @@ class TraceChannelConfig(BaseModel):
 
 
 class TraceRuntimeConfig(BaseModel):
+    bind_host: str = "127.0.0.1"
     mode: TraceMode
     deployment: Literal["managed", "external"] = "managed"
     profile_id: str

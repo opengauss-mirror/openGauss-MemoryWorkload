@@ -4,7 +4,7 @@ import base64
 import json
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 
 class TraceScope(BaseModel):
@@ -58,6 +58,11 @@ class TraceMatching(BaseModel):
     mode: Literal["strict", "fingerprint", "compat", "ordered"]
     key_version: str
     key: str
+    request_key: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
+    fingerprint_key: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
+    identity_key: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
+    redact_json_pointers: tuple[str, ...] = ()
+    metadata_lines: tuple[StrictInt, ...] = ()
 
 
 class TraceRedaction(BaseModel):

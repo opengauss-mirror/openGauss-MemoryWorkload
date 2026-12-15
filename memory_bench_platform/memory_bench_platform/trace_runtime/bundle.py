@@ -5,6 +5,7 @@ import binascii
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -191,11 +192,14 @@ class BundleWriter:
                 shutil.rmtree(self._temp_path)
 
 
-def load_bundle(path: Path) -> LoadedBundle:
+def load_bundle(path: Path, *, _file_hashes=None) -> LoadedBundle:
     manifest_path = path / "manifest.json"
     try:
+        raw_manifest = manifest_path.read_bytes() if _file_hashes is not None else None
+        if _file_hashes is not None:
+            _file_hashes["manifest.json"] = hashlib.sha256(raw_manifest).hexdigest()
         manifest = TraceBundleManifest.model_validate_json(
-            manifest_path.read_text(encoding="utf-8")
+            raw_manifest if raw_manifest is not None else manifest_path.read_text(encoding="utf-8")
         )
     except (OSError, ValidationError, ValueError) as exc:
         raise ValueError(f"invalid trace bundle manifest: {exc}") from exc
@@ -211,14 +215,17 @@ def load_bundle(path: Path) -> LoadedBundle:
             raise ValueError(f"trace records path escapes bundle root: {channel.records}") from exc
         if not records_path.is_file():
             raise ValueError(f"trace records file does not exist: {channel.records}")
-        actual_sha256 = _sha256(records_path)
+        raw_records = records_path.read_bytes()
+        actual_sha256 = hashlib.sha256(raw_records).hexdigest()
+        if _file_hashes is not None:
+            _file_hashes[Path(channel.records).as_posix()] = actual_sha256
         if actual_sha256 != channel.sha256:
             raise ValueError(
                 f"trace records sha256 mismatch for {name}: "
                 f"expected {channel.sha256}, got {actual_sha256}"
             )
         records: list[TraceRecord] = []
-        with records_path.open("r", encoding="utf-8") as stream:
+        with BytesIO(raw_records) as stream:
             for line_number, line in enumerate(stream, 1):
                 if not line.strip():
                     continue

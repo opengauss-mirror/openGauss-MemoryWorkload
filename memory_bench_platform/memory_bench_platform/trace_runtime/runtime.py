@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
-from threading import BoundedSemaphore, Condition, Lock, Thread
+from threading import BoundedSemaphore, Condition, Event, Lock, Thread
 import time
 from types import TracebackType
 from typing import Any
@@ -26,7 +26,7 @@ from memory_bench_platform.protocol import (
 )
 
 from .bundle import BundleWriter, LoadedBundle, load_bundle
-from .matching import ReplayMatcher, matching_key
+from .matching import ReplayMatcher, matching_key, identity_key
 from .protocol import (
     ProviderRequest,
     ProviderResponse,
@@ -185,8 +185,10 @@ def _split_sse_frames(raw: bytes) -> list[bytes]:
 
 
 def _read_request_body(handler: BaseHTTPRequestHandler, max_bytes: int) -> bytes:
-    transfer_encoding = handler.headers.get("transfer-encoding", "").lower()
-    if transfer_encoding and "chunked" not in transfer_encoding:
+    transfer_encoding = handler.headers.get("transfer-encoding", "").strip().lower()
+    if (len(handler.headers.get_all("content-length", [])) > 1
+            or len(handler.headers.get_all("transfer-encoding", [])) > 1
+            or "transfer-encoding" in handler.headers and (transfer_encoding != "chunked" or "content-length" in handler.headers)):
         raise ValueError("unsupported transfer-encoding")
     if "chunked" in transfer_encoding:
         chunks = bytearray()
@@ -206,7 +208,9 @@ def _read_request_body(handler: BaseHTTPRequestHandler, max_bytes: int) -> bytes
                     trailer_bytes += len(trailer)
                     if trailer_bytes > 64 * 1024:
                         raise ValueError("chunked trailers are too large")
-                    if trailer in (b"\r\n", b"\n", b""):
+                    if not trailer.endswith(b"\n"):
+                        raise ValueError("unterminated chunked trailers")
+                    if trailer in (b"\r\n", b"\n"):
                         break
                 return bytes(chunks)
             if size < 0 or total + size > max_bytes:
@@ -287,6 +291,18 @@ def _stream_frame(
     )
 
 
+class _HeaderReader:
+    """http.client accepts EOF as a header terminator; model accesses must be complete."""
+    def __init__(self, reader):
+        self.reader = reader
+
+    def readline(self, limit=-1):
+        line = self.reader.readline(limit)
+        if not line.endswith(b"\n") and (limit < 0 or len(line) < limit):
+            raise ConnectionError("unterminated request headers")
+        return line
+
+
 class _TraceRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     runtime: "TraceRuntime"
@@ -299,7 +315,54 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
         ].idle_connection_timeout_seconds
         self.connection.settimeout(timeout)
 
+    def handle_one_request(self):
+        self._requestline_pending = False
+        try:
+            incoming = self.rfile.peek(1)
+        except OSError:
+            self.close_connection = True
+            return
+        if not incoming:
+            self.close_connection = True
+            return
+        self._requestline_pending = True
+        try:
+            super().handle_one_request()
+        except OSError:
+            if not self._requestline_pending:
+                raise
+            self.close_connection = True
+        finally:
+            if self._requestline_pending:
+                self.runtime._record_request_error(self.channel_name)
+
+    def parse_request(self):
+        self._requestline_pending = False
+        if not self.raw_requestline.endswith(b"\n") or not self.raw_requestline.strip():
+            self.close_connection = True
+            self.runtime._record_request_error(self.channel_name)
+            return False
+        reader = self.rfile
+        try:
+            self.rfile = _HeaderReader(reader)
+            return super().parse_request()
+        except OSError:
+            self.close_connection = True
+            self.runtime._record_request_error(self.channel_name)
+            return False
+        finally:
+            self.rfile = reader
+
     def do_GET(self) -> None:
+        if "transfer-encoding" in self.headers or any(
+                value.strip() != "0" for value in self.headers.get_all("content-length", [])):
+            self.close_connection = True
+            self.send_error(400, "Control requests must have no body")
+            return
+        if self.path == "/info" and self.channel_name in getattr(self.runtime, "model_info", {}):
+            body = json.dumps(self.runtime.model_info[self.channel_name]).encode()
+            self._write_response(200, {"content-type": "application/json"}, body)
+            return
         if self.path == "/health":
             body = json.dumps(
                 self.runtime._health_payload(self.channel_name),
@@ -319,7 +382,16 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        self.runtime._record_request_error(self.channel_name)
         self._send_error(404, "trace_endpoint_not_found")
+
+    def send_error(self, code, message=None, explain=None):
+        self._requestline_pending = False
+        self.runtime._record_request_error(self.channel_name)
+        try:
+            super().send_error(code, message, explain)
+        except OSError:
+            self.close_connection = True
 
     def do_POST(self) -> None:
         headers = {key.lower(): value for key, value in self.headers.items()}
@@ -335,6 +407,10 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.runtime._record_request_error(self.channel_name)
             self._send_error(400, "trace_invalid_request_body")
+            return
+        except OSError:
+            self.close_connection = True
+            self.runtime._record_request_error(self.channel_name)
             return
         if self.runtime.config.mode == "capture":
             self.runtime._capture(self, self.channel_name, headers, raw_body)
@@ -405,12 +481,25 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     def __init__(self, *args: Any, concurrency: int, **kwargs: Any):
         self._slots = BoundedSemaphore(concurrency)
+        self._stopping = Event()
         self._drain = Condition()
         self._active_requests = 0
+        self._cancelled_requests = 0
         super().__init__(*args, **kwargs)
 
     def process_request(self, request: Any, client_address: Any) -> None:
-        self._slots.acquire()
+        while not self._stopping.is_set():
+            if self._slots.acquire(timeout=0.05):
+                break
+        else:
+            self._cancelled_requests += 1
+            self.shutdown_request(request)
+            return
+        if self._stopping.is_set():
+            self._cancelled_requests += 1
+            self._slots.release()
+            self.shutdown_request(request)
+            return
         with self._drain:
             self._active_requests += 1
         try:
@@ -421,6 +510,10 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 self._drain.notify_all()
             self._slots.release()
             raise
+
+    def shutdown(self):
+        self._stopping.set()
+        super().shutdown()
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         try:
@@ -439,7 +532,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 if remaining <= 0:
                     return False
                 self._drain.wait(remaining)
-        return True
+        return self._cancelled_requests == 0
 
 
 class _Activation(AbstractContextManager[TraceBindings]):
@@ -484,6 +577,7 @@ class TraceRuntime:
         self._external_bundle_id: str | None = None
         self._mismatches: list[dict[str, Any]] = []
         self._mismatch_lock = Lock()
+        self._diagnostic_pointers = {}
         self._prepare()
 
     @classmethod
@@ -542,11 +636,17 @@ class TraceRuntime:
             if manifest_channel.protocol != config.protocol:
                 raise ValueError(f"trace protocol mismatch for channel {name}")
             if self.config.deployment == "managed":
+                pointers = set(config.redact_json_pointers)
+                for item in self._bundle.records[name]:
+                    if item.matching:
+                        pointers.update(item.matching.redact_json_pointers)
+                self._diagnostic_pointers[name] = pointers
                 self._matchers[name] = ReplayMatcher(
                     records=self._bundle.records[name],
                     match_mode=config.match_mode,
                     copies=self.config.copies,
                     order_scope=config.order_scope,
+                    identity_policy=config.identity_policy,
                 )
 
     def activate(self) -> _Activation:
@@ -570,15 +670,16 @@ class TraceRuntime:
                 {"request_queue_size": config.backlog},
             )
             server = server_class(
-                ("127.0.0.1", 0), handler, concurrency=config.concurrency
+                (self.config.bind_host, 0), handler, concurrency=config.concurrency
             )
             thread = Thread(target=server.serve_forever, name=f"trace-{name}", daemon=True)
             thread.start()
             self._servers[name] = server
             self._threads[name] = thread
-            self._endpoints[name] = f"http://127.0.0.1:{server.server_address[1]}"
+            self._endpoints[name] = f"http://{self.config.bind_host}:{server.server_address[1]}"
 
     def _start_external(self) -> None:
+        endpoints = {}
         for name, config in self._channel_configs.items():
             endpoint = config.listen_url
             if not endpoint:
@@ -598,11 +699,27 @@ class TraceRuntime:
                 raise ValueError(f"external trace channel identity mismatch for {name}")
             if payload.get("protocol") != config.protocol:
                 raise ValueError(f"external trace protocol identity mismatch for {name}")
+            if payload.get("mode") != self.config.mode:
+                raise ValueError(f"external trace mode mismatch for {name}")
+            if self._bundle and (payload.get("match_mode") != config.match_mode
+                    or payload.get("identity_policy") != config.identity_policy
+                    or config.match_mode == "ordered" and payload.get("order_scope") != config.order_scope
+                    or payload.get("records_sha256") != self._bundle.manifest.channels[name].sha256):
+                raise ValueError(f"external trace matching policy or recording mismatch for {name}")
             if expected_bundle and payload.get("bundle_id") != expected_bundle:
                 raise ValueError(f"external trace bundle identity mismatch for {name}")
+            with urlopen(_control_url(endpoint, "/counters"), timeout=self.config.startup_timeout_seconds) as response:
+                initial = TraceCounterSnapshot.model_validate_json(response.read(), strict=True)
+            if self._bundle and initial.loaded != len(self._bundle.records[name]) * self.config.copies:
+                raise ValueError(f"external trace record count mismatch for {name}")
+            if (any(getattr(initial, field) for field in ("matched", "mismatched", "errors", "active", "queued"))
+                    or self.config.mode in {"capture", "mock-fixed"} and initial.loaded
+                    or self.config.mode.startswith("replay-") and (initial.loaded == 0 or initial.remaining != initial.loaded)):
+                raise ValueError(f"external trace runtime is not fresh for {name}")
             if payload.get("bundle_id"):
                 self._external_bundle_id = str(payload["bundle_id"])
-            self._endpoints[name] = endpoint.rstrip("/")
+            endpoints[name] = endpoint.rstrip("/")
+        self._endpoints.update(endpoints)
 
     def bindings(self) -> TraceBindings:
         if not self._endpoints:
@@ -726,7 +843,6 @@ class TraceRuntime:
                 recorded_response_headers.pop("content-length", None)
             duration_ms = (time.monotonic() - started) * 1000
             request_body = _parse_body(raw_body, headers.get("content-type"))
-            scope = _scope_from_headers(headers, request_id, request_body)
             provider_request = ProviderRequest(
                 method="POST",
                 path=redact_json(handler.path),
@@ -734,6 +850,13 @@ class TraceRuntime:
                 body=redact_json(request_body, config.redact_json_pointers),
                 raw_body_base64=None,
             )
+            scope = _scope_from_headers(headers, request_id, provider_request.body)
+            if config.match_mode == "ordered" and config.order_scope in ("user", "session"):
+                field = config.order_scope + "_id"
+                if getattr(scope, field) != getattr(_scope_from_headers(headers, request_id, request_body), field):
+                    raise ValueError("trace_order_scope_redacted")
+            matching_request = provider_request.model_copy(update={"path": handler.path, "body": request_body,
+                "raw_body_base64": base64.b64encode(raw_body).decode() if request_body is None and raw_body else None})
             parsed_response = _parse_body(
                 decoded_response_body, response_headers.get("content-type")
             )
@@ -792,8 +915,13 @@ class TraceRuntime:
                 ),
                 matching=TraceMatching(
                     mode=mode,
-                    key_version=f"{config.protocol}/1",
-                    key=matching_key(provider_request, mode, scope, config.order_scope),
+                    key_version=f"{config.protocol}/3",
+                    key=matching_key(matching_request if mode in ("strict", "fingerprint") else provider_request,
+                                     mode, scope, config.order_scope),
+                    request_key=matching_key(matching_request, "strict", scope),
+                    fingerprint_key=matching_key(matching_request, "fingerprint", scope),
+                    identity_key=identity_key(matching_request) if config.protocol == "openai-chat-completions" else None,
+                    redact_json_pointers=tuple(config.redact_json_pointers),
                 ),
             )
             if streamed:
@@ -823,16 +951,21 @@ class TraceRuntime:
         matcher = self._matchers[channel_name]
         request_id = headers.get("x-request-id") or str(uuid.uuid4())
         config = self._channel_configs[channel_name]
-        request = ProviderRequest(
-            method="POST",
-            path=redact_json(handler.path),
-            headers=redact_headers(headers),
-            body=redact_json(
-                _parse_body(raw_body, headers.get("content-type")),
-                config.redact_json_pointers,
-            ),
-        )
-        scope = _scope_from_headers(headers, request_id, _parse_body(raw_body, headers.get("content-type")))
+        strict = config.match_mode in ("strict", "fingerprint")
+        try:
+            body = _parse_body(raw_body, headers.get("content-type"))
+            request = ProviderRequest(
+                method="POST",
+                path=handler.path if strict else redact_json(handler.path),
+                headers=redact_headers(headers),
+                body=body if strict else redact_json(body, config.redact_json_pointers),
+                raw_body_base64=base64.b64encode(raw_body).decode() if strict and body is None and raw_body else None,
+            )
+            scope = _scope_from_headers(headers, request_id, body)
+        except (ValueError, RecursionError):
+            matcher.record_error()
+            handler._send_error(400, "trace_invalid_request_body")
+            return
         try:
             record = matcher.match(request, scope, hold_active=True)
         except Exception:
@@ -842,18 +975,20 @@ class TraceRuntime:
         if record is None:
             with self._mismatch_lock:
                 if len(self._mismatches) < 10_000:
+                    pointers = self._diagnostic_pointers[channel_name]
+                    diagnostic_scope = _scope_from_headers(headers, request_id, redact_json(body, pointers))
                     self._mismatches.append(
                         {
                             "timestamp": datetime.now(timezone.utc).isoformat(),
                             "channel": channel_name,
-                            "path": request.path,
+                            "path": redact_json(request.path),
                             "matching_key": matching_key(
                                 request,
                                 self._channel_configs[channel_name].match_mode,
-                                scope,
-                                self._channel_configs[channel_name].order_scope,
+                                diagnostic_scope,
+                                config.order_scope,
                             ),
-                            "scope": scope.model_dump(mode="json", exclude_none=True),
+                            "scope": redact_json(diagnostic_scope.model_dump(mode="json", exclude_none=True)),
                         }
                     )
             try:
@@ -943,9 +1078,9 @@ class TraceRuntime:
         if self.config.deployment == "external":
             self._endpoints.clear()
             return
+        deadline = time.monotonic() + self.config.drain_timeout_seconds
         for server in self._servers.values():
             server.shutdown()
-        deadline = time.monotonic() + self.config.drain_timeout_seconds
         drained = True
         for server in self._servers.values():
             if not server.wait_for_drain(max(0, deadline - time.monotonic())):
@@ -1002,7 +1137,7 @@ class TraceRuntime:
                     timeout=config.request_timeout_seconds,
                 ) as response:
                     snapshots[name] = TraceCounterSnapshot.model_validate_json(
-                        response.read()
+                        response.read(), strict=True
                     )
         else:
             snapshots = {
@@ -1012,8 +1147,10 @@ class TraceRuntime:
             snapshot.mismatched == 0
             and snapshot.remaining == 0
             and snapshot.errors == 0
-            and snapshot.active == 0
-            for snapshot in snapshots.values()
+            and snapshot.active == snapshot.queued == 0
+            and (self.config.mode != "capture" or snapshot.loaded > 0)
+            and (not self._bundle or snapshot.loaded == snapshot.matched == len(self._bundle.records[name]) * self.config.copies)
+            for name, snapshot in snapshots.items()
         )
         return TraceRuntimeSummary(
             mode=self.config.mode,
@@ -1054,8 +1191,13 @@ class TraceRuntime:
     def _health_payload(self, channel_name: str) -> dict[str, Any]:
         return {
             "status": "ok",
+            "mode": self.config.mode,
             "channel": channel_name,
             "protocol": self._channel_configs[channel_name].protocol,
+            "match_mode": self._channel_configs[channel_name].match_mode,
+            "order_scope": self._channel_configs[channel_name].order_scope,
+            "identity_policy": self._channel_configs[channel_name].identity_policy,
+            "records_sha256": self._bundle.manifest.channels[channel_name].sha256 if self._bundle else None,
             "bundle_id": self._bundle.manifest.bundle_id if self._bundle else None,
         }
 

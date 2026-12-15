@@ -163,7 +163,7 @@ def test_chat_and_embedding_capture_then_replay(tmp_path: Path):
         )
         replay_embedding_status, replay_embedding_body = _post(
             bindings.endpoints["embedding"]
-            + "/v1/embeddings?api_key=different-query-token",
+            + "/v1/embeddings?api_key=query-token-must-not-be-recorded",
             {"model": "embed", "input": ["hello", "world"]},
             request_id="replay-embedding",
         )
