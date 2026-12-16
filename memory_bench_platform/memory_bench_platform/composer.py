@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -436,6 +437,12 @@ def _compose_agent_plugin(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     cases: list[dict[str, Any]] = []
     steps: list[dict[str, Any]] = []
+    agent_id = binding.agent_runtime_id
+    if binding.memory_plugin_id == "openclaw-ogmemory":
+        agent_id = ((agent_id or "").strip() or os.getenv("OPENCLAW_AGENT_ID", "").strip() or "main").lower()
+        if agent_id != "main":
+            raise ValueError("oGMemory plugin only supports the 'main' Agent; set runtime.agent_id to main")
+    agent_inputs = {"agent_id": agent_id} if agent_id else {}
     ingest_prompt = (
         "The user message is historical content supplied for long-term memory "
         "ingestion. Do not summarize, transform, infer, or add facts. Reply exactly INGEST_OK."
@@ -483,6 +490,9 @@ def _compose_agent_plugin(
             if not initialized:
                 validate_id = f"{setup_case_id}-validate"
                 prepare_id = f"{setup_case_id}-prepare"
+                prepare_inputs = {"action": "prepare", "namespace": namespace, "scope_id": scope_id}
+                if binding.memory_plugin_id == "openclaw-ogmemory":
+                    prepare_inputs.update(agent_inputs)
                 steps.append(
                     _step(validate_id, setup_case_id, "validate_memory_plugin", "memory_plugin", inputs={"action": "validate"})
                 )
@@ -493,7 +503,7 @@ def _compose_agent_plugin(
                         "prepare_memory_plugin",
                         "memory_plugin",
                         depends_on=[validate_id],
-                        inputs={"action": "prepare", "namespace": namespace, "scope_id": scope_id},
+                        inputs=prepare_inputs,
                     )
                 )
                 previous_step_id = prepare_id
@@ -532,11 +542,7 @@ def _compose_agent_plugin(
                                 "checkpoint_id": event.event_id,
                                 "event_id": timeline_event.event_id,
                                 "session_key": session_key,
-                                **(
-                                    {"agent_id": binding.agent_runtime_id}
-                                    if binding.agent_runtime_id
-                                    else {}
-                                ),
+                                **agent_inputs,
                                 "local": binding.agent_local,
                                 "timeout_seconds": 900,
                                 "purpose": "memory_ingest",
@@ -563,7 +569,7 @@ def _compose_agent_plugin(
                                 "session_handle": {
                                     "$ref": f"steps.{agent_step_id}.output.session_handle"
                                 },
-                                "agent_id": binding.agent_runtime_id or "main",
+                                "agent_id": agent_id or "main",
                                 "scope_id": scope_id,
                                 "checkpoint_id": event.event_id,
                             },
@@ -668,11 +674,7 @@ def _compose_agent_plugin(
                                 "scope_id": scope_id,
                                 "question_id": question.question_id,
                                 "session_key": f"{binding.run_id}:qa:{sample.sample_id}:{event.event_id}:{question.question_id}",
-                                **(
-                                    {"agent_id": binding.agent_runtime_id}
-                                    if binding.agent_runtime_id
-                                    else {}
-                                ),
+                                **agent_inputs,
                                 "local": binding.agent_local,
                                 "timeout_seconds": 900,
                                 "purpose": "memory_qa",

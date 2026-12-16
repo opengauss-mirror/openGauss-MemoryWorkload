@@ -313,6 +313,8 @@ memory-bench experiment --config "$dir/experiment-direct.yaml"
 
 ### oGMemory · agent_plugin
 
+一键部署的专用 Gateway 仅使用默认 Agent `main`，请保留 OpenClaw 的 `runtime.agent_id: main`。并发测试通过独立的 Gateway、账号和用户隔离样本，无需配置多个 Agent。
+
 填写 `OPENGAUSS_IMAGE`、`DB_PASSWORD`、`OGMEM_API_KEY`，openGauss 镜像须已在本机准备好并支持向量扩展。填写 `EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_API_KEY`、`EMBEDDING_DIMENSION`，维度须与模型实际输出一致。
 
 在同一个 Bash 终端执行准备命令，再任选一种镜像准备方式。

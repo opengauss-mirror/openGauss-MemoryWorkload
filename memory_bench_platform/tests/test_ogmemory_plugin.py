@@ -1,6 +1,8 @@
 import importlib.util
 import json
+import runpy
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from memory_bench_platform.integration import resolve_run_skill_bundle
@@ -30,6 +32,7 @@ def upstream(tmp_path):
 
 @pytest.fixture
 def runtime(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENCLAW_AGENT_ID", raising=False)
     source = tmp_path / "source.json"
     source.write_text(json.dumps({"models": {"test": "secret"}, "agents": {
         "defaults": {"model": {"primary": "test/model"}, "workspace": "/shared"}}}))
@@ -73,7 +76,7 @@ def test_native_configuration_phases_isolation_and_finalize(runtime, monkeypatch
     assert identity_a["accountId"] != identity_b["accountId"]
     assert all(i["accountId"].startswith("shared-account-") for i in (identity_a, identity_b))
     assert identity_b["userId"] != identity_a["userId"]
-    assert identity_b["agentId"] != identity_a["agentId"]
+    assert identity_b["agentId"] == identity_a["agentId"] == "main"
     finalized = run("finalize")
     assert json.loads(state.read_text())["active"] is False
     assert entry(state)["autoCapture"] is False and entry(state)["autoRecall"] is False
@@ -106,7 +109,10 @@ def test_reject_old_plugin_and_existing_destination(tmp_path):
 
 
 def test_wait_uses_native_session_and_checks_index(runtime, monkeypatch):
-    state, module, run = runtime; run("prepare", scope_id="run:a")
+    monkeypatch.setenv("OPENCLAW_AGENT_ID", "other")
+    state, module, run = runtime
+    run("prepare", scope_id="run:a", agent_id="main")
+    assert entry(state)["agentId"] == "main"
     identity = json.loads(state.read_text())["identity"]; calls = []
     def backend(base, path, body, ident, **kw):
         calls.append((path, body, ident, kw))
@@ -117,6 +123,7 @@ def test_wait_uses_native_session_and_checks_index(runtime, monkeypatch):
     result = run("wait_ready", scope_id="run:a", operation={"compact_completed": True, "scope_id": "run:a", "session_id": "native-id"})
     assert result["output"]["history_archived"] is True
     assert len(calls) == 4 and calls[0][1]["sessionId"] == "native-id"
+    assert identity["agentId"] == "main"
     assert all(c[2] == identity for c in calls)
     with pytest.raises(ValueError, match="scope"):
         run("wait_ready", scope_id="wrong", operation={"compact_completed": True, "scope_id": "run:a", "session_id": "native-id"})
@@ -207,7 +214,42 @@ def test_gateway_control_rejects_unowned_container(runtime, monkeypatch):
         module.gateway_container(state)
 
 
-def test_plugin_resolves_and_plan_commits_before_waiting():
+def test_http_prepare_leaves_agent_expansion_to_gateway(runtime, monkeypatch):
+    state, module, run = runtime
+    monkeypatch.setenv("OPENCLAW_TRANSPORT", "http")
+    monkeypatch.setenv("OPENCLAW_STATE_DIR", str(state.parent / "state"))
+    monkeypatch.setattr(module, "gateway_container", lambda path: "gateway")
+    monkeypatch.setattr(module.gateway_recovery, "restart_dedicated_gateway", lambda *args, **kwargs: None)
+    monkeypatch.delenv("GATEWAY_AGENT_ID", raising=False)
+    path = state.with_name("openclaw.json")
+    config = json.loads(path.read_text())
+    config["agents"]["list"] = [{"id": "${GATEWAY_AGENT_ID}"}]
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="'main' Agent"):
+        run("prepare", scope_id="a", agent_id="bench")
+    assert not json.loads(state.read_text())["active"]
+    assert run("prepare", scope_id="a", agent_id="main")["output"]["identity"]["agentId"] == "main"
+    assert json.loads(path.read_text())["agents"]["list"] == [{"id": "${GATEWAY_AGENT_ID}"}]
+    assert entry(state)["agentId"] == "main"
+
+
+@pytest.mark.parametrize("metadata", [{"agent_id": "bench"}, {"session_key": "agent:bench:qa"}])
+def test_reject_non_main_request(runtime, metadata):
+    _, _, run = runtime
+    run("prepare", scope_id="a", agent_id="main")
+    with pytest.raises(ValueError, match="'main' Agent"):
+        run("before_agent", agent_request={"metadata": metadata})
+
+
+@pytest.mark.parametrize("configured, env, expected", [
+    ("MAIN", "Other", "main"), (None, "Main", "main"), (None, None, "main"),
+    ("Bench QA", None, None), (None, "bench", None),
+])
+def test_plugin_resolves_and_plan_commits_before_waiting(tmp_path, monkeypatch, configured, env, expected):
+    monkeypatch.delenv("OPENCLAW_AGENT_ID", raising=False)
+    monkeypatch.delenv("OPENCLAW_POOL_ENABLED", raising=False)
+    if env:
+        monkeypatch.setenv("OPENCLAW_AGENT_ID", env)
     bundle = resolve_run_skill_bundle("longmemeval", "openclaw", "ogmemory", "agent_plugin")
     scenario = BenchmarkScenario.model_validate({"benchmark_id": "longmemeval", "samples": [{
         "sample_id": "a", "timeline": [
@@ -215,13 +257,34 @@ def test_plugin_resolves_and_plan_commits_before_waiting():
             {"event_id": "qa", "type": "checkpoint", "evaluation": {"target": "qa_answer",
                 "questions": [{"question_id": "q1", "question": "What?", "reference": "fact"}]}}]}]})
     binding = RunBinding(benchmark_id="longmemeval", agent_id="openclaw", memory_id="ogmemory",
-        memory_integration="agent_plugin", memory_plugin_id="openclaw-ogmemory", run_id="test")
+        memory_integration="agent_plugin", memory_plugin_id="openclaw-ogmemory", run_id="test",
+        agent_runtime_id=configured)
     compatibility = resolve_compatibility(scenario, binding, agent=bundle.agent,
         memory=bundle.memory, memory_plugin=bundle.memory_plugin)
     assert compatibility.compatible
+    if expected is None:
+        with pytest.raises(ValueError, match="only supports the 'main' Agent"):
+            compose_run_plan(scenario, binding, compatibility.resolved_capabilities)
+        return
     plan = compose_run_plan(scenario, binding, compatibility.resolved_capabilities)
     waits = [s for s in plan["steps"] if s["inputs"].get("action") == "wait_ready"]
     commits = [s for s in plan["steps"] if s["inputs"].get("action") == "commit"]
+    prepare = next(s for s in plan["steps"] if s["inputs"].get("action") == "prepare")
+    assert prepare["inputs"]["agent_id"] == commits[0]["inputs"]["agent_id"] == expected
+    requests = [s["inputs"] for s in plan["steps"] if "metadata" in s["inputs"]]
+    assert [r["metadata"]["purpose"] for r in requests] == ["memory_ingest", "memory_qa"]
+    runner = runpy.run_path(str(ROOT / "skills/agents/openclaw/scripts/run_task.py"))
+    monkeypatch.setenv("OPENCLAW_STATE_DIR", str(tmp_path))
+    store = tmp_path / "agents" / expected / "sessions/sessions.json"
+    store.parent.mkdir(parents=True)
+    for request in requests:
+        assert request["metadata"]["agent_id"] == expected
+        key = f"agent:{expected}:{request['metadata']['session_key']}".lower()
+        store.write_text(json.dumps({key: {"sessionId": "native-id"}}))
+        with patch("urllib.request.urlopen") as http:
+            http.return_value.__enter__.return_value.read.return_value = b'{"output_text":"ok"}'
+            result = runner["run_openclaw_http"](request)
+        assert result["output"]["session_id"] == "native-id"
     assert len(waits) == len(commits) == 1
     assert "session_handle" in commits[0]["inputs"]
     assert waits[0]["inputs"]["operation"] == {"$ref": f"steps.{commits[0]['step_id']}.output.operation"}
