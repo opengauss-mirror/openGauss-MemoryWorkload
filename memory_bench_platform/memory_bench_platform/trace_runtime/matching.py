@@ -74,6 +74,18 @@ def body_digest(decoded, body, json_null):
         return hashlib.sha256(b"null" if json_null else decoded).hexdigest()
 
 
+def protect_text(request, *, parsed_json):
+    """Keep unparsed JSON out of the archive without changing strict matching."""
+    if parsed_json or request.body_sha256 or not isinstance(request.body, str):
+        return request
+    content_type = request.content_type.lower()
+    if "json" in content_type.partition(";")[0]:
+        return request
+    if "json" not in content_type and not request.body.lstrip("\ufeff\x00 \t\r\n").startswith(("{", "[")):
+        return request
+    return request.model_copy(update={"body": None, "body_sha256": body_digest(request.body.encode(), None, False)})
+
+
 def _legacy_parameter_text(req):
     # Legacy parsers also stored failed JSON parses as UTF-8 strings. Only
     # trust wire length for unencoded, unredacted bodies with known framing.
@@ -289,13 +301,9 @@ class ReplayMatcher:
             ordered_body = match_mode == "ordered" and order_scope == "fingerprint"
             body_mode = ordered_body or match_mode in ("strict", "fingerprint")
             request = record.request
-            if proof:
-                key = _stored(record, proof.request_key if match_mode == "strict" else proof.fingerprint_key)
-            else:
-                if body_mode:
-                    request = _body_request(record, ordered_body)
-                key = matching_key(request, match_mode, record.scope, order_scope)
             if body_mode:
+                if not proof:
+                    request = _body_request(record, ordered_body)
                 precise = record.precise_request(recorded_order_scope or order_scope)
                 parse_json = _recorded_parser(record, ordered_body, precise)
                 if parse_json is not None:
@@ -304,6 +312,13 @@ class ReplayMatcher:
                         kind = "stream" if "json" in target[1][0] else "parameter"
                         mode = "ordered " if ordered_body else ""
                         raise ValueError(f"ambiguous {mode}JSON {kind} formats; re-record this channel")
+            if ordered_body:
+                # Apply the same projection to text retained by earlier captures.
+                request = protect_text(request, parsed_json=parse_json)
+            if proof:
+                key = _stored(record, proof.request_key if match_mode == "strict" else proof.fingerprint_key)
+            else:
+                key = matching_key(request, match_mode, record.scope, order_scope)
             if ordered_body:
                 if not record.evidence or precise:
                     precise_orders.append(record.request)

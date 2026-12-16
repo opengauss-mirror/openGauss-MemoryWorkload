@@ -30,7 +30,7 @@ from memory_bench_platform.protocol import (
 )
 
 from .bundle import BundleWriter, LoadedBundle, load_bundle
-from .matching import ReplayMatcher, body_digest, matching_key, identity_key, validate_compat_body
+from .matching import ReplayMatcher, body_digest, matching_key, identity_key, protect_text, validate_compat_body
 from .json_codec import _json, unique_object, _precise_float
 from .protocol import (
     KEY_VERSION,
@@ -617,7 +617,9 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     def end_request(self, conn):
         with self._drain:
             self._busy.discard(conn)
-            return self._stopping.is_set()
+            # A keep-alive may have pipelined requests. Let begin_request peek
+            # without waiting during shutdown, up to the shared drain deadline.
+            return self._stopping.is_set() and time.monotonic() >= self._deadline
 
     def counters(self, runtime, name):
         with self._drain:
@@ -883,11 +885,16 @@ class TraceRuntime:
         error = False
         try:
             try:
+                mode = config.match_mode
+                strict = mode in ("strict", "fingerprint")
                 decoded, request_body, json_null = _parse_request(raw_body, headers, config)
                 provider_request = ProviderRequest(
                     method="POST", path=redact_json(handler.path), headers=redact_headers(headers),
                     body=redact_json(request_body, config.redact_json_pointers),
                     body_sha256=body_digest(decoded, request_body, json_null),
+                )
+                provider_request = protect_text(
+                    provider_request, parsed_json=not strict and "json" in headers.get("content-type", "").lower()
                 )
                 if config.match_mode == "compat":
                     validate_compat_body(config.protocol, provider_request.body)
@@ -985,8 +992,6 @@ class TraceRuntime:
                 recorded_response_headers.pop("content-encoding", None)
                 recorded_response_headers.pop("content-length", None)
             duration_ms = (time.monotonic() - started) * 1000
-            mode = config.match_mode
-            strict = mode in ("strict", "fingerprint")
             matching_request = _matching_request(
                 provider_request, handler.path, decoded, headers, request_body, json_null, strict
             )
@@ -1094,9 +1099,8 @@ class TraceRuntime:
             headers=representation_headers(headers) if strict else redact_headers(headers),
         )
         try:
-            raw_body, body, json_null = _parse_request(
-                raw_body, headers, config, parse_json=matcher.recorded_json_parsing(request)
-            )
+            parse_json = matcher.recorded_json_parsing(request)
+            raw_body, body, json_null = _parse_request(raw_body, headers, config, parse_json=parse_json)
             request.body = body if strict else redact_json(body, config.redact_json_pointers)
             if config.match_mode == "compat":
                 validate_compat_body(config.protocol, request.body)
@@ -1105,6 +1109,8 @@ class TraceRuntime:
             matcher.record_error()
             return handler._send_error(413 if isinstance(exc, OverflowError) else 400, "trace_invalid_request_body")
         request.body_sha256 = body_digest(raw_body, body, json_null)
+        if config.match_mode == "ordered" and config.order_scope == "fingerprint":
+            request = protect_text(request, parsed_json=parse_json)
         if strict and body is None and raw_body:
             request.raw_body_base64 = base64.b64encode(raw_body).decode()
         try:

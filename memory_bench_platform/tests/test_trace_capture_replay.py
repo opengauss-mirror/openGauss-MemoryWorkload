@@ -209,13 +209,15 @@ def test_non_strict_capture_only_publishes_valid_evidence(tmp_path, mode, payloa
     ("compat", "embedding"), ("ordered", "embedding"), ("ordered", "decimal"), ("ordered", "string"),
     ("strict", "ndjson"), ("fingerprint", "ndjson"), ("ordered", "ndjson"), ("ordered", "null"),
     ("ordered", "invalid-null"), ("strict", "jsonl"), ("fingerprint", "jsonl"), ("ordered", "jsonl"),
-    ("strict", "parameter"), ("fingerprint", "parameter"), ("ordered", "parameter"),
+    ("strict", "parameter"), ("fingerprint", "parameter"), ("ordered", "parameter"), ("strict", "text"),
     ("strict", "gzip"), ("fingerprint", "gzip"), ("ordered", "gzip"), ("ordered", "media"),
     ("strict", "multipart"), ("fingerprint", "multipart"), ("ordered", "multipart"),
 ])
 def test_body_matching_replays_in_reverse_order(tmp_path, match_mode, kind):
     channel = TraceChannelConfig(protocol="openai-embeddings" if kind == "embedding" else "memory-http", match_mode=match_mode,
         order_scope="fingerprint", upstream_base_url="http://localhost")
+    if kind in ("parameter", "text"):
+        channel.redact_json_pointers = ["/note"]
     bundle = str(tmp_path / "bundle")
 
     def check(mode, sizes, **paths):
@@ -232,9 +234,9 @@ def test_body_matching_replays_in_reverse_order(tmp_path, match_mode, kind):
                 elif kind == "media":
                     headers = {"Content-Type": "application/json" if size == 1 else "application/problem+json"}
                     payload = b"{}"
-                elif kind == "parameter":
-                    headers = {"Content-Type": "text/plain; profile=JSON"}
-                    payload = b"{}" if size == 1 else b"plain"
+                elif kind in ("parameter", "text"):
+                    headers = {"Content-Type": "text/plain; profile=JSON" if kind == "parameter" else "text/plain"}
+                    payload = b'{"password":"private","note":"private-note"}' if size == 1 else b"plain"
                 elif kind == "multipart":
                     headers = {"Content-Type": f"multipart/form-data; boundary=B{size}"}
                     payload = b'--B1\r\nContent-Disposition: form-data; name="x"\r\n\r\nvalue\r\n--B1--\r\n'
@@ -270,7 +272,7 @@ def test_body_matching_replays_in_reverse_order(tmp_path, match_mode, kind):
             response.read.side_effect = [b'%d\n{"password":"private"}\n' % i for i in (1, 2)]
         check("capture", [1, 2], output_path=bundle)
     assert b"private" not in (tmp_path / "bundle/model/records.jsonl").read_bytes()
-    if kind in ("jsonl", "parameter"):
+    if kind in ("jsonl", "parameter", "text"):
         channel.match_mode = "ordered"
     check("replay-zero-delay", [2, 1], bundle_path=bundle)
 
@@ -922,15 +924,11 @@ def test_trace_runtime_stop_waits_for_active_capture_request(tmp_path: Path):
     )
     runtime.start()
     endpoint = runtime.bindings().endpoints["embedding"] + "/v1/embeddings"
-    request_thread = Thread(
-        target=_post,
-        args=(endpoint, {"model": "embed", "input": ["one"]}),
-        kwargs={"request_id": "capture"},
-    )
-    request_thread.start()
-    assert entered.wait(timeout=5)
-
     server = runtime._servers["embedding"]
+    client = socket.create_connection(server.server_address, timeout=5)
+    request = b"POST /v1/embeddings HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+    client.sendall(request * 2)
+    assert entered.wait(timeout=5)
     second = Thread(target=_post, args=(endpoint, {"model": "embed", "input": ["two"]}), kwargs={"request_id": "capture-two"})
     second.start()
     assert server._queued.wait(2)
@@ -939,14 +937,15 @@ def test_trace_runtime_stop_waits_for_active_capture_request(tmp_path: Path):
     assert server._stopping.wait(2)
     assert stop_thread.is_alive()
     release.set()
-    request_thread.join(timeout=5)
+    with client, client.makefile("rb") as replies:
+        responses = replies.read()
     second.join(timeout=5)
     stop_thread.join(timeout=5)
     provider.shutdown()
     provider.server_close()
     provider_thread.join(timeout=5)
 
-    assert not request_thread.is_alive()
+    assert responses.count(b"HTTP/1.1 200") == 2
     assert not stop_thread.is_alive()
-    assert runtime._channel_snapshot("embedding").loaded == 2
+    assert runtime._channel_snapshot("embedding").loaded == 3
     assert runtime.verify_and_collect().valid is True
