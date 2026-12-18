@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+from pathlib import Path
 from typing import Any
 import urllib.error
 import urllib.request
@@ -108,6 +109,92 @@ def run_builtin_judge(run_id: str, judge_input: JudgeInput) -> JudgeResult:
     )
 
 
+def judge_api_format(config: dict[str, Any]) -> str:
+    return str(config.get("api_format") or "openai").strip().lower()
+
+
+def judge_max_tokens(config: dict[str, Any]) -> int | None:
+    """Let the provider choose the output budget unless explicitly configured."""
+    value = config.get("max_tokens") or os.getenv("MEMORY_BENCH_JUDGE_MAX_TOKENS")
+    if value:
+        return int(value)
+    # The Anthropic Messages API requires max_tokens.
+    if judge_api_format(config) == "anthropic":
+        return 4096
+    return None
+
+
+def openai_token_options(limit: int | None) -> dict[str, int]:
+    return {} if limit is None else {"max_tokens": limit}
+
+
+# Internal scorer transport. JSON preserves the manifest value, including null and zero.
+SCORER_MANIFEST_LIMIT = "_MEMORY_BENCH_SCORER_MANIFEST_MAX_TOKENS"
+
+
+def scorer_token_options(run_dir: Path) -> dict[str, int]:
+    raw = json.loads(os.environ.get(SCORER_MANIFEST_LIMIT, "null"))
+    contract_path = run_dir / "records" / "run_contract.json"
+    if contract_path.is_file():
+        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        archived = (contract.get("judge_runtime") or {}).get("max_tokens")
+        if archived:
+            raw = archived
+    return openai_token_options(judge_max_tokens({"max_tokens": raw}))
+
+
+def load_qa_results(run_dir: Path) -> list[dict[str, Any]]:
+    """Join archived QA cases to their results without treating an empty answer as a missing row."""
+    cases_path = run_dir / "records" / "cases.json"
+    results_path = run_dir / "reports" / "case_results.json"
+    if not cases_path.is_file():
+        return json.loads(results_path.read_text(encoding="utf-8"))
+
+    cases = json.loads(cases_path.read_text(encoding="utf-8"))
+    results = json.loads(results_path.read_text(encoding="utf-8")) if results_path.is_file() else []
+    by_id = {row["case_id"]: row for row in results}
+    rows = []
+    for case in cases:
+        case_id = case["case_id"]
+        ref = case.get("reference") or {}
+        target = ref.get("evaluation_target")
+        if case.get("judge_mode") == "none" or target not in (None, "qa_answer"):
+            continue
+        # Older archives may lack evaluation_target. Retain their matched results.
+        if target is None and case_id not in by_id and not ref.get("question_id"):
+            continue
+        row = by_id.get(case_id)
+        if row is None:
+            row = {"case_id": case_id, "question": ref.get("question", ""),
+                   "expected_answer": ref.get("expected_answer", ""), "category": ref.get("category", ""),
+                   "response": "", "missing_result": True}
+        question_id = ref.get("question_id")
+        if question_id is not None and str(question_id).strip():
+            row["question_id"] = str(question_id)
+        rows.append(row)
+    return rows
+
+
+def scorer_reply(completion: Any) -> tuple[str, str | None]:
+    """Keep incomplete completions out of benchmark-specific verdict parsers."""
+    choices = getattr(completion, "choices", None)
+    choice = choices[0] if choices else None
+    content = getattr(getattr(choice, "message", None), "content", None)
+    text = content.strip() if isinstance(content, str) else ""
+    if getattr(choice, "finish_reason", None) == "length":
+        return text, "judge_truncated"
+    return text, None if text else "unparseable_judge_verdict"
+
+
+def scoring_coverage(total: int, scored: int) -> dict[str, Any]:
+    return {
+        "status": "invalid" if not scored else "partial" if scored < total else "ok",
+        "total_scored": scored,
+        "total_ungraded": total - scored,
+        "evaluation_coverage": scored / total if total else 0.0,
+    }
+
+
 def _judge_env(runtime_config: dict[str, Any], name: str, default: str) -> tuple[str, str]:
     env_config = runtime_config.get("env", {})
     env_name = str(env_config.get(name) or default) if isinstance(env_config, dict) else default
@@ -127,6 +214,8 @@ def _parse_llm_grade(content: str) -> tuple[bool, str]:
 
 def _llm_response_text(payload: dict[str, Any], api_format: str) -> str:
     if api_format == "anthropic":
+        if payload.get("stop_reason") == "max_tokens":
+            raise ValueError("Judge response truncated (stop_reason=max_tokens)")
         blocks = payload.get("content", [])
         if isinstance(blocks, list):
             return "".join(
@@ -136,9 +225,11 @@ def _llm_response_text(payload: dict[str, Any], api_format: str) -> str:
             ).strip()
         return ""
     choices = payload.get("choices", [])
-    if not isinstance(choices, list) or not choices:
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return ""
-    message = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
+    if choices[0].get("finish_reason") == "length":
+        raise ValueError("Judge response truncated (finish_reason=length)")
+    message = choices[0].get("message", {})
     return str(message.get("content", "") or "").strip() if isinstance(message, dict) else ""
 
 
@@ -241,10 +332,10 @@ def run_llm_judge(
             rationale="Missing LLM judge configuration: " + ", ".join(missing),
         )
 
-    api_format = str(runtime_config.get("api_format") or "openai").strip().lower()
+    api_format = judge_api_format(runtime_config)
     timeout = float(runtime_config.get("timeout_seconds") or 60)
     deadline = time.monotonic() + timeout
-    max_tokens = int(runtime_config.get("max_tokens") or os.environ.get("MEMORY_BENCH_JUDGE_MAX_TOKENS", "256"))
+    max_tokens = judge_max_tokens(runtime_config)
     try:
         prompt = "" if runtime_config.get("handler_path") else _judge_prompt(runtime_config, judge_input, actual)
     except ValueError as exc:
@@ -284,7 +375,7 @@ def run_llm_judge(
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0,
-            "max_tokens": max_tokens,
+            **openai_token_options(max_tokens),
         }
 
     user_agent = os.environ.get("MEMORY_BENCH_JUDGE_USER_AGENT", "memory-bench/1")

@@ -17,9 +17,6 @@ beam = [
 dev = [
   "pytest>=8.2",
 ]
-locomo = [
-  "locomo-test-kit>=0.1.0",
-]
 
 [project.scripts]
 memory-bench = "memory_bench_platform.cli:main"

@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from statistics import mean
 
+from memory_bench_platform.judges import scoring_coverage
+
 
 def write_reports(run_dir: Path) -> dict:
     reports = run_dir / "reports"
@@ -70,6 +72,7 @@ def write_reports(run_dir: Path) -> dict:
 
                **summarize([value for values in scores.values() for value in values]),
                "by_category": {key: summarize(values) for key, values in scores.items()}}
+    summary.update(scoring_coverage(summary["total"], summary["graded"]))
     (reports / "beam_scores.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     export = reports / "beam_official_inputs"
     export.mkdir(exist_ok=True)

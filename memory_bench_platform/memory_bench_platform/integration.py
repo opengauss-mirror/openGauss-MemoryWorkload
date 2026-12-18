@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from .judges import SCORER_MANIFEST_LIMIT
 from .loader import load_all_skills
 from .manifests import (
     AgentManifest,
@@ -635,8 +636,12 @@ def score_benchmark_run(skill_id: str, run_dir: Path, source_path: str | None = 
     # Keep scorer imports on the same Workload version as the invoking CLI.
     pythonpath = os.pathsep.join(filter(None, [
         str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH")]))
+    environment = {
+        "PYTHONPATH": pythonpath,
+        SCORER_MANIFEST_LIMIT: json.dumps(manifest.judging.get("max_tokens")),
+    }
     return run_json_script(_script_for_manifest(manifest_path, manifest.entry.scorer),
-                           args=args, environment={"PYTHONPATH": pythonpath})
+                           args=args, environment=environment)
 
 
 

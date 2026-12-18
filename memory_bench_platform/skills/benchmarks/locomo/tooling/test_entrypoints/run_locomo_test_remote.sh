@@ -529,7 +529,7 @@ if ! curl -fsS "http://127.0.0.1:${OPENCLAW_GATEWAY_PORT}/health" >/dev/null 2>&
   exit 1
 fi
 
-PYTHONPATH="/tmp/locomo_test:/tmp/memory_bench_platform" python3 -m locomo_test.cli run "configs/${LOCOMO_TEST_CONFIG%.toml}-runtime.toml" &
+PYTHONPATH="/tmp/locomo_test:/tmp/memory_bench_platform" python3 -m locomo_test.cli --enable-legacy run "configs/${LOCOMO_TEST_CONFIG%.toml}-runtime.toml" &
 LOCOMO_RUNNER_PID=\$!
 write_pid_registry locomo_runner "\${LOCOMO_RUNNER_PID}"
 wait "\${LOCOMO_RUNNER_PID}"

@@ -1,6 +1,6 @@
 # 测试配置模板 — 复制为你的实验配置
 # cp test.toml.example my-test.toml
-# 然后修改参数，运行: locomo-test run configs/my-test.toml
+# 然后修改参数，运行: locomo-test --enable-legacy run configs/my-test.toml
 
 [general]
 name = "my-experiment"          # 运行名称，决定 output 子目录名

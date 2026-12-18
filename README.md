@@ -2,13 +2,22 @@
 
 `memory_bench_platform` 是一个面向记忆系统和 Agent 工作流的 benchmark 测试底座。它的核心目标不是重新实现每个 benchmark 或 Agent，而是提供统一的编排、Skill 装载、执行归档、资源采样、结果分析和 HTML 报告能力，让 LoCoMo、LongMemEval、OpenClaw、OpenViking 等不同对象可以用同一套测试入口接入和复用。
 
-仓库的官方安装入口在根目录，一次安装平台和 LoCoMo 执行层：
+如果当前 Python 环境曾单独安装过 `locomo-test-kit` 或 `memory-bench-platform`，请先卸载旧包，避免升级后 `memory-bench` 仍加载旧版平台，或 `locomo-test` 绕过 `--enable-legacy` 检查。全新环境可跳过这一步。
+
+```bash
+python3 -m pip uninstall -y locomo-test-kit memory-bench-platform
+```
+
+在同一 Python 环境中，从仓库根目录一次安装平台和 LoCoMo 执行层：
 
 ```bash
 python3 -m pip install -e .
 memory-bench --help
-locomo-test --help
 ```
+
+LoCoMo 远程执行和官方小样本补评使用仓库随附的执行层。请从仓库根目录安装，单独安装平台子包不再提供 `[locomo]` 可选依赖。
+
+新评测请使用 [memory-bench](examples/README.md)。旧版 [locomo-test](locomo_test/README.md) 独立入口默认关闭，平台内部调用无需手动开启。
 
 ## 系统定位
 
@@ -273,6 +282,16 @@ export LOCOMO_API_KEY=<judge-api-key>
 export LOCOMO_BASE_URL=<openai-compatible-base-url>
 export LOCOMO_METRIC_MODEL=<judge-model>
 ```
+
+平台默认不为 OpenAI 兼容的 Judge 请求指定输出 Token 上限，实际限制由模型服务决定。需要固定上限时可设置 `MEMORY_BENCH_JUDGE_MAX_TOKENS`，例如 `2048`。Benchmark 显式配置的 `judging.max_tokens` 优先。Anthropic Messages 要求传入该参数，未配置时使用 `4096`。这些设置只影响评分。
+
+LoCoMo 和 LongMemEval 的 `score-run` 补评优先使用运行归档 `records/run_contract.json` 中显式设置的 `judge_runtime.max_tokens`。没有运行契约或未记录该上限时，依次使用当前 benchmark 的 `judging.max_tokens` 和环境变量 `MEMORY_BENCH_JUDGE_MAX_TOKENS`。均未设置时由模型服务决定。
+
+LoCoMo 和 LongMemEval 补评将 Judge 标记为截断（`finish_reason=length`）或无法解析的回复计为未评分，逐题记录原因。`overall_accuracy` 只计算已评分题目，全部未评分时为 `null`。BEAM 继续按官方规则汇总已有分数。
+
+这三个数据集的 `score-run` 都会在评分汇总中返回已评分数 `total_scored`、未评分数 `total_ungraded` 和覆盖率 `evaluation_coverage`（已评分数除以总题数）。全部、部分和没有题目获评时，状态分别为 `ok`、`partial` 和 `invalid`。比较得分时请同时检查覆盖率。
+
+LongMemEval 补评读取 Judge 回复开头明确的 `yes` 或 `no` 判定。无法解析的回复在逐题结果中记为 `label: null`，附带错误原因，计入 `total_ungraded`。部分未评分时状态为 `partial`，准确率只按已评分题计算。无已评分题时状态为 `invalid`，准确率为空。
 
 Judge 配置由 Benchmark manifest 声明并进入 Run Contract。每道 QA 完成后，平台直接生成正式 `JudgeResult`，统一写入 `records/judge_results.json`、`reports/summary.json`、`reports/case_results.json` 和 HTML 报告。缺少 Judge 配置时，Case 会标记为 `judge-config-missing`，不会回退到字符串判断。
 

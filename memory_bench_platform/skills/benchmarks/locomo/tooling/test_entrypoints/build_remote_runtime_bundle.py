@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from importlib.metadata import PackageNotFoundError, distribution
 import shutil
 import tarfile
 import tempfile
@@ -12,26 +13,25 @@ import skills
 
 
 def _locomo_package_root() -> Path:
+    # Resolve the checkout or unified wheel, never an unrelated locomo_test on sys.path.
+    platform_root = Path(__file__).resolve().parents[5]
+    source = platform_root.parent / "locomo_test" / "locomo_test"
+    if platform_root.name == "memory_bench_platform" and (source / "cli.py").is_file():
+        return source
     try:
-        import locomo_test
-    except ImportError:
-        locomo_test = None
-    module_file = getattr(locomo_test, "__file__", None)
-    if module_file:
-        return Path(module_file).resolve().parent
-    source_package = (
-        Path(__file__).resolve().parents[6] / "locomo_test" / "locomo_test"
-    )
-    if source_package.joinpath("__init__.py").is_file():
-        return source_package
+        bundled = Path(distribution("memory-workload-test").locate_file("locomo_test"))
+    except PackageNotFoundError:
+        pass
+    else:
+        if bundled.resolve().parent == platform_root and (bundled / "cli.py").is_file():
+            return bundled
     raise RuntimeError(
-        "locomo-test-kit is required for LoCoMo external runners; "
-        "install memory-bench-platform[locomo]"
+        "LoCoMo external runners require the unified installation. "
+        "Run python3 -m pip install -e . from the repository root."
     )
 
 
-def _locomo_configs_root() -> Path:
-    package_root = _locomo_package_root()
+def _locomo_configs_root(package_root: Path) -> Path:
     packaged_configs = package_root / "configs"
     if packaged_configs.is_dir():
         return packaged_configs
@@ -53,7 +53,7 @@ def build_bundle(output_path: Path) -> None:
 
         shutil.copytree(locomo_package_root, locomo_root / "locomo_test")
         shutil.copytree(
-            _locomo_configs_root(),
+            _locomo_configs_root(locomo_package_root),
             locomo_root / "configs",
         )
         shutil.copytree(
@@ -71,9 +71,14 @@ def build_bundle(output_path: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--output")
+    mode.add_argument("--print-locomo-root", action="store_true")
     args = parser.parse_args()
-    build_bundle(Path(args.output))
+    if args.print_locomo_root:
+        print(_locomo_package_root().parent)
+    else:
+        build_bundle(Path(args.output))
 
 
 if __name__ == "__main__":

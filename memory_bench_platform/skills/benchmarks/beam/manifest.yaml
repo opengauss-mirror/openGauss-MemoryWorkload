@@ -30,7 +30,6 @@ judging:
   prompt_template: evaluation/judge.txt
   api_format: openai
   timeout_seconds: 900
-  max_tokens: 1024
   env:
     api_key: BEAM_API_KEY
     base_url: BEAM_BASE_URL

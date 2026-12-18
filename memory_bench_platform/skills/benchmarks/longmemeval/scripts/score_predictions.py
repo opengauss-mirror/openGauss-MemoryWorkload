@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
+
+from memory_bench_platform.judges import load_qa_results, scorer_reply, scorer_token_options, scoring_coverage
 
 try:
     from openai import OpenAI
@@ -12,22 +15,26 @@ except Exception:  # pragma: no cover - optional dependency at runtime
     OpenAI = None
 
 
-def export_hypotheses_from_case_results(run_dir: Path) -> Path:
-    case_results = json.loads((run_dir / "reports" / "case_results.json").read_text(encoding="utf-8"))
+def _hypotheses(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "question_id": row.get("question_id", str(row["case_id"])),
+            "hypothesis": row.get("response", ""),
+        }
+        for row in results
+    ]
+
+
+def _write_hypotheses(run_dir: Path, hypotheses: list[dict[str, Any]]) -> Path:
     out_path = run_dir / "reports" / "longmemeval_hypotheses.jsonl"
     with out_path.open("w", encoding="utf-8") as handle:
-        for row in case_results:
-            handle.write(
-                json.dumps(
-                    {
-                        "question_id": row["case_id"],
-                        "hypothesis": row.get("response", ""),
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n"
-            )
+        for row in hypotheses:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
     return out_path
+
+
+def export_hypotheses_from_case_results(run_dir: Path) -> Path:
+    return _write_hypotheses(run_dir, _hypotheses(load_qa_results(run_dir)))
 
 
 def get_anscheck_prompt(task: str, question: str, answer: str, response: str, abstention: bool = False) -> str:
@@ -49,83 +56,88 @@ def get_anscheck_prompt(task: str, question: str, answer: str, response: str, ab
     return template.format(question, answer, response)
 
 
+def parse_verdict(content: str) -> bool | None:
+    # Only the leading verdict counts. Explanations may themselves contain "yes".
+    match = re.match(r"^(yes|no)(?=$|[^\S\n]*[.,:;!。！，：；–—\n-])", content.strip(), re.IGNORECASE)
+    return match.group(1).lower() == "yes" if match else None
+
+
 def score_run(run_dir: Path, ref_path: Path) -> dict[str, Any]:
-    hypotheses_path = export_hypotheses_from_case_results(run_dir)
+    cases = load_qa_results(run_dir)
+    hypotheses = _hypotheses(cases)
+    hypotheses_path = _write_hypotheses(run_dir, hypotheses)
     references = json.loads(ref_path.read_text(encoding="utf-8"))
-    qid2ref = {item["question_id"]: item for item in references}
-    case_results = json.loads((run_dir / "reports" / "case_results.json").read_text(encoding="utf-8"))
+    qid2ref = {str(item["question_id"]): item for item in references}
     autoeval_rows = []
-    total = 0
-    correct = 0
     api_key = os.environ.get("LONGMEMEVAL_API_KEY", "")
     base_url = os.environ.get("LONGMEMEVAL_BASE_URL", "")
     metric_model = os.environ.get("LONGMEMEVAL_METRIC_MODEL", "custom")
-    client = (
-        OpenAI(api_key=api_key, base_url=base_url)
-        if (api_key and base_url and metric_model and OpenAI is not None)
-        else None
-    )
-    if client is None or not base_url or not metric_model:
+    if not (api_key and base_url and metric_model and OpenAI is not None):
         return {
-            "status": "invalid",
-            "reason": "LongMemEval LLM Judge configuration is required; lexical fallback is disabled",
+            **scoring_coverage(len(cases), 0),
+            "overall_accuracy": None,
+            "reason": "missing_judge_config" if OpenAI is not None else "missing_openai_sdk",
             "primary_metric": "accuracy",
             "metrics": [],
             "artifacts": [{"path": str(hypotheses_path), "kind": "hypotheses"}],
         }
-    for row in case_results:
-        ref = qid2ref.get(row["case_id"])
-        if ref is None:
+    client = OpenAI(api_key=api_key, base_url=base_url)
+    token_options = scorer_token_options(run_dir)
+    for case, row in zip(cases, hypotheses, strict=True):
+        verdict = {"model": metric_model, "label": None}
+        autoeval_rows.append({**row, "autoeval_label": verdict})
+        if case.get("missing_result"):
+            verdict["error"] = "missing_result"
             continue
-        total += 1
+        ref = qid2ref.get(row["question_id"])
+        if ref is None or ref.get("answer") is None or not str(ref["answer"]).strip():
+            verdict["error"] = "missing_reference"
+            continue
         prompt = get_anscheck_prompt(
             ref["question_type"],
             ref["question"],
             ref["answer"],
-            str(row.get("response", "")),
-            abstention="_abs" in ref["question_id"],
+            str(row["hypothesis"]),
+            abstention="_abs" in row["question_id"],
         )
         completion = client.chat.completions.create(
             model=metric_model,
             messages=[{"role": "user", "content": prompt}],
             temperature=0,
-            max_tokens=10,
+            **token_options,
         )
-        eval_response = (completion.choices[0].message.content or "").strip().lower()
-        label = "yes" in eval_response
-        autoeval_rows.append(
-            {
-                "question_id": row["case_id"],
-                "hypothesis": row.get("response", ""),
-                "autoeval_label": {"model": metric_model, "label": label},
-            }
-        )
-        if label:
-            correct += 1
+        content, error = scorer_reply(completion)
+        verdict["label"] = None if error else parse_verdict(content)
+        if verdict["label"] is None:
+            verdict.update(error=error or "unparseable_judge_verdict", response=content)
     eval_path = run_dir / "reports" / "longmemeval_hypotheses.jsonl.eval-results-custom"
     with eval_path.open("w", encoding="utf-8") as handle:
         for row in autoeval_rows:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    labels = [row["autoeval_label"]["label"] for row in autoeval_rows]
+    ungraded = labels.count(None)
+    correct = labels.count(True)
+    total = len(labels) - ungraded
+    accuracy = round(correct / total, 4) if total else None
     return {
-        "status": "ok",
+        **scoring_coverage(len(labels), total),
         "primary_metric": "accuracy",
         "metrics": [
             {
                 "name": "accuracy",
-                "value": round(correct / total, 4) if total else 0.0,
+                "value": accuracy,
                 "scope": "run",
                 "unit": "ratio",
                 "direction": "higher_is_better",
             }
-        ],
+        ] if total else [],
         "artifacts": [
             {"path": str(hypotheses_path), "kind": "hypotheses"},
             {"path": str(eval_path), "kind": "judge_results"},
         ],
         "hypotheses_path": str(hypotheses_path),
         "eval_results_path": str(eval_path),
-        "overall_accuracy": round(correct / total, 4) if total else 0.0,
-        "total_scored": total,
+        "overall_accuracy": accuracy,
         "scoring_mode": "llm",
     }
 

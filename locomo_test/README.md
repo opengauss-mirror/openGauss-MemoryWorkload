@@ -1,6 +1,8 @@
 # locomo-test-kit
 
-用这套脚本跑 LoCoMo small 测试。下面以 `ogmem` 为例，用户拿到测试文件后按顺序执行即可。
+> **旧版入口默认关闭。** 新评测推荐使用 [memory-bench](../examples/README.md)。以下步骤仅用于复现旧版测试。
+>
+> 查看帮助无需开启。确需执行时，在 `run`、`check`、`judge` 或 `report` 前加 `--enable-legacy`，例如 `locomo-test --enable-legacy run configs/mini-test.toml`。开关仅对本次命令生效，执行时仍会输出提示。
 
 ## 1. 准备环境
 
@@ -19,8 +21,7 @@ cd locomo_test
 ```
 
 `locomo_test` 会调用 `memory_bench_platform` 的桥接模块，因此仓库根目录是官方安装入口。
-只有在 `memory-bench-platform` 已单独安装或可从包索引获取时，才应进入
-`locomo_test` 子目录单独安装。
+本仓库的评测流程无需另行安装 `locomo-test-kit`。
 
 需要提前准备：
 
@@ -139,19 +140,19 @@ docker restart openclaw_ogmem
 先做健康检查：
 
 ```bash
-python3 -m locomo_test.cli check configs/ogmem-small.toml
+python3 -m locomo_test.cli --enable-legacy check configs/ogmem-small.toml
 ```
 
 跑完整 small：
 
 ```bash
-python3 -m locomo_test.cli run configs/ogmem-small.toml
+python3 -m locomo_test.cli --enable-legacy run configs/ogmem-small.toml
 ```
 
 只验证 ingest 和 QA，不跑 judge：
 
 ```bash
-python3 -m locomo_test.cli run configs/ogmem-small.toml --only health_check,ingest,qa
+python3 -m locomo_test.cli --enable-legacy run configs/ogmem-small.toml --only health_check,ingest,qa
 ```
 
 ## 6. 查看进度和结果

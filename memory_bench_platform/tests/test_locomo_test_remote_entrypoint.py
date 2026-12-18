@@ -13,7 +13,7 @@ def test_locomo_test_remote_entrypoint_keeps_health_check_enabled():
     assert 'build_remote_runtime_bundle.py" --output "${TMP_TAR}"' in text
     assert 'PYTHONPATH="/tmp/locomo_test:/tmp/memory_bench_platform"' in text
     assert 'PYTHONPATH="/tmp/locomo_test:/tmp/memory_bench_platform" python3 -m locomo_test.bootstrap_remote_runtime \\' in text
-    assert 'PYTHONPATH="/tmp/locomo_test:/tmp/memory_bench_platform" python3 -m locomo_test.cli run "configs/${LOCOMO_TEST_CONFIG%.toml}-runtime.toml"' in text
+    assert 'PYTHONPATH="/tmp/locomo_test:/tmp/memory_bench_platform" python3 -m locomo_test.cli --enable-legacy run "configs/${LOCOMO_TEST_CONFIG%.toml}-runtime.toml"' in text
     assert 'LOCOMO_TEST_CONFIG="${LOCOMO_TEST_CONFIG:-openviking-small-stable.toml}"' in text
     assert 'OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR:-/tmp/openclaw-state-${RUN_ID}}"' in text
     assert 'OPENCLAW_HOME_DIR="${OPENCLAW_HOME_DIR:-/tmp/openclaw-home-${RUN_ID}}"' in text

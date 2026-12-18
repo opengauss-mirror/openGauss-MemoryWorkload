@@ -1,11 +1,10 @@
 """Project observed model configuration onto public, reproducible fields."""
-import os
 import re
 from urllib.parse import urlsplit
 
 from .deployment_config import ModelControl, _pointer_value
 from .flywheel.schema import sha256_json
-from .judges import _judge_env
+from .judges import _judge_env, judge_max_tokens
 
 ROLES = ("agent_llm", "memory_llm", "memory_embedding")
 SELECTORS = {
@@ -73,8 +72,7 @@ def judge_identity(judge_runtime: dict) -> dict:
     endpoint = value("base_url")
     provider = str(judge_runtime.get("api_format") or "openai").strip().lower()
     settings = dict(endpoint_sha256=sha256_json(endpoint), temperature=0,
-                    max_tokens=int(judge_runtime.get("max_tokens")
-                                   or os.environ.get("MEMORY_BENCH_JUDGE_MAX_TOKENS", "256")))
+                    max_tokens=judge_max_tokens(judge_runtime))
     hosted = urlsplit(endpoint).scheme == "https" and urlsplit(endpoint).hostname == "api.deepseek.com"
     return _identity(provider, model, None,
                      settings if endpoint and value("api_key") else None, hosted, "judge_runtime")
