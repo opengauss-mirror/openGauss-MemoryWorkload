@@ -56,7 +56,8 @@ export MEMORY_BENCH_TOKEN_PROXY_EXCLUSIVE=1
 export MEMORY_BENCH_TOKEN_PROXY_AUDIT_DIR=/path/to/fresh-memory-proxy-audit
 export LOCOMO_BASE_URL=https://model.example/v1
 export LOCOMO_METRIC_MODEL=your-judge-model
-export MEMORY_BENCH_JUDGE_MAX_TOKENS=2048
+# 可选，仅在需要指定评分输出上限时设置
+# export MEMORY_BENCH_JUDGE_MAX_TOKENS=2048
 # 从私有环境加载 OPENCLAW_GATEWAY_TOKEN 和 LOCOMO_API_KEY。
 python -m memory_bench_platform.cli run \
   --benchmark locomo --agent openclaw --memory-backend jiuwenmemory \

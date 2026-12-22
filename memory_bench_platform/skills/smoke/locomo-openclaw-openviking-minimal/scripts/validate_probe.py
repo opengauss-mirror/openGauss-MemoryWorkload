@@ -94,7 +94,7 @@ def _run_locomo_smoke(probe: dict, run_dir: Path) -> dict:
     else:
         env["PYTHONPATH"] = f"{repo_root / 'locomo_test'}:{repo_root / 'memory_bench_platform'}"
         env["LOCOMO_RUN_LOCK_DIR"] = str(run_dir / ".locks")
-        cmd = [sys.executable, "-m", "locomo_test.cli", "run", str(runtime_config)]
+        cmd = [sys.executable, "-m", "locomo_test.cli", "--enable-legacy", "run", str(runtime_config)]
     proc = subprocess.run(
         cmd,
         cwd=str(repo_root),

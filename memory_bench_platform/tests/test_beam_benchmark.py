@@ -228,6 +228,32 @@ def test_official_beam_http_dispatch_and_retry_count(monkeypatch):
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize("api_format, payload", [
+    ("openai", {"choices": [{"finish_reason": "length", "message": {"content": '{"score": 0'}}]}),
+    ("anthropic", {"stop_reason": "max_tokens", "content": [{"type": "text", "text": '{"score": 0'}]}),
+])
+def test_beam_rejects_truncation_before_json_repair(monkeypatch, api_format, payload):
+    from memory_bench_platform.judges import run_llm_judge
+    from test_llm_judge import _input, _FakeResponse
+
+    monkeypatch.setenv("MEMORY_BENCH_JUDGE_API_KEY", "test")
+    monkeypatch.setenv("MEMORY_BENCH_JUDGE_BASE_URL", "https://judge.invalid/v1")
+    monkeypatch.setenv("MEMORY_BENCH_JUDGE_MODEL", "test")
+    item = _input()
+    item.reference.update(expected_answer=["criterion"], category="information_extraction")
+    result = run_llm_judge("test", item, runtime_config={
+        "api_format": api_format,
+        "profile": "beam_official@1",
+        "handler_path": str(Path(__file__).resolve().parents[1] / "skills/benchmarks/beam/evaluation/official.py"),
+        "handler_protocol": "judge-handler/1",
+        "prompt_template_text": "<rubric_item> / <llm_response>",
+    }, urlopen=lambda request, timeout: _FakeResponse(payload))
+    assert result.label == "judge-error"
+    assert result.score is None and result.passed is None
+    assert "Judge response truncated" in result.rationale
+    assert result.retry_count == 0
+
+
 def test_official_report_averages_samples_before_categories(tmp_path):
     root = Path(__file__).resolve().parents[1] / "skills/benchmarks/beam"
     report = runpy.run_path(str(root / "scripts/report_scores.py"))["write_reports"]
@@ -250,6 +276,13 @@ def test_official_report_averages_samples_before_categories(tmp_path):
     assert all(Path(item["path"]).exists() for item in summary["artifacts"])
     assert summary["mean_score"] == 0.75
     assert summary["official_category_scores"]["information_extraction"] == 0.5
+    assert summary["evaluation_coverage"] == 1.0
+    path.write_text(json.dumps(results[:-1]))
+    partial = report(tmp_path)
+    assert partial["status"] == "partial"
+    assert partial["evaluation_coverage"] == 0.75
+    assert partial["total_ungraded"] == 1
+    assert partial["mean_category_score"] == 0.5
     results[0]["rationale"] = "Legacy rubric Judge"
     path.write_text(json.dumps(results))
     with pytest.raises(ValueError, match="rejudge saved answers"):

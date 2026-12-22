@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import sys
 
-from .config import load_config
-from .pipeline import run_pipeline
+LEGACY_NOTICE = "本次调用使用 locomo-test 旧版评测流程。新评测推荐使用 memory-bench，运行 memory-bench --help 查看用法。"
 
 
 def cmd_run(args):
+    from .config import load_config
+    from .pipeline import run_pipeline
+
     cfg = load_config(args.config)
 
     only = [s.strip() for s in args.only.split(",")] if args.only else None
@@ -19,7 +21,7 @@ def cmd_run(args):
 
 
 def cmd_judge(args):
-    from .config import Config, JudgeEnv
+    from .config import Config, JudgeEnv, load_config
     from .judge import run_judge
     import os
 
@@ -67,7 +69,12 @@ def cmd_report(args):
 def main():
     parser = argparse.ArgumentParser(
         prog="locomo-test",
-        description="LoCoMo benchmark test toolkit for OpenClaw",
+        description="旧版 LoCoMo 入口默认关闭，推荐使用 memory-bench。",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--enable-legacy", action="store_true",
+        help="仅为本次命令启用旧版入口，请放在子命令前。",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -100,6 +107,9 @@ def main():
     p_report.set_defaults(func=cmd_report)
 
     args = parser.parse_args()
+    if not args.enable_legacy:
+        parser.error("locomo-test 旧版入口默认关闭。建议使用 memory-bench。确需使用时请在子命令前加 --enable-legacy。")
+    print(f"警告：{LEGACY_NOTICE}", file=sys.stderr, flush=True)
     args.func(args)
 
 

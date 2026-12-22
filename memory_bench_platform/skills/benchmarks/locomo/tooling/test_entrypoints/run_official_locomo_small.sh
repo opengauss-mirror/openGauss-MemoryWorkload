@@ -21,6 +21,9 @@ OUTPUT_DIR="${OUTPUT_DIR:-/tmp/${RUN_ID}}"
 LOCAL_OUTPUT_DIR="${OUTPUT_DIR}"
 REMOTE_OUTPUT_DIR="/tmp/${RUN_ID}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ "${SKIP_JUDGE}" != "true" ]; then
+  LOCOMO_ROOT="$(python3 "${SCRIPT_DIR}/build_remote_runtime_bundle.py" --print-locomo-root)"
+fi
 PLATFORM_RUNS_ROOT="${PLATFORM_RUNS_ROOT:-${PWD}/runs}"
 PLATFORM_IMPORT_ENABLED="${PLATFORM_IMPORT_ENABLED:-true}"
 OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR:-/tmp/openclaw-state-${RUN_ID}}"
@@ -1098,7 +1101,7 @@ if [ "${SKIP_JUDGE}" != "true" ]; then
     exit 1
   fi
 
-  python3 -m locomo_test.cli judge \
+  PYTHONPATH="${LOCOMO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" python3 -P -m locomo_test.cli --enable-legacy judge \
     --input "${PHASE_CSV}" \
     --token "${SEED_KEY}" \
     --base-url "${BASE_URL}" \

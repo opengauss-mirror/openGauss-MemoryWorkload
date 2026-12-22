@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from memory_bench_platform.judges import load_qa_results, scorer_reply, scorer_token_options, scoring_coverage
+
 try:
     from openai import OpenAI
 except Exception:  # pragma: no cover
@@ -33,78 +35,89 @@ Respond with JSON only: {{"is_correct": "CORRECT" or "WRONG", "reasoning": "your
 
 
 def export_locomo_case_results_to_csv(run_dir: Path) -> Path:
-    rows = json.loads((run_dir / "reports" / "case_results.json").read_text(encoding="utf-8"))
+    return _write_csv(run_dir, load_qa_results(run_dir))
+
+
+def _qa_row(case: dict[str, Any]) -> dict[str, str]:
+    def text(key: str) -> str:
+        value = case.get(key)
+        return "" if value is None else str(value)
+
+    return {
+        "case_id": str(case["case_id"]),
+        "question": text("question"),
+        "expected": text("expected_answer"),
+        "response": text("response"),
+    }
+
+
+def _write_csv(run_dir: Path, rows: list[dict[str, Any]]) -> Path:
     out_path = run_dir / "reports" / "locomo_qa_results.csv"
     with out_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=["case_id", "question", "expected", "response", "category"])
         writer.writeheader()
         for row in rows:
-            writer.writerow(
-                {
-                    "case_id": row["case_id"],
-                    "question": row.get("question", ""),
-                    "expected": row.get("expected_answer", ""),
-                    "response": row.get("response", ""),
-                    "category": row.get("category", ""),
-                }
-            )
+            writer.writerow({**_qa_row(row), "category": row.get("category", "")})
     return out_path
 
 
-def _parse_grade(content: str) -> tuple[bool, str]:
+def _parse_grade(content: str) -> tuple[str | None, str]:
     start = content.find("{")
     end = content.rfind("}")
-    if start != -1 and end != -1:
-        result = json.loads(content[start:end + 1].strip())
-        is_correct = result.get("is_correct", "WRONG").strip().upper() == "CORRECT"
-        return is_correct, result.get("reasoning", "")
-    return False, f"[PARSE ERROR] Invalid response: {content}"
+    if start < 0 or end <= start:
+        return None, ""
+    try:
+        result = json.loads(content[start:end + 1])
+    except json.JSONDecodeError:
+        return None, ""
+    grade = str(result.get("is_correct", "")).strip().upper()
+    if grade not in ("CORRECT", "WRONG"):
+        return None, ""
+    return grade, str(result.get("reasoning") or "")
 
 
 def score_run(run_dir: Path) -> dict[str, Any]:
-    csv_path = export_locomo_case_results_to_csv(run_dir)
+    cases = load_qa_results(run_dir)
+    csv_path = _write_csv(run_dir, cases)
     api_key = os.environ.get("LOCOMO_API_KEY", "")
     base_url = os.environ.get("LOCOMO_BASE_URL", "")
     model = os.environ.get("LOCOMO_METRIC_MODEL", "")
     if not (api_key and base_url and model and OpenAI is not None):
         return {
-            "status": "missing_judge_config",
+            **scoring_coverage(len(cases), 0),
+            "overall_accuracy": None,
+            "reason": "missing_judge_config" if OpenAI is not None else "missing_openai_sdk",
             "csv_path": str(csv_path),
         }
 
     client = OpenAI(api_key=api_key, base_url=base_url)
-    rows = list(csv.DictReader(csv_path.open(encoding="utf-8")))
-    scored = []
-    correct = 0
-    for row in rows:
+    results = []
+    token_options = scorer_token_options(run_dir)
+    for case in cases:
+        row = _qa_row(case)
+        if case.get("missing_result"):
+            results.append({**row, "result": None, "reasoning": "", "error": "missing_result"})
+            continue
         prompt = get_locomo_prompt(row["question"], row["expected"], row["response"])
         completion = client.chat.completions.create(
             model=model,
             messages=[{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
             temperature=0,
-            max_tokens=256,
+            **token_options,
         )
-        ok, reason = _parse_grade((completion.choices[0].message.content or "").strip())
-        scored.append(
-            {
-                "case_id": row["case_id"],
-                "question": row["question"],
-                "expected": row["expected"],
-                "response": row["response"],
-                "result": "CORRECT" if ok else "WRONG",
-                "reasoning": reason,
-            }
-        )
-        if ok:
-            correct += 1
+        content, error = scorer_reply(completion)
+        grade, reason = (None, "") if error else _parse_grade(content)
+        results.append({**row, "result": grade, "reasoning": reason})
+        if grade is None:
+            results[-1].update(error=error or "unparseable_judge_verdict", judge_response=content)
     out_path = run_dir / "reports" / "locomo_qa_results.scored.json"
-    out_path.write_text(json.dumps(scored, ensure_ascii=False, indent=2), encoding="utf-8")
+    out_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    grades = [row["result"] for row in results if row["result"] is not None]
     return {
-        "status": "ok",
+        **scoring_coverage(len(results), len(grades)),
         "csv_path": str(csv_path),
         "scored_path": str(out_path),
-        "overall_accuracy": round(correct / len(scored), 4) if scored else 0.0,
-        "total_scored": len(scored),
+        "overall_accuracy": round(grades.count("CORRECT") / len(grades), 4) if grades else None,
         "scoring_mode": "llm",
     }
 

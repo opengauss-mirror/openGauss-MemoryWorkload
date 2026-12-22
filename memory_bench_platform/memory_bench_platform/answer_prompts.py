@@ -8,6 +8,8 @@ import subprocess
 from pathlib import Path
 from string import Formatter
 
+from .judges import judge_api_format, judge_max_tokens
+
 DEFAULT_RULES = (
     "Answer directly and concisely using the supplied memory evidence. "
     "Do not invent facts. If evidence is insufficient, say so."
@@ -79,8 +81,8 @@ def snapshot_prompts(run_dir, config, skill_dir, manifest, integration):
                    "source": "operator-declared; verify against Agent response artifacts",
                    "parameters": "Agent-owned; not overridden by the prompt profile"},
         "judge": {"model": os.environ.get(judge_model_env) or judge.get("model"),
-                  "temperature": 0 if judge.get("api_format", "openai") != "anthropic" else None,
-                  "max_tokens": int(judge.get("max_tokens") or os.environ.get("MEMORY_BENCH_JUDGE_MAX_TOKENS", "256"))},
+                  "temperature": None if judge_api_format(judge) == "anthropic" else 0,
+                  "max_tokens": judge_max_tokens(judge)},
     }
     record = {"models": models, "benchmark": manifest.id, "integration": integration, "prompts": records,
               "git_commit": commit, "working_tree_dirty": dirty,
