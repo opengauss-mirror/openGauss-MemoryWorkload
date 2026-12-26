@@ -71,7 +71,7 @@ def _freeze_comparison(config, cwd, archive, confirm_of):
                     model_mode=resolve_model_mode(group, combo, config.experiment.model_mode),
                     memory_integration=combo.memory_integration,
                     topology=dict(agent=combo.agent, memory=shared.memory if shared else combo.memory,
-                        agent_replicas=len(combo.agent_services()), gateway_pool=combo.gateway_pool,
+                        agent_replicas=len(combo.agent_services()) or None, gateway_pool=combo.gateway_pool,
                         vector=shared.vector if shared else combo.vector,
                         graph=shared.graph if shared else combo.graph,
                         mock=combo.mock or (shared.mock if shared else None)))

@@ -1,6 +1,6 @@
-# 用已有记忆服务和 OpenClaw 运行评测
+# 用已有记忆服务运行评测
 
-在运行 Workload 的 Linux 主机打开 Bash。需要一个已配置回答模型、启用 `/v1/responses` 的 OpenClaw Gateway，以及可访问的记忆服务和评分模型。若记忆服务使用 Embedding，请先在该服务中配置可用的模型、地址、密钥及匹配的向量维度。`/readyz` 只能确认 Gateway 就绪。以下命令在同一终端执行。
+在 Linux 主机上打开 Bash，完成平台安装和数据准备后，选择 [DeepSeek Harness](#deepseek-harness) 或 [OpenClaw](#openclaw)。请确认记忆服务和评分模型可访问。若使用 Embedding，请在记忆服务中配置模型、地址、密钥及匹配的向量维度。以下命令在同一终端执行。
 
 ```bash
 git clone https://gitcode.com/opengauss/openGauss-MemoryWorkload
@@ -54,7 +54,63 @@ PYTHON
 
 完成上述准备后，在仓库根目录选择下面一个模式和一个记忆系统。每个例子通过 `MEMORY_BACKEND` 指定本次后端。模板中的示例地址、密钥和路径须换为当前服务的值；已在 Shell 导出的其他同名变量优先于配置文件。
 
-## backend_direct：连接已有记忆 API
+## DeepSeek Harness
+
+在宿主机上安装[官方 SDK](https://github.com/deepseek-ai/deepseek-harness)，无需 OpenClaw Gateway。以下命令从仓库根目录执行，使用上面激活的虚拟环境。
+
+```bash
+python -m pip install -e '.[deepseek-harness]'
+dir=examples/existing-services
+test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
+export DEEPSEEK_API_KEY='替换为答题模型密钥'
+export DEEPSEEK_MODEL=deepseek-v4-flash
+# 使用兼容代理时填写，默认使用 SDK 官方地址
+# export DEEPSEEK_BASE_URL=https://your-provider.example/v1
+memory-bench validate --agent deepseek-harness
+```
+
+检查输出中 `agent.status` 为 `ok`。这一步会实际请求一次答题模型。两个实验文件均通过 `DSH_SDK_VERSION` 显式选择兼容插件的预发布版 `0.2.1rc2`。直接使用 `run` 参数时可传 `--version-override deepseek-harness=0.2.1rc2`。未指定时按官方最新正式版解析，无法解析或版本不兼容时会终止评测。此版本使用 Messages 流式协议，以上代理示例会请求 `/v1/messages`。仅提供 Chat Completions 的代理无法用于该答题路径。
+
+编辑 `examples/existing-services/.env`，按上表填写数据集和 Judge 配置，忽略 `OPENCLAW_*`。首次验证可设置 `BENCHMARK_ID=locomo` 和 `DATA_PATH=../../memory_bench_platform/tests/fixtures/locomo_minimal.json`。评测会写入记忆，请使用专用测试服务。
+
+| 所选服务 | 需要配置的变量 |
+|---|---|
+| oGMemory 直连或插件 | `OGMEM_API_URL`（如 `http://127.0.0.1:8090`）和服务要求的 `OGMEM_API_KEY` |
+| Mem0 OSS 直连 | `MEM0_API_URL`（如 `http://127.0.0.1:8000`），按接口设置 `MEM0_HTTP_PROFILE=server` 或 `benchmark`，需要认证时填写 `MEM0_API_KEY` |
+
+### Harness 直连
+
+Workload 写入历史、等待就绪并检索，每道题将召回证据和问题交给 Harness。先设置 `cfg`，再按服务选择一条运行命令。
+
+```bash
+cfg=examples/existing-services/experiment-deepseek-harness.yaml
+MEMORY_BACKEND=ogmemory memory-bench run --config "$cfg"
+MEMORY_BACKEND=mem0 memory-bench run --config "$cfg"
+```
+
+### Harness 官方插件
+
+Harness 插件模式目前仅支持 oGMemory，直接加载其官方 Cordis 插件，由插件负责写入、检索和组装上下文。Workload 按运行和样本分配独立身份，串行执行样本。历史阶段只开启自动捕获，QA 阶段关闭捕获、开启自动召回。插件采用官方检索配置，`OGMEM_COMPOSE_TOKEN_BUDGET` 仅适用于直连。
+
+先在同一终端[安装 Harness 插件公共依赖](deploy-and-test.md#harness-插件公共依赖)，保留 `DSH_PLUGIN_DIR` 和 `DSH_PLUGIN_NODE_MODULES`。使用已有服务时不需要执行 Docker 命令。
+
+#### Harness 与 oGMemory
+
+该插件为实验性开发构建。接受该构建时，继续[安装 oGMemory 官方插件](deploy-and-test.md#安装-ogmemory-官方插件)，保留同一终端导出的 `DSH_ALLOW_DEV_PLUGIN=true`，然后回到这里运行评测。远程服务建议使用 HTTPS。仅在可信测试网络中使用明文 HTTP 时设置 `DSH_ALLOW_INSECURE_HTTP=true`。
+
+```bash
+memory-bench run --config examples/existing-services/experiment-deepseek-harness-plugin.yaml
+```
+
+历史回合由插件调用 `after_turn`，QA 通过 `compose` 自动召回。评测关闭显式工具和额外的 Trace 上报，无需手动执行 compact。
+
+Harness 用户可直接[查看结果与保留的数据](#查看结果与保留的数据)。
+
+## OpenClaw
+
+准备已配置回答模型并启用 `/v1/responses` 的 Gateway。`/readyz` 只能确认 Gateway 就绪，按下方所选模式检查实际请求。
+
+### backend_direct：连接已有记忆 API
 
 下面每个例子都使用 `.env`。选择已关闭记忆插件自动写入与召回的回答 Gateway，填写从 Workload 主机可达的 `OPENCLAW_GATEWAY_URL` 和访问令牌 `OPENCLAW_GATEWAY_TOKEN`。填写所选数据集的 `DATA_PATH`、`BENCHMARK_ID` 和评分模型三项配置（见上表），再按下方说明启用对应服务的变量，删除变量前的 `#` 并填写真实值。
 
@@ -85,7 +141,7 @@ PYTHON
 }
 ```
 
-### oGMemory · backend_direct
+#### oGMemory · backend_direct
 
 在 `.env` 填宿主机可访问的 `OGMEM_API_URL` 和服务密钥 `OGMEM_API_KEY`。
 
@@ -100,7 +156,7 @@ MEMORY_BACKEND=ogmemory memory-bench run --config "$dir/experiment.yaml"
 )
 ```
 
-### OpenViking · backend_direct
+#### OpenViking · backend_direct
 
 启用并填写 `OPENVIKING_API_URL`、`OPENVIKING_API_KEY`、`OPENVIKING_ACCOUNT_ID`、`OPENVIKING_USER_ID`、`OPENVIKING_BIN`。Workload 主机须安装与服务匹配的 `ov` 命令。 首次使用时先选择显示语言。英文界面可用 `ov language en`。
 
@@ -118,7 +174,7 @@ MEMORY_BACKEND=openviking memory-bench run --config "$dir/experiment.yaml"
 )
 ```
 
-### Mem0 · backend_direct
+#### Mem0 · backend_direct
 
 启用 `MEM0_API_URL`，将 `MEM0_HTTP_PROFILE` 设为该 OSS 服务对应的 `server` 或 `benchmark`；启用鉴权时填写 `MEM0_API_KEY`。
 
@@ -133,7 +189,7 @@ MEMORY_BACKEND=mem0 memory-bench run --config "$dir/experiment.yaml"
 )
 ```
 
-### MemOS · backend_direct
+#### MemOS · backend_direct
 
 启用 `MEMOS_API_URL`，指向已启用 scheduler 和任务状态查询的 MemOS product API；按服务要求填写 `MEMOS_API_KEY`。
 新样本首次写入若未返回记忆 ID，报告会标记写入未确认。
@@ -149,7 +205,7 @@ MEMORY_BACKEND=memos memory-bench run --config "$dir/experiment.yaml"
 )
 ```
 
-### JiuwenMemory · backend_direct
+#### JiuwenMemory · backend_direct
 
 启用 `JIUWENMEMORY_API_URL`、`JIUWENMEMORY_ORG`、`JIUWENMEMORY_USER`，根地址去掉 `/v1` 或 `/mcp`；按服务要求填写 `JIUWENMEMORY_API_KEY`。
 
@@ -164,7 +220,7 @@ MEMORY_BACKEND=jiuwenmemory memory-bench run --config "$dir/experiment.yaml"
 )
 ```
 
-### Hindsight · backend_direct
+#### Hindsight · backend_direct
 
 启用 `HINDSIGHT_API_URL`，填写宿主机可访问的服务根地址；启用鉴权时填写 `HINDSIGHT_API_KEY`。
 
@@ -179,7 +235,7 @@ MEMORY_BACKEND=hindsight memory-bench run --config "$dir/experiment.yaml"
 )
 ```
 
-## agent_plugin：连接已有插件 Gateway
+### agent_plugin：连接已有插件 Gateway
 
 在专用 Gateway 的 Docker 主机上执行。Workload 会切换写入与只读 QA 配置并重启该容器，请独占使用。先查询自己的容器、宿主端口和运行目录；若还没有兼容的专用 Gateway，请按[部署并测试](deploy-and-test.md)准备。
 
@@ -217,7 +273,7 @@ PYTHON
 }
 ```
 
-### oGMemory · agent_plugin
+#### oGMemory · agent_plugin
 
 oGMemory 插件评测仅支持 OpenClaw 的 `main` Agent。请保留默认配置 `runtime.agent_id: main`。如果 `agents.list` 使用环境变量，请确认 Gateway 容器内展开后的 Agent 列表包含 `main`。Agent 注册状态由 OpenClaw 在请求时校验。不同样本通过独立的 `accountId` 和 `userId` 隔离记忆。
 
@@ -234,7 +290,7 @@ MEMORY_BACKEND=ogmemory memory-bench run --config "$dir/experiment-plugin.yaml"
 )
 ```
 
-### OpenViking · agent_plugin
+#### OpenViking · agent_plugin
 
 启用 `OPENVIKING_GATEWAY_CONTAINER`、`OPENVIKING_DEPLOYMENT_RUNTIME`、`OPENVIKING_PLUGIN_API_URL`、`OPENVIKING_PLUGIN_API_KEY`。使用部署模板生成的运行目录、宿主机可访问的 API 和插件使用的密钥。
 
@@ -249,7 +305,7 @@ MEMORY_BACKEND=openviking memory-bench run --config "$dir/experiment-plugin.yaml
 )
 ```
 
-### Mem0 · agent_plugin
+#### Mem0 · agent_plugin
 
 启用 `MEM0_GATEWAY_CONTAINER` 和 `MEM0_PLUGIN_STATE_FILE`（运行目录下的 `phase.json`）。确认官方插件已连接本次测试的向量库。
 
@@ -264,7 +320,7 @@ MEMORY_BACKEND=mem0 memory-bench run --config "$dir/experiment-plugin.yaml"
 )
 ```
 
-### MemOS · agent_plugin
+#### MemOS · agent_plugin
 
 启用 `MEMOS_LOCAL_GATEWAY_CONTAINER`、`MEMOS_LOCAL_RUNTIME_DIR`、`MEMOS_LOCAL_VIEWER_URL`。Viewer 使用容器 18799 对应的宿主端口；准备未被前一次 run 占用的专用运行目录和 SQLite。
 
@@ -279,7 +335,7 @@ MEMORY_BACKEND=memos memory-bench run --config "$dir/experiment-plugin.yaml"
 )
 ```
 
-### JiuwenMemory · agent_plugin
+#### JiuwenMemory · agent_plugin
 
 启用 `JIUWEN_MCP_GATEWAY_CONTAINER`、`JIUWENMEMORY_DEPLOYMENT_RUNTIME`、`JIUWENMEMORY_MCP_URL`。MCP 地址取 `openclaw.json` 中 `mcp.servers.jiuwen.url` 原值，须从 Gateway 容器可达。
 
@@ -294,7 +350,7 @@ MEMORY_BACKEND=jiuwenmemory memory-bench run --config "$dir/experiment-plugin.ya
 )
 ```
 
-### Hindsight · agent_plugin
+#### Hindsight · agent_plugin
 
 启用 `HINDSIGHT_GATEWAY_CONTAINER`、`HINDSIGHT_PLUGIN_RUNTIME`、`HINDSIGHT_PLUGIN_API_URL`。保留已验证的官方插件挂载和 `provenance.json`，填写宿主可访问的 API。
 
@@ -311,7 +367,7 @@ MEMORY_BACKEND=hindsight memory-bench run --config "$dir/experiment-plugin.yaml"
 
 ## 查看结果与保留的数据
 
-两种模式都会保留已有的 Gateway 和记忆服务。测试写入的记忆可能留在后端；如需从空数据开始，请使用专用测试实例或该后端支持的独立数据空间。报告和日志保存在本次运行目录。
+已有的记忆服务及 OpenClaw Gateway 会保留。测试写入的记忆可能留在后端；如需从空数据开始，请使用专用测试实例或该后端支持的独立数据空间。报告和日志保存在本次运行目录。
 
 在命令输出的本次运行目录查看 `reports/summary.json`。先核对 `run_validity.valid` 和 `evaluation_coverage`，再看 `benchmark_score`。逐题结果在 `reports/case_results.json`。使用 JiuwenMemory 插件时，还要检查 `artifacts/memory_plugin/openclaw-jiuwenmemory/` 的回执。写入看 `ingest_verified`，问答看 `recall_verified`；仅有搜索调用次数不足以确认召回成功。
 
@@ -341,7 +397,9 @@ memory-bench score-run --benchmark beam --run-dir "$run_dir"
 `reports/case_results.json` 的 `qa_memory_verification` 标注该题的插件证据。
 `verified` 表示回执已确认，`unverified` 表示回执缺失或无法关联，
 `violation` 表示已确认违反评测条件。
-例如 Mem0 在本题日志窗口产生多条无法关联的回执时，正常回答仍可评分。
+Harness 插件通过本机临时记录器转发请求，归档操作路径和状态码。`verified` 表示检索请求成功，不能证明结果非空。未观察到成功请求时标记为 `unverified`，保留已完成的评分。每段历史和每道 QA 各启动一个独立进程，时延包含冷启动。可在 `reports/token_summary.md` 查看 `agent_ingest` 和 `agent_qa`，记忆服务内部用量需另行采集。
+
+使用 OpenClaw 时，Mem0 在本题日志窗口产生多条无法关联的回执时，正常回答仍可评分。
 MemOS 成功读取本题搜索未命中的原文时，评分只用于诊断。
 
 在 `reports/summary.json` 的 `resource_summary.evaluation.qa_memory_verification`

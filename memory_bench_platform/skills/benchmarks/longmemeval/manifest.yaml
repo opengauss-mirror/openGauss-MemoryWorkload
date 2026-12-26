@@ -34,7 +34,6 @@ dataset:
   requires_data_path: true
 execution:
   mode: multi_turn
-  requires_stateful_agent: true
   task_isolation: per_task
 judging:
   mode: external
@@ -51,7 +50,7 @@ judging:
 integration:
   protocol_version: benchmark/1
 requirements:
-  agent:
+  history:
     multi_turn: true
     stateful_session: true
   memory:

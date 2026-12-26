@@ -233,6 +233,8 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                     for key in ("OPENCLAW_POOL_ENABLED", "OPENCLAW_POOL_ROUTE_PREFIX"):
                         env.pop(key, None)
                     for template in (agent, memory):
+                        if not template.client:
+                            continue
                         for target, source in template.client.environment_from.items():
                             env[target] = os.environ[source]
                     memory_service = "agent_" + combo.id.replace("-", "_") if memory.placement == "agent" else "memory"
@@ -245,7 +247,7 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                         env["OPENCLAW_TRANSPORT"] = "http"
                         env["OPENCLAW_POOL_ENABLED"] = "1"
                         env["OPENCLAW_POOL_ROUTE_PREFIX"] = f"{suite_id}:{combo.id}"
-                    else:
+                    elif agent.client:
                         env[agent.client.endpoint_env] = _child_url(group_ports, "agent_" + combo.id.replace("-", "_"), agent)
                     env.pop("MEMORY_BENCH_DEPLOYED_SAMPLE_GATEWAYS", None)
                     binding = state.plugin_runtimes.get(combo.id)

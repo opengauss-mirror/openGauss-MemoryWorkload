@@ -2,7 +2,7 @@
 
 Workload 使用 Docker Compose v2 创建测试容器，完成历史写入、QA 和评分，自动清理本次部署。以下命令在 Linux 的 Bash 中执行。
 
-先在 Linux 上完成一次平台安装和数据准备，再从下方两个模式中选择一个，执行所选记忆系统的完整示例。命令均从仓库根目录运行。
+先在 Linux 上完成一次平台安装和数据准备，再选择 [DeepSeek Harness](#deepseek-harness) 或 OpenClaw 的部署示例。命令均从仓库根目录运行。
 
 安装平台并准备数据。已有 LoCoMo 格式数据时可跳过下载，在 .env 中把 DATA_PATH 指向该文件。安装后按下表选择数据。
 
@@ -53,9 +53,91 @@ PYTHON
 
 自备文件也可使用绝对路径。LoCoMo 使用 conversation 和 QA 格式；LongMemEval 每条记录包含一个问题、参考答案和带日期的 haystack sessions。更换同格式的样本集只改 DATA_PATH。评测结果比较时请记录实际使用的文件。[LongMemEval 数据文件](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/tree/main)
 
-部署需要 Docker Compose v2 和与主机架构匹配的镜像。以下按 LoCoMo 全量示范。每段都会打开对应系统的 `.env`，填写 `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`（容器可访问的回答模型）及 `LOCOMO_BASE_URL`、`LOCOMO_METRIC_MODEL`、`LOCOMO_API_KEY`（评分模型）。切换数据集时按上表更换数据和评分配置。每个示例在新的 Bash 中运行时，先进入仓库并激活 `.venv`；避免沿用其他实验导出的同名变量。
+部署需要 Docker Compose v2 和与主机架构匹配的镜像。以下按 LoCoMo 全量示范。每段都会打开对应系统的 `.env`，填写 `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`（容器可访问的模型）及 `LOCOMO_BASE_URL`、`LOCOMO_METRIC_MODEL`、`LOCOMO_API_KEY`（评分模型）。切换数据集时按上表更换数据和评分配置。每个示例在新的 Bash 中运行时，先进入仓库并激活 `.venv`；避免沿用其他实验导出的同名变量。
 
 使用代理时，Workload 会把同一 Compose 网络内的服务名和回环地址追加到容器的 `NO_PROXY` / `no_proxy`，并保留环境或服务配置中已有的条目。
+
+## DeepSeek Harness
+
+Harness 使用[宿主机 Agent 配置](../docs/deployment-yaml.md#宿主机-agent)，Compose 只部署记忆服务和依赖。无需 OpenClaw 镜像或 Gateway。先在当前虚拟环境中执行以下命令。
+
+```bash
+python -m pip install -e '.[deepseek-harness]'
+docker compose version
+```
+
+Harness 实验示例在 `environment` 中显式选择 `DSH_SDK_VERSION: "0.2.1rc2"`，使用与插件兼容的官方预发布版。版本与本机安装不一致时会终止评测。两个 oGMemory 实验共用 `deployment.yaml`，部署名和模式由各自的实验文件提供。请勿在 Shell 或 `.env` 中覆盖 `DSH_OGMEMORY_DEPLOYMENT` 和 `DSH_OGMEMORY_MODE`。
+
+在所选目录的 `.env` 中填写 `DEEPSEEK_API_KEY`、`DEEPSEEK_MODEL`。使用代理时设置支持 Messages 流式协议的 `DEEPSEEK_BASE_URL`。`LLM_*` 和 `EMBEDDING_*` 供记忆服务使用，填写容器可访问的地址和正确的向量维度。按上表配置数据和 Judge。首次验证可用 `DATA_PATH=../../memory_bench_platform/tests/fixtures/locomo_minimal.json`。实验自动分配宿主机端口并清理本次创建的容器。
+
+### oGMemory 直连或官方插件
+
+准备支持向量扩展的 openGauss 镜像，填写 `OPENGAUSS_IMAGE`、`DB_PASSWORD`、`OGMEM_API_KEY`。使用本地构建的 oGMemory 镜像时修改 `MEMORY_IMAGE` 并跳过拉取。
+
+```bash
+dir=examples/ogmemory-deepseek-harness
+test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
+vi "$dir/.env"
+docker pull swr.cn-north-4.myhuaweicloud.com/kunpeng-ai/ogmemory:20261117
+```
+
+直连模式执行以下命令。
+
+```bash
+memory-bench experiment --config examples/ogmemory-deepseek-harness/experiment-direct.yaml
+```
+
+使用插件模式时，在同一终端完成下面两步安装，保留导出的 `DSH_PLUGIN_NODE_MODULES`。
+
+#### Harness 插件公共依赖
+
+使用 Linux、Node.js 24、npm、Git 和 tar。从 Workload 根目录在同一 Bash 中执行。先准备公共依赖，再安装 oGMemory 插件。插件目录可以复用。
+
+```bash
+export DSH_PLUGIN_DIR="$HOME/.local/share/memory-bench/dsh-0.2.1"
+export DSH_PLUGIN_NODE_MODULES="$DSH_PLUGIN_DIR/node_modules"
+mkdir -p "$DSH_PLUGIN_DIR"
+npm install --prefix "$DSH_PLUGIN_DIR" --ignore-scripts --save-exact \
+  @deepseek-ai/cordis@4.0.5 @deepseek-ai/dsh-agent@0.2.1-rc.2 \
+  @deepseek-ai/dsh-session@0.2.1-rc.2 @deepseek-ai/dsh-system-prompt@0.2.1-rc.2 \
+  @deepseek-ai/dsh-tools@0.2.1-rc.2 @deepseek-ai/dsh-llm@0.2.1-rc.2 @deepseek-ai/dsh-scope@0.2.1-rc.2
+```
+
+#### 安装 oGMemory 官方插件
+
+以下是**实验选项**。该插件由官方开发提交构建，未作为正式 release 验证。只有明确接受该构建时才设置 `DSH_ALLOW_DEV_PLUGIN=true`。Workload 校验安装包的版本、清单及 JavaScript 源码摘要，在运行契约和分析报告中标记非正式构建。直连无需设置此变量。
+
+根据[官方说明](https://gitcode.com/opengauss/oGMemory/tree/dev/plugins/deepseek-harness)，从固定的 dev 提交打包适配 Harness 0.2.1-rc.2 的插件。使用项目依赖固定的 SDK 0.2.1rc2，Harness 0.3.0rc2 会停用此版本的插件。
+
+```bash
+export DSH_ALLOW_DEV_PLUGIN=true
+src=$(mktemp -d)
+git clone -b dev https://gitcode.com/opengauss/oGMemory.git "$src"
+git -C "$src" checkout f70ba22a689c49c971bf2bf5eed699244b5a016b
+(cd "$src/plugins/deepseek-harness" && node scripts/pack.mjs 0.2.1-rc.2)
+cp "$src/plugins/deepseek-harness/dist/opengauss-ogmemory-dsh-plugin-0.2.1.tgz" "$DSH_PLUGIN_DIR/"
+npm install --prefix "$DSH_PLUGIN_DIR" --ignore-scripts --save-exact \
+  "$DSH_PLUGIN_DIR/opengauss-ogmemory-dsh-plugin-0.2.1.tgz"
+```
+
+已有 oGMemory 服务的用户请返回[已有服务评测](existing-services.md#harness-与-ogmemory)。一键部署用户执行以下命令，服务地址由 Workload 自动提供。
+
+```bash
+memory-bench experiment --config examples/ogmemory-deepseek-harness/experiment.yaml
+```
+
+### Mem0 OSS 直连
+
+先查看[直连参数并准备 Mem0 镜像](#mem0-images)，保留 `MEM0_HTTP_PROFILE=benchmark`。DeepSeek Harness 与 Mem0 仅支持直连模式。
+
+```bash
+dir=examples/mem0-deepseek-harness
+test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
+vi "$dir/.env"
+memory-bench experiment --config "$dir/experiment-direct.yaml"
+```
+
+以下各节为 OpenClaw 示例。Harness 用户可直接[查看结果与清理](#查看结果与清理)。
 
 ## backend_direct：部署记忆 API 和回答 Gateway
 
@@ -156,14 +238,16 @@ memory-bench experiment --config "$dir/experiment-direct.yaml"
 填写 `EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_API_KEY`、`EMBEDDING_DIMENSION`，维度须与模型实际输出一致。
 `EMBEDDING_DIMENSION` 用于 Qdrant 存储，Embedding 请求默认使用模型原生维度。 保留 `MEM0_HTTP_PROFILE=benchmark`。构建使用 Mem0 官方 Benchmark HTTP 服务源码和 PyPI 发布的 `mem0ai==2.2.1`。
 
+<a id="mem0-images"></a>
+
+OpenClaw 和 DeepSeek Harness 共用 Mem0 镜像准备命令，各自使用独立的直连配置。
+
+- OpenClaw 直连沿用 Mem0 的默认抽取上限和 Qdrant 默认线程配置。DeepSeek Harness 的 [Mem0 模板](mem0-deepseek-harness/configs/mem0-direct.yaml) 将记忆抽取的 `llm.config.max_tokens` 设为 `8192`。若写入返回 HTTP 200 但记忆数为 0，请检查 Mem0 日志中的 `Error parsing extraction response` 和模型输出上限。
+- Harness 示例将 Qdrant 服务线程和搜索线程各设为 `4`，避免高核数主机启动过多线程。可在 `mem0-deepseek-harness/.env` 调整 `MEM0_QDRANT_MAX_WORKERS` 和 `MEM0_QDRANT_MAX_SEARCH_THREADS`。跨 Agent 对比时，请先对齐记忆抽取预算和线程配置。
+
 ```bash
 (
 set -eu
-dir=examples/mem0-openclaw
-test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
-docker compose version
-export OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.6.9
-docker pull "$OPENCLAW_IMAGE"
 docker pull python:3.11-slim-bookworm
 mkdir -p vendor
 test -d vendor/mem0-benchmarks/.git || git clone https://github.com/mem0ai/memory-benchmarks.git vendor/mem0-benchmarks
@@ -179,6 +263,19 @@ export DIRECT_MEMORY_IMAGE=workload-mem0-http:4b61c5d-mem0ai2.2.1
   docker build -t "$DIRECT_MEMORY_IMAGE" "$build_dir"
 )
 docker pull qdrant/qdrant:v1.15.3
+)
+```
+
+Harness 用户请返回 [Mem0 OSS 直连](#mem0-oss-直连)。OpenClaw 用户继续执行以下命令。
+
+```bash
+(
+set -eu
+dir=examples/mem0-openclaw
+test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
+docker compose version
+export OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.6.9
+docker pull "$OPENCLAW_IMAGE"
 vi "$dir/.env"
 memory-bench experiment --config "$dir/experiment-direct.yaml"
 )
@@ -557,7 +654,9 @@ memory-bench score-run --benchmark beam --run-dir "$run_dir"
 `reports/case_results.json` 的 `qa_memory_verification` 标注该题的插件证据。
 `verified` 表示回执已确认，`unverified` 表示回执缺失或无法关联，
 `violation` 表示已确认违反评测条件。
-例如 Mem0 在本题日志窗口产生多条无法关联的回执时，正常回答仍可评分。
+Harness 的 `verified` 表示插件成功发起检索并收到有效响应，结果可能为空。每个回合的时延包含进程冷启动。写入和答题的 Token 分别计入 `agent_ingest` 和 `agent_qa`。详见[回执与用量说明](existing-services.md#查看插件-qa-的回执验证)。
+
+使用 OpenClaw 时，Mem0 在本题日志窗口产生多条无法关联的回执时，正常回答仍可评分。
 MemOS 的 QA 仅允许 `memos_search` 和 `memos_get`。若回执记录到成功执行其他 Agent 工具，该题标记为 `violation`，评分只用于诊断。
 
 在 `reports/summary.json` 的 `resource_summary.evaluation.qa_memory_verification`

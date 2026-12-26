@@ -142,6 +142,7 @@ def build_scenario(data_path: Path) -> dict:
                          "evaluation": {"target": "qa_answer", "questions": questions}})
         samples.append({"sample_id": sample_id, "timeline": timeline})
     return {"source_kind": "benchmark_scenario", "benchmark_id": "beam",
+            "requirements": {"history": {"multi_turn": True, "stateful_session": True}},
             "evaluation": {"target": "qa_answer", "profile": "llm_judge@1",
                            "primary_metric": "mean_category_score"},
             "metadata": {"dataset": {"input_name": data_path.name,

@@ -1,0 +1,81 @@
+schema: deployment/1
+env_file: .env
+local_images_only: true
+name: mem0-harness-direct
+agents:
+  harness:
+    skill: deepseek-harness
+    placement: host
+memories:
+  mem0:
+    skill: mem0
+    model_proxy:
+      image:
+        name: ${MEMORY_TOKEN_PROXY_IMAGE:-python:3.11-slim-bookworm}
+      llm_base_url: ${LLM_BASE_URL}
+      embedding_base_url: ${EMBEDDING_BASE_URL}
+      llm_environment: MEM0_MODEL_BASE_URL
+    client:
+      endpoint_env: MEM0_API_URL
+      environment_from:
+        MEM0_HTTP_PROFILE: MEM0_HTTP_PROFILE
+    image:
+      name: ${DIRECT_MEMORY_IMAGE}
+    container_port: 8000
+    service_endpoints:
+      VECTOR_URL: vector
+    healthcheck:
+    - CMD
+    - python
+    - -c
+    - &memory_probe import os,json,socket,urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=5); socket.create_connection(('vector',6333),3).close();
+      print(json.dumps(dict(version='http-health/1', endpoints={k:os.environ[k] for k in ['VECTOR_URL']}, reachable=dict.fromkeys(['vector'],True),
+      effective_parameters={})))
+    verify:
+      command:
+      - python
+      - -c
+      - *memory_probe
+      expected_version: http-health/1
+    environment:
+      QDRANT_HOST: vector
+    environment_from:
+      MEM0_MODEL_BASE_URL: LLM_BASE_URL
+    config_files:
+      runtime:
+        source: configs/mem0-direct.yaml
+        target: /app/config.yaml
+        format: yaml
+        expand_env: true
+    state_mounts:
+    - target: /app/history
+combinations:
+- id: mem0-harness
+  benchmark: ${BENCHMARK_ID:-locomo}
+  agent: harness
+  memory: mem0
+  memory_integration: backend_direct
+  execution: {qa_concurrency: 1, judge_concurrency: 1}
+  data_path: ${DATA_PATH}
+  vector: database
+vectors:
+  database:
+    image:
+      name: ${QDRANT_IMAGE}
+    container_port: 6333
+    fingerprint_env:
+    - QDRANT__SERVICE__MAX_WORKERS
+    - QDRANT__STORAGE__PERFORMANCE__MAX_SEARCH_THREADS
+    environment:
+      QDRANT__SERVICE__MAX_WORKERS: ${MEM0_QDRANT_MAX_WORKERS:-4}
+      QDRANT__STORAGE__PERFORMANCE__MAX_SEARCH_THREADS: ${MEM0_QDRANT_MAX_SEARCH_THREADS:-4}
+    healthcheck:
+    - CMD
+    - bash
+    - -ec
+    - exec 3<>/dev/tcp/127.0.0.1/6333
+    state_mounts:
+    - target: /qdrant/storage
+experiment:
+  fresh: true
+  cleanup_owned_deployment: true

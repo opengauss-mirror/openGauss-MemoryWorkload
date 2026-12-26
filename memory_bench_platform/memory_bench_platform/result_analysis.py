@@ -113,6 +113,22 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
         "benchmark_diagnostics": _extract_benchmark_diagnostics(external_result),
         "analysis_notes": _build_notes(summary, external_result, buckets, _read_ingest_summary(run_dir)),
     }
+    selection = (run_record.get("version_selection") or {}).get("agent") or {}
+    for target in selection.get("targets", []):
+        if isinstance(target, dict) and target.get("distribution") and target.get("actual_version"):
+            analysis["analysis_notes"].append(
+                f"Agent SDK: {target['distribution']} {target['actual_version']} "
+                f"(policy: {run_record.get('agent_version_policy', {}).get('default_selection')}, "
+                f"selected by: {target.get('selected_by')})"
+            )
+    contract = _load_optional_json(run_dir / "records" / "run_contract.json") or {}
+    package = (contract.get("memory_plugin_runtime") or {}).get("package") or {}
+    if isinstance(package, dict) and package.get("release_build") is False:
+        analysis["memory_plugin_package"] = package
+        analysis["analysis_notes"].append(
+            f"Non-release build: {package.get('name')}@{package.get('version')} "
+            f"(commit {package.get('source_commit')}, SHA-256 {package.get('sha256')})"
+        )
     evaluation = summary.get("resource_summary", {}).get("evaluation") or {}
     if (run_dir / "records" / "deployment_context.json").exists():
         analysis["experiment_evidence"] = run_record.get("environment", {}).get("experiment_evidence") or {

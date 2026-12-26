@@ -82,7 +82,6 @@ memories:
         target: /app/config.yaml
         format: yaml
         expand_env: true
-        mode: '0644'
     state_mounts:
     - target: /app/history
 combinations:

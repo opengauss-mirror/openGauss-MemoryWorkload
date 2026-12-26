@@ -1001,3 +1001,27 @@ def test_legacy_score_fallback_shares_coverage_denominator(tmp_path, ungraded_ro
     html = (run_dir / "reports" / "run_report.html").read_text()
     assert f'Observed Overall Accuracy (graded answers only)</div><div class="metric-value">{expected * 100:.2f}%</div>' in html
     assert "4 / 5 graded" in html
+
+
+def test_non_release_plugin_in_reports(tmp_path):
+    from memory_bench_platform.integration import build_run_contract
+
+    _build_minimal_run(tmp_path)
+    contract = build_run_contract("locomo", "deepseek-harness", "ogmemory", "agent_plugin")
+    package = contract["memory_plugin_runtime"]["package"]
+    record = json.loads((tmp_path / "run.json").read_text())
+    record["agent_version_policy"] = {"default_selection": "latest_official_release_tag"}
+    record["version_selection"] = {"agent": {"targets": [{
+        "distribution": "deepseek-harness-sdk", "actual_version": "0.2.1rc2",
+        "selected_by": "user_specified_official_version",
+    }]}}
+    (tmp_path / "run.json").write_text(json.dumps(record))
+    (tmp_path / "records").mkdir(exist_ok=True)
+    (tmp_path / "records/run_contract.json").write_text(json.dumps(contract))
+    analysis = analyze_run(tmp_path)
+    assert analysis["memory_plugin_package"]["release_build"] is False
+    for name in ("analysis.json", "analysis.md", "run_report.html"):
+        report = (tmp_path / "reports" / name).read_text()
+        assert "deepseek-harness-sdk 0.2.1rc2" in report
+        assert "latest_official_release_tag" in report and "user_specified_official_version" in report
+        assert "Non-release build" in report and package["source_commit"] in report and package["sha256"] in report

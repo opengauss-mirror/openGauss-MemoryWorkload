@@ -35,6 +35,30 @@ def test_mem0_uses_dimension_for_store_not_openai_request():
     assert d["vectorStore"]["config"]["embeddingModelDims"] == "${EMBEDDING_DIMENSION:int}"
 
 
+def test_mem0_direct_qdrant_thread_limits(monkeypatch):
+    import yaml
+
+    keys = ("MEM0_QDRANT_MAX_WORKERS", "MEM0_QDRANT_MAX_SEARCH_THREADS")
+    for agent in ("openclaw", "deepseek-harness"):
+        path = EXAMPLES / f"mem0-{agent}" / "deployment-direct.yaml"
+        vector = yaml.safe_load(path.read_text())["vectors"]["database"]
+        if agent == "openclaw":
+            assert "environment" not in vector
+            continue
+        env = vector["environment"]
+        assert set(vector["fingerprint_env"]) == set(env)
+        for key in keys:
+            monkeypatch.delenv(key, raising=False)
+        defaults = expand_environment(env)
+        assert defaults["QDRANT__SERVICE__MAX_WORKERS"] == "4"
+        assert defaults["QDRANT__STORAGE__PERFORMANCE__MAX_SEARCH_THREADS"] == "4"
+        monkeypatch.setenv(keys[0], "6")
+        monkeypatch.setenv(keys[1], "8")
+        overrides = expand_environment(env)
+        assert overrides["QDRANT__SERVICE__MAX_WORKERS"] == "6"
+        assert overrides["QDRANT__STORAGE__PERFORMANCE__MAX_SEARCH_THREADS"] == "8"
+
+
 def test_builtin_proxy_resolves_without_machine_path(tmp_path):
     import pytest
     from pydantic import ValidationError
@@ -138,6 +162,8 @@ def test_direct_memory_model_routes(tmp_path, monkeypatch):
         assert "vector" not in services[f"agent_{backend}_openclaw"]["environment"]["no_proxy"].split(",")
         if backend == "mem0":
             config = yaml.safe_load(Path(mounts["memory"][0]["source"]).read_text())
+            assert "max_tokens" not in config["llm"]["config"]
+            assert "max_tokens" not in config["embedder"]["config"]
             for role in ("llm", "embedder"):
                 assert config[role]["config"]["openai_base_url"] == "${MEM0_MODEL_BASE_URL}"
             assert "embedding_dims" not in config["embedder"]["config"]

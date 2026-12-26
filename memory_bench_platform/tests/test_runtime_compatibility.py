@@ -187,3 +187,47 @@ def test_backend_direct_rejects_inspection_target_until_composer_supports_it():
 
     assert result.compatible is False
     assert "runtime.evaluation_targets.memory_extraction" in result.missing_capabilities
+
+def test_standalone_qa_uses_backend_history():
+    scenario = _scenario()
+    scenario.requirements["history"] = scenario.requirements.pop("agent")
+    for backend in ("ogmemory", "mem0"):
+        bundle = resolve_run_skill_bundle("locomo", "deepseek-harness", backend)
+        binding = RunBinding(benchmark_id="demo", agent_id=bundle.agent.id, memory_id=backend,
+                             memory_integration="backend_direct", run_id="run-1")
+        result = resolve_compatibility(scenario, binding, agent=bundle.agent,
+                                       memory=bundle.memory, memory_plugin=None)
+        assert result.compatible, result.missing_capabilities
+        assert not result.resolved_capabilities["agent"]["stateful_session"]
+
+
+def test_backend_history_cannot_replace_explicit_agent_session():
+    scenario = _scenario()
+    scenario.requirements["history"] = {"multi_turn": True, "stateful_session": True}
+    for mode in ("backend_direct", "agent_plugin"):
+        bundle = resolve_run_skill_bundle("locomo", "deepseek-harness", "ogmemory", mode)
+        binding = RunBinding(benchmark_id="demo", agent_id=bundle.agent.id, memory_id="ogmemory",
+                             memory_integration=mode, memory_plugin_id=bundle.memory_plugin_id, run_id="run-1")
+        result = resolve_compatibility(scenario, binding, agent=bundle.agent,
+                                       memory=bundle.memory, memory_plugin=bundle.memory_plugin)
+        assert not result.compatible
+        assert {"agent.multi_turn", "agent.stateful_session"} <= set(result.missing_capabilities)
+
+
+def test_session_protocol_and_capability_must_agree(monkeypatch):
+    import pytest
+    from memory_bench_platform import integration
+
+    loaded = integration.load_all_skills(integration.SKILLS_ROOT)
+    monkeypatch.setattr(integration, "load_all_skills", lambda _: loaded)
+    bundle = resolve_run_skill_bundle("locomo", "openclaw", "ogmemory")
+    binding = RunBinding(benchmark_id="demo", agent_id="openclaw", memory_id="ogmemory",
+                         memory_integration="backend_direct", run_id="run-1")
+    for protocol, declared in [("stateful_session", False), ("stateless_cli", True)]:
+        bundle.agent.io["protocol_mode"] = protocol
+        bundle.agent.capabilities["stateful_session"] = declared
+        with pytest.raises(ValueError, match="requires stateful"):
+            resolve_run_skill_bundle("locomo", "openclaw", "ogmemory")
+        result = resolve_compatibility(_scenario(), binding, agent=bundle.agent,
+                                       memory=bundle.memory, memory_plugin=None)
+        assert "agent.stateful_session" in result.missing_capabilities

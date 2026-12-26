@@ -139,7 +139,7 @@ def build_scenario(data_path: Path) -> dict:
         "source_kind": "benchmark_scenario",
         "benchmark_id": "locomo",
         "requirements": {
-            "agent": {"multi_turn": True, "stateful_session": True},
+            "history": {"multi_turn": True, "stateful_session": True},
             "memory": {"actions": ["ingest", "recall"]},
         },
         "evaluation": {

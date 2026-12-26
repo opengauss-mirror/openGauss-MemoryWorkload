@@ -25,19 +25,12 @@ from .flywheel.schema import (
     validate_definition,
     write_document,
 )
+from .loader import public_model_identifier
 from .paths import SKILLS_ROOT
 
 SCHEMA = "deployment-context.schema.json"
 CONTEXT = "records/deployment_context.json"
 _SHA = re.compile(r"^[a-f0-9]{64}$")
-
-
-def _model_identifier(value):
-    return (
-        isinstance(value, str)
-        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:@+-]{0,255}", value)
-        and not value.startswith(("sk-", "Bearer", "eyJ"))
-    )
 
 
 def _hardware_value(name):
@@ -98,6 +91,12 @@ def hash_dataset(path: Path) -> str:
             if p.is_file()
         ]
     )
+
+
+def _agent_key(combo):
+    # A host process has a logical Agent ID but no container name.
+    services = combo.agent_services()
+    return services[0] if services else combo.agent
 
 
 def _services(group, combo):
@@ -183,7 +182,7 @@ def _models(controls, combo, rendered):
             settings_sha256=None,
             status="unverified",
         )
-        service = combo.agent_services()[0] if control.service == "agent" else "memory"
+        service = _agent_key(combo) if control.service == "agent" else "memory"
         candidates = [
             path
             for key, (path, _) in rendered.items()
@@ -210,7 +209,7 @@ def _models(controls, combo, rendered):
                 if (
                     not isinstance(settings, dict)
                     or not settings
-                    or not all(_model_identifier(value) for value in values.values())
+                    or not all(public_model_identifier(value) for value in values.values())
                 ):
                     raise ValueError("unknown_model")
                 leaves = {
@@ -253,17 +252,26 @@ def adapter_env_digest(names, env):
     return sha256_json({name: env.get(name) for name in sorted(names)})
 
 
-def _adapter_hashes(group, combo, env):
-    from .loader import load_agent_skill, load_memory_skill, load_all_skills
+def _adapter_hashes(group, combo, env, models):
+    from .loader import agent_qa_settings, load_agent_skill, load_memory_skill, load_all_skills
 
     agent = load_agent_skill(SKILLS_ROOT, group.agents[combo.id].skill)
     memory = load_memory_skill(SKILLS_ROOT, group.memory_template.skill)
     if combo.memory_integration == "agent_plugin":
         memory = next((item for item in load_all_skills(SKILLS_ROOT)["memory_plugins"]
                        if item.agent == agent.id and item.memory == memory.id), None)
-    return {name + "/adapter-env": adapter_env_digest(skill.behavior_env, env)
-            for name, skill in [(combo.agent_services()[0], agent), ("memory", memory)]
-            if skill and skill.behavior_env}
+    hashes = {}
+    qa = agent_qa_settings(SKILLS_ROOT, agent, env)
+    if qa:
+        env = {**env, agent.runtime["qa"]["model_env"]: qa["model_id"]}
+        if "patch_sha256" in qa:
+            hashes[_agent_key(combo) + "/qa-patch"] = qa["patch_sha256"]
+        models["agent_llm"] = dict(model_id=qa["model_id"], provider_class=None,
+                                   revision=None, settings_sha256=qa.get("patch_sha256"), status="unverified")
+    for name, skill in [(_agent_key(combo), agent), ("memory", memory)]:
+        if skill and skill.behavior_env:
+            hashes[name + "/adapter-env"] = adapter_env_digest(skill.behavior_env, env)
+    return hashes
 
 
 def build_deployment_context(
@@ -276,8 +284,11 @@ def build_deployment_context(
     services = _services(group, combination)
     rendered = _rendered_configs(state, group, services)
     config_hashes = {key: digest for key, (_, digest) in rendered.items()}
-    if child_env is not None:
-        config_hashes.update(_adapter_hashes(group, combination, child_env))
+    for name, service in services.items():
+        if service.fingerprint_env:
+            config_hashes[name + "/service-env"] = sha256_json(
+                {key: service.environment[key] for key in service.fingerprint_env}
+            )
     if proxy := services.get(TOKEN_PROXY_SERVICE):
         config_hashes[TOKEN_PROXY_SERVICE + "/upstream.json"] = sha256_json(
             json.loads(proxy.environment["PROXY_CONFIG"])
@@ -332,6 +343,9 @@ def build_deployment_context(
         "optimization_target": experiment.optimization_target,
         "controls_status": "unverified",
     }
+    if child_env is not None or group.agents[combination.id].placement == "host":
+        env = child_env if child_env is not None else os.environ
+        config_hashes.update(_adapter_hashes(group, combination, env, protocol["models"]))
     if group.memory_template.environment.get("OGMEM_STATE_MODE") == "fresh-instance-v1":
         mounts = {m.target: m.resolve_source(group.source_root) for m in group.memory_template.config_mounts}
         scripts = {}
@@ -376,7 +390,7 @@ def build_deployment_context(
             if any(identity != identities[0] for identity in identities):
                 raise ValueError("replica_model_mismatch")
             protocol["models"][role] = identities[0]
-        for name, kind, service in [(combination.agent_services()[0], "agents", group.agents[combination.id]),
+        for name, kind, service in [(_agent_key(combination), "agents", group.agents[combination.id]),
                                     ("memory", "memories", group.memory_template)]:
             root = SKILLS_ROOT / kind / service.skill
             config_hashes[name + "/adapter"] = sha256_json({
@@ -398,7 +412,7 @@ def build_deployment_context(
         topology=dict(
             agent=combination.agent,
             memory=shared.memory if shared else combination.memory,
-            agent_replicas=len(combination.agent_services()),
+            agent_replicas=len(combination.agent_services()) or None,
             gateway_pool=combination.gateway_pool,
             vector=shared.vector if shared else combination.vector,
             graph=shared.graph if shared else combination.graph,
@@ -837,7 +851,7 @@ def preflight_controls(config):
             for role in ROLES:
                 control = exp.model_controls.get(role)
                 agent = role == "agent_llm"
-                svc = services.get(combo.agent_services()[0] if agent else "memory")
+                svc = services.get(_agent_key(combo) if agent else "memory")
                 if (not control or control.service != ("agent" if agent else "memory")
                         or not svc or not svc.verify or not svc.verify.command
                         or control.config not in svc.config_files or not valid_selectors(control, role)):

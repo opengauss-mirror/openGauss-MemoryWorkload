@@ -195,6 +195,18 @@ class AgentManifest(AdapterManifest):
             )
         return data
 
+    @model_validator(mode="after")
+    def validate_sdk_pin(self):
+        policy = self.version_policy
+        if "sdk" in self.runtime:
+            sdk = self.runtime.get("sdk")
+            if (not isinstance(sdk, dict) or not all(isinstance(sdk.get(k), str) and sdk[k].strip()
+                                                     for k in ("distribution", "version", "override_env"))
+                    or len(policy.targets) != 1 or policy.targets[0].name != self.id
+                    or policy.targets[0].version_source != "upstream_release_tag"):
+                raise ValueError("Pinned Agent requires a single matching target and runtime.sdk distribution/version/override_env")
+        return self
+
 
 class MemoryManifest(AdapterManifest):
     kind: Literal["memory"] = "memory"

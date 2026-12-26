@@ -113,7 +113,7 @@ def build_scenario(data_path: Path | None = None) -> dict[str, Any]:
         "source_kind": "benchmark_scenario",
         "benchmark_id": "longmemeval",
         "requirements": {
-            "agent": {"multi_turn": True, "stateful_session": True},
+            "history": {"multi_turn": True, "stateful_session": True},
             "memory": {"actions": ["ingest", "recall"]},
         },
         "evaluation": {

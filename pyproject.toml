@@ -19,6 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+deepseek-harness = ["deepseek-harness-sdk==0.2.1rc2"]
 beam = ["json-repair>=0.30"]
 dev = ["pytest>=8.2"]
 

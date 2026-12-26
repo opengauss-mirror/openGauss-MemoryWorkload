@@ -976,3 +976,31 @@ def test_model_proxy_effective_upstream_configuration_is_fixed(tmp_path, monkeyp
         assert context['config_hashes'][key] == sha256_json(effective)
         for field in ('llm_base_url', 'embedding_base_url'):
             assert effective[field] not in json.dumps(context)
+
+
+def test_qdrant_thread_limits_are_fixed_measurement_conditions(tmp_path):
+    path, raw = fixture_config(tmp_path)
+    workers = "QDRANT__SERVICE__MAX_WORKERS"
+    threads = "QDRANT__STORAGE__PERFORMANCE__MAX_SEARCH_THREADS"
+    raw["vectors"] = {"database": {"image": {"name": "qdrant/qdrant:v1.15.3"},
+                                   "container_port": 6333, "healthcheck": ["CMD", "true"],
+                                   "fingerprint_env": [workers, threads],
+                                   "environment": {workers: "4", threads: "4"}}}
+    raw["memories"]["mem0"]["service_endpoints"] = {"VECTOR_URL": "vector"}
+    raw["shared_memory_instances"]["mem0-common"]["vector"] = "database"
+    path.write_text(yaml.safe_dump(raw))
+    state = deploy(path, tmp_path, RecordingDocker())
+    config = load_deployment(path)
+    group, = resolve_groups(config)
+
+    def fingerprint(w, t, other):
+        group.vector_template.environment.update({workers: w, threads: t, "OTHER": other})
+        context = build_deployment_context(
+            state, config, group, group.combinations[0], execution={"sample_concurrency": 1,
+            "qa_concurrency": 1, "judge_concurrency": 1}, model_mode="real-model", declared_policy=None)
+        assert context["config_hashes"]["vector/service-env"] == sha256_json({workers: w, threads: t})
+        return native_protocol(context)["measurement"]["configuration_sha256"]
+
+    original = fingerprint("4", "4", "a")
+    assert original == fingerprint("4", "4", "b")
+    assert len({original, fingerprint("8", "4", "a"), fingerprint("4", "8", "a")}) == 3

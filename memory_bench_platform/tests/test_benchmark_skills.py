@@ -6,12 +6,12 @@ from skills.benchmarks.longmemeval.scripts.build_scenario import build_scenario
 from skills.benchmarks.longmemeval.scripts.validate import validate
 
 
-def test_locomo_manifest_marks_multi_turn_stateful_execution():
+def test_locomo_requires_multi_turn_history():
     manifest = yaml.safe_load(
         Path("skills/benchmarks/locomo/manifest.yaml").read_text(encoding="utf-8")
     )
     assert manifest["execution"]["mode"] == "multi_turn"
-    assert manifest["execution"]["requires_stateful_agent"] is True
+    assert manifest["requirements"]["history"] == {"multi_turn": True, "stateful_session": True}
     assert manifest["entry"]["scenario_builder"] == "scripts/build_scenario.py"
     assert manifest["version_policy"]["default_selection"] == "latest_official_release_tag"
     assert manifest["version_policy"]["targets"][0]["name"] == "locomo-benchmark"
