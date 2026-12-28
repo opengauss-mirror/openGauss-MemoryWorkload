@@ -10,6 +10,9 @@ from pydantic import BaseModel, Field, StrictInt
 from .json_codec import canonical_json
 
 
+_ORDER_SCOPE_FIELDS = {"session": "session_id", "user": "user_id"}
+
+
 class TraceScope(BaseModel):
     run_id: str | None = None
     case_id: str | None = None
@@ -17,6 +20,14 @@ class TraceScope(BaseModel):
     user_id: str | None = None
     session_id: str | None = None
     request_id: str | None = None
+
+    @classmethod
+    def supports_order_scope(cls, order_scope: str) -> bool:
+        return order_scope in _ORDER_SCOPE_FIELDS
+
+    def order_value(self, order_scope: str) -> str | None:
+        field = _ORDER_SCOPE_FIELDS.get(order_scope)
+        return getattr(self, field) if field else None
 
 
 def header_value(headers: dict[str, str], name: str, default: str | None = None) -> str | None:
@@ -131,11 +142,11 @@ class EvidenceRules:
     precise_body: bool = False
 
 
-KEY_VERSION = "2"
+CURRENT_KEY_VERSION = "2"
 _UNKNOWN_EVIDENCE_RULES = EvidenceRules()
 _EVIDENCE_RULES = {
     "1": EvidenceRules(allows_metadata=True),
-    KEY_VERSION: EvidenceRules(allows_metadata=True, stored_request_key=True, identity_key=True, precise_body=True),
+    "2": EvidenceRules(allows_metadata=True, stored_request_key=True, identity_key=True, precise_body=True),
 }
 
 

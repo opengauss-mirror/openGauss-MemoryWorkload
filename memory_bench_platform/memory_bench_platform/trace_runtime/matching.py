@@ -203,8 +203,8 @@ def matching_key(
             }
         )
     if mode == "ordered":
-        if order_scope in ("session", "user"):
-            return getattr(scope, order_scope + "_id") or f"missing-{order_scope}"
+        if TraceScope.supports_order_scope(order_scope):
+            return scope.order_value(order_scope) or f"missing-{order_scope}"
         if order_scope == "global":
             return "global"
         fields = {"path": request.path, "body": body}
@@ -285,7 +285,7 @@ class ReplayMatcher:
         if record.matching and ((record.matching.metadata_lines and self._identity_policy != "ogmemory-ids/2")
                                 or (record.matching.metadata_message is not None and not self._identity_policy)):
             raise ValueError("metadata_lines_require_reviewed_policy")
-        if self.match_mode == "ordered" and self.order_scope in ("session", "user") and _redacted(getattr(record.scope, self.order_scope + "_id")):
+        if self.match_mode == "ordered" and _redacted(record.scope.order_value(self.order_scope)):
             raise ValueError("trace_order_scope_redacted")
         if self.match_mode == "compat":
             validate_compat_body(record.protocol, record.request.body)
@@ -368,8 +368,8 @@ class ReplayMatcher:
             )
             if (
                 self.match_mode == "ordered"
-                and self.order_scope in ("session", "user")
-                and not getattr(scope, self.order_scope + "_id")
+                and TraceScope.supports_order_scope(self.order_scope)
+                and not scope.order_value(self.order_scope)
             ):
                 self._counters.mismatched += 1
                 if not hold_active:

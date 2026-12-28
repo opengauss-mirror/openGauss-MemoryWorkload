@@ -5,9 +5,10 @@ import json
 import pytest
 
 from memory_bench_platform import cli
+from memory_bench_platform.trace_runtime import protocol as trace_protocol
 from memory_bench_platform.trace_runtime.bundle import BundleWriter
 from memory_bench_platform.trace_runtime.matching import ReplayMatcher
-from memory_bench_platform.trace_runtime.protocol import TraceMatching
+from memory_bench_platform.trace_runtime.protocol import CURRENT_KEY_VERSION, TraceMatching
 from test_trace_capture_replay import capture_one
 from test_trace_identity import changed, record
 
@@ -15,7 +16,7 @@ from test_trace_identity import changed, record
 def test_cli_replay_restores_marked_ids(tmp_path):
     raw = json.dumps(record().request.body).replace("0.7", "1e400").encode()
     r = capture_one(tmp_path, "openai-chat-completions", "/v1/chat/completions", raw)
-    assert r.matching.key_version.endswith("/2") and str(r.request.body["temperature"]) == "1E+400"
+    assert r.matching.key_version == f"{r.protocol}/{CURRENT_KEY_VERSION}" and str(r.request.body["temperature"]) == "1E+400"
     r.response.raw_body_base64, r.response.body["score"], r.matching.metadata_message = None, Decimal("0.12345678901234567891"), 0
     path = tmp_path / "reviewed"
     writer = BundleWriter(path, bundle_id="b", profile_id="openai-compatible@1",
@@ -87,12 +88,14 @@ def test_legacy_body_evidence(mode):
 
 
 @pytest.mark.parametrize("legacy_version", ["1", None])
-def test_ordered_precision_is_scoped_to_legacy_records(legacy_version):
+def test_ordered_precision_is_scoped_to_legacy_records(legacy_version, monkeypatch):
     old, value = record(), Decimal("0.12345678901234567891")
     old.request.body = {"data": [float(value)]}
     old.matching = TraceMatching(mode="ordered", key_version=f"{old.protocol}/{legacy_version}", key="legacy") if legacy_version else None
     new = old.model_copy(deep=True)
     new.matching = TraceMatching(mode="ordered", key_version=f"{old.protocol}/2", key="current")
+    monkeypatch.setattr(trace_protocol, "CURRENT_KEY_VERSION", "3")
+    assert new.evidence_rules.precise_body
     actual = old.request.model_copy(update={"body": {"data": [value]}})
     assert ReplayMatcher(records=[old], match_mode="ordered", copies=1).match(actual, old.scope) is old
     assert ReplayMatcher(records=[new], match_mode="ordered", copies=1).match(actual, new.scope) is None

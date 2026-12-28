@@ -34,7 +34,7 @@ from .bundle import BundleWriter, LoadedBundle, load_bundle
 from .matching import ReplayMatcher, body_digest, identity_key, matching_key, protect_text, validate_compat_body
 from .json_codec import canonical_json, parse_precise_float, unique_object
 from .protocol import (
-    KEY_VERSION,
+    CURRENT_KEY_VERSION,
     ProviderRequest,
     ProviderResponse,
     TraceMatching,
@@ -909,10 +909,9 @@ class TraceRuntime:
                     handler.path, headers, raw_body, config, strict_raw=False, protect=True
                 )
                 scope = _scope_from_headers(provider_request.headers, request_id, provider_request.body)
-                if config.match_mode == "ordered" and config.order_scope in ("user", "session"):
-                    field = config.order_scope + "_id"
-                    value = getattr(scope, field)
-                    if value != getattr(_scope_from_headers(headers, request_id, parsed.body), field) or "[REDACTED]" in (value or ""):
+                if config.match_mode == "ordered" and TraceScope.supports_order_scope(config.order_scope):
+                    value = scope.order_value(config.order_scope)
+                    if value != _scope_from_headers(headers, request_id, parsed.body).order_value(config.order_scope) or "[REDACTED]" in (value or ""):
                         error = True
                         return handler._send_error(400, "trace_order_scope_redacted")
                     if not value:
@@ -1067,7 +1066,7 @@ class TraceRuntime:
                 ),
                 matching=TraceMatching(
                     mode=mode,
-                    key_version=f"{config.protocol}/{KEY_VERSION}",
+                    key_version=f"{config.protocol}/{CURRENT_KEY_VERSION}",
                     key=matching_key(matching_request if strict else provider_request, mode, scope, config.order_scope),
                     request_key=matching_key(matching_request, "strict", scope) if matching_request else None,
                     fingerprint_key=matching_key(matching_request, "fingerprint", scope) if matching_request else None,
