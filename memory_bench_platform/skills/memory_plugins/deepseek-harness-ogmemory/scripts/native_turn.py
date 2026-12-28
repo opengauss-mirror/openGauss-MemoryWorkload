@@ -91,7 +91,7 @@ def native_turn(request, root, plugin):
     started = threading.Event()
     finished = threading.Event()
 
-    def await_capture():
+    def await_capture(_events):
         if started.wait(10):
             finished.wait(310)
 
@@ -105,7 +105,7 @@ def native_turn(request, root, plugin):
                 return
             dispose = ingest and self.path == "/api/v1/dispose"
             if self.command != "POST" or (self.path != expected and not dispose):
-                receipt["status"] = "violation"
+                receipt.update(status="violation", reason="Unexpected oGMemory request for this phase")
                 self.send_error(403)
                 return
             if self.path == expected:
@@ -122,7 +122,7 @@ def native_turn(request, root, plugin):
             try:
                 payload = json.loads(body)
                 if payload.get("accountId") != user or payload.get("userId") != user:
-                    receipt["status"] = "violation"
+                    receipt.update(status="violation", reason="oGMemory request identity mismatch")
                     self.send_error(403)
                     return
                 response = requests.request(self.command, upstream + self.path, data=body,
@@ -159,7 +159,11 @@ def native_turn(request, root, plugin):
         worker = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         worker.start()
         try:
-            yield (str(patch),), env, receipt, await_capture if ingest else None
+            yield runtime.Turn(
+                patches=(str(patch),), env=env, receipt=receipt,
+                on_completed=await_capture if ingest else None,
+                sdk_options={"shutdown_timeout_seconds": 315 if ingest else 1},
+            )
         finally:
             server.shutdown()
             worker.join()

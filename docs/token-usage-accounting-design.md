@@ -176,6 +176,7 @@ LLM 与 Embedding 单列，无法可靠归因到某道 QA 时不按时间猜测�
 | profile | 输入及缓存处理 |
 |---|---|
 | `openai-compatible-v1` | 读取 input/prompt、output/completion；若两套完整别名冲突，优先使用与服务报告的 total 一致的一组并记录 `conflicting_usage_aliases`；无唯一匹配时沿用 input/output 优先且保留不一致诊断。缓存是输入子集，不再相加，支持嵌套与平铺缓存字段 |
+| `deepseek-harness-v1` | 按 SDK 助手消息分别记录，完整输入为 `inputTokens + cacheReadTokens + cacheWriteTokens`。缓存分项缺失时，若报告总量不小于已知分项之和且输入输出齐全，用 `totalTokens - outputTokens` 恢复完整输入，缺失的缓存分项仍为未知。 |
 | `openclaw-v1` | 完整输入为 `input + cacheRead + cacheWrite`；三项缺任一项则完整输入未知 |
 | `openclaw-responses-v1` | 在 input、output、total 都存在且 `total >= input + output` 时用 `total - output` 恢复完整输入；缓存读写明细未知 |
 | `ogmemory-counter-v1` | 输入、输出采用后端差值；`cache_read/cache_write` 只作为分项 |

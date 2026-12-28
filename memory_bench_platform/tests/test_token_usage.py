@@ -41,6 +41,39 @@ def test_normalization(raw, profile, expected):
     assert usage.normalize_usage(raw, profile)["total_tokens"] == expected
 
 
+def test_harness_raw_messages_survive_rebuild(tmp_path):
+    profile = "deepseek-harness-v1"
+    event = {"inputTokens": 5, "outputTokens": 3, "cacheReadTokens": 7, "cacheWriteTokens": 0}
+    events = [event, dict(event, cacheWriteTokens=2, totalTokens=99), None]
+    request = SimpleNamespace(metadata={"purpose": "memory_qa", "question_id": "q1"})
+
+    def runner(agent, req):
+        return {"status": "ok", "raw": {"model": "dsh", "usage": {"profile": profile, "events": events}}}
+
+    with usage.scope(ctx(tmp_path)):
+        usage.capture_agent(runner, "deepseek-harness", request)
+    rows = sorted(records(tmp_path), key=lambda r: r["record_id"])
+    assert len(rows) == 3
+    first, second, missing = rows
+    assert first["raw_usage"] == event and first["normalization_profile"] == profile
+    assert first["input_tokens"] == 12 and first["total_tokens"] == 15
+    assert first["reported_total_tokens"] is None
+    assert second["total_tokens"] == 17 and second["reported_total_tokens"] == 99
+    assert second["issues"] == ["reported_total_mismatch"]
+    assert missing["availability"] == "missing"
+    assert usage.rebuild(tmp_path)["observed_agent_qa_tokens"] == 32
+
+
+def test_harness_partial_cache_evidence():
+    raw = {"inputTokens": 5, "outputTokens": 3, "cacheReadTokens": 7}
+    profile = "deepseek-harness-v1"
+    assert usage.normalize_usage(raw, profile)["total_tokens"] is None
+    assert usage.normalize_usage(dict(raw, cacheWriteTokens=-1), profile)["total_tokens"] is None
+    assert usage.normalize_usage(dict(raw, totalTokens=8), profile)["input_tokens"] is None
+    row = usage.normalize_usage(dict(raw, totalTokens=15), profile)
+    assert row["input_tokens"] == 12 and row["cache_write_tokens"] is None
+
+
 def test_embedding_and_total_disagreement():
     assert usage.normalize_usage({"total_tokens": 9}, model_kind="embedding")["total_tokens"] == 9
     result = usage.normalize_usage({"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 30})

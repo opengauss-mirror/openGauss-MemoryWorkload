@@ -75,6 +75,17 @@ def normalize_usage(raw, profile="openai-compatible-v1", model_kind="llm"):
         cache, write = get("cacheRead"), get("cacheWrite")
         inp = inp + cache + write if all(v is not None for v in (inp, cache, write)) else None
         semantics = "additive_input"
+    elif profile == "deepseek-harness-v1":
+        inp, out = get("inputTokens"), get("outputTokens")
+        cache, write = get("cacheReadTokens"), get("cacheWriteTokens")
+        semantics = "additive_input"
+        if None not in (inp, cache, write):
+            inp += cache + write
+        else:
+            # Some SDK events provide an inclusive total but omit a cache breakdown.
+            total = get("totalTokens")
+            minimum = (inp or 0) + (cache or 0) + (write or 0)
+            inp = (total - out if None not in (inp, out, total) and total >= minimum + out else None)
     elif profile == "anthropic-v1":
         cache, write = get("cache_read_input_tokens"), get("cache_creation_input_tokens")
         # Anthropic omits these optional fields when caching is unused.
@@ -276,6 +287,13 @@ def _collect_agent(request, result, before, failed, attempt_id, agent_id):
         warning("transcript_lookup_failed")
         paths = []
     messages = []
+    if agent_id == "deepseek-harness" and _object(usage).get("profile") == "deepseek-harness-v1":
+        for index, event in enumerate(usage["events"]):
+            rid = f"agent:{attempt_id}:message:{index}"
+            messages.append(rid)
+            record(event, profile=usage["profile"], **common, source="agent_response", model=model,
+                   record_id=rid, evidence_ref=f"raw.usage.events[{index}]")
+        usage = None
     for path in paths:
         try:
             if not path.is_file() or before is None:

@@ -550,6 +550,9 @@ def _load_deployment(path: Path) -> DeploymentConfig:
                 raise ValueError("Host Agent requires a deployed memory service")
             if bundle.memory_plugin and not bundle.memory_plugin.capabilities.get("uses_deployed_memory"):
                 raise ValueError("This plugin does not support a deployed memory service")
+            if bundle.memory_plugin and (endpoint := bundle.memory_plugin.runtime.get("endpoint_env")):
+                if config.memories[memory_id].client.endpoint_env != endpoint:
+                    raise ValueError(f"{bundle.memory_plugin.id} requires memory client endpoint_env={endpoint}")
             if any(control.service == "agent" for control in config.experiment.model_controls.values()):
                 raise ValueError("Host Agent does not support container model controls")
         if combo.memory_integration == "agent_plugin" and combo.execution.sample_concurrency > 1:

@@ -1,7 +1,7 @@
 schema: deployment/1
 env_file: .env
 local_images_only: true
-name: mem0-harness-direct
+name: ${DSH_MEM0_DEPLOYMENT:-mem0-harness-direct}
 agents:
   harness:
     skill: deepseek-harness
@@ -54,7 +54,7 @@ combinations:
   benchmark: ${BENCHMARK_ID:-locomo}
   agent: harness
   memory: mem0
-  memory_integration: backend_direct
+  memory_integration: ${DSH_MEM0_MODE:-backend_direct}
   execution: {qa_concurrency: 1, judge_concurrency: 1}
   data_path: ${DATA_PATH}
   vector: database

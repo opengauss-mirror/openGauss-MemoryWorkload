@@ -1,0 +1,33 @@
+kind: memory_plugin
+id: deepseek-harness-mem0
+version: 0.1.0
+agent: deepseek-harness
+memory: mem0
+entry:
+  runner: scripts/run_lifecycle.py
+runtime:
+  endpoint_env: MEM0_API_URL
+  package:
+    name: fastmcp
+    version: "2.14.5"
+    release_build: true
+    mcp: "1.30.0"
+  actions: [validate, prepare, set_phase, before_agent, after_agent, finalize]
+capabilities:
+  uses_deployed_memory: true
+  session_state_in_backend: true
+  agent_tool_ingest: true
+  agent_tool_recall: true
+  qa_read_only: true
+  namespace_isolation: true
+  extraction_trigger: agent_tool_ingest
+  commit: {supported: false, required_after_ingest: false}
+  readiness: {supported: false}
+phases:
+  ingest: {capture: true, recall: false}
+  qa: {capture: false, recall: true}
+integration:
+  protocol_version: memory-plugin/1
+lifecycle:
+  phases: [ingest, qa]
+  actions: [validate, prepare, set_phase, before_agent, after_agent, finalize]
