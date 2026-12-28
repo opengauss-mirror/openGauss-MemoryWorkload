@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
+from dataclasses import dataclass
 from email.message import Message
 from typing import Any, Literal
 
@@ -28,6 +30,10 @@ def representation_headers(headers: dict[str, str]) -> dict[str, str]:
 
 def content_encoding(headers: dict[str, str]) -> str:
     return (header_value(headers, "content-encoding", "") or "").strip().lower()
+
+
+def media_type(content_type: str | None) -> str:
+    return (content_type or "").partition(";")[0].strip().lower()
 
 
 def single_json(media: str) -> bool:
@@ -60,6 +66,10 @@ class ProviderRequest(BaseModel):
     def content_type(self) -> str:
         return header_value(self.headers, "content-type", "") or ""
 
+    @property
+    def media_type(self) -> str:
+        return media_type(self.content_type)
+
     def representation(self):
         content_type = self.content_type
         media, _, suffix = content_type.partition(";")
@@ -84,12 +94,28 @@ class ProviderResponse(BaseModel):
     raw_body_base64: str | None = None
     stream_frames: list[TraceStreamFrame] = Field(default_factory=list)
 
+    @classmethod
+    def from_stream_frames(cls, *, status: int, headers: dict[str, str], frames: list[TraceStreamFrame], body: Any = None) -> "ProviderResponse":
+        raw = b"".join(frame.body_bytes() for frame in frames)
+        return cls(status=status, headers=headers, body=body, raw_body_base64=base64.b64encode(raw).decode("ascii"), stream_frames=frames)
+
     def body_bytes(self) -> bytes:
         if self.raw_body_base64 is not None:
             return base64.b64decode(self.raw_body_base64)
+        if self.stream_frames:
+            return b"".join(frame.body_bytes() for frame in self.stream_frames)
         if isinstance(self.body, str):
             return self.body.encode("utf-8")
         return canonical_json(self.body, sort_keys=False).encode("utf-8")
+
+    def transform_raw(self, transform: Callable[[list[bytes]], list[bytes]]) -> "ProviderResponse":
+        if self.stream_frames:
+            restored = transform([frame.body_bytes() for frame in self.stream_frames])
+            frames = [TraceStreamFrame(ordinal=f.ordinal, raw_base64=base64.b64encode(raw).decode("ascii"))
+                      for f, raw in zip(self.stream_frames, restored, strict=True)]
+            return self.from_stream_frames(status=self.status, headers=self.headers, frames=frames)
+        (body,) = transform([self.body_bytes()])
+        return ProviderResponse(status=self.status, headers=self.headers, raw_body_base64=base64.b64encode(body).decode("ascii"))
 
 
 class TraceTiming(BaseModel):
@@ -97,7 +123,20 @@ class TraceTiming(BaseModel):
     upstream_duration_ms: float = Field(ge=0, allow_inf_nan=False)
 
 
+@dataclass(frozen=True)
+class EvidenceRules:
+    allows_metadata: bool = False
+    stored_request_key: bool = False
+    identity_key: bool = False
+    precise_body: bool = False
+
+
 KEY_VERSION = "2"
+_UNKNOWN_EVIDENCE_RULES = EvidenceRules()
+_EVIDENCE_RULES = {
+    "1": EvidenceRules(allows_metadata=True),
+    KEY_VERSION: EvidenceRules(allows_metadata=True, stored_request_key=True, identity_key=True, precise_body=True),
+}
 
 
 class TraceMatching(BaseModel):
@@ -132,12 +171,12 @@ class TraceRecord(BaseModel):
     redaction: TraceRedaction = Field(default_factory=TraceRedaction)
 
     @property
-    def evidence_version(self) -> int:
+    def evidence_rules(self) -> EvidenceRules:
         protocol, _, version = self.matching.key_version.rpartition("/") if self.matching else ("", "", "")
-        return int(version) if protocol == self.protocol and version in ("1", "2") else 0
+        return _EVIDENCE_RULES.get(version, _UNKNOWN_EVIDENCE_RULES) if protocol == self.protocol else _UNKNOWN_EVIDENCE_RULES
 
     def precise_request(self, order_scope: str) -> bool:
-        if self.evidence_version < 2:
+        if not self.evidence_rules.precise_body:
             return False
         return order_scope == "fingerprint" if self.matching.mode == "ordered" else self.matching.mode in ("strict", "fingerprint")
 

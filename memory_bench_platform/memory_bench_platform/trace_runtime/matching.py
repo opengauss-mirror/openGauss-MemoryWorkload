@@ -47,7 +47,7 @@ def identity_key(request: ProviderRequest, layout=None, *, shape: str | None = N
 
 def reviewed_key(record: TraceRecord, bindings=None) -> str | None:
     layout = (bindings or identity.IdentityBindings()).register(record)
-    if layout and record.evidence_version == 2:
+    if layout and record.evidence_rules.identity_key:
         if matching_key(record.request, "strict", record.scope) != record.matching.request_key:
             raise ValueError("metadata_requires_original_request")
         return identity_key(record.request, layout)
@@ -72,10 +72,9 @@ def protect_text(request: ProviderRequest, *, unparsed_text: bool) -> ProviderRe
     """Keep unparsed JSON out of the archive without changing strict matching."""
     if not unparsed_text or request.body_sha256 or not isinstance(request.body, str):
         return request
-    content_type = request.content_type.lower()
-    if "json" in content_type.partition(";")[0]:
+    if "json" in request.media_type:
         return request
-    if "json" not in content_type and not request.body.lstrip("\ufeff\x00 \t\r\n").startswith(("{", "[")):
+    if "json" not in request.content_type.lower() and not request.body.lstrip("\ufeff\x00 \t\r\n").startswith(("{", "[")):
         return request
     return request.model_copy(update={"body": None, "body_sha256": body_digest(request.body.encode())})
 
@@ -109,19 +108,19 @@ def _legacy_parameter_text(req: ProviderRequest) -> bool:
 def _body_request(record: TraceRecord, ordered: bool) -> ProviderRequest:
     """Recover old byte evidence only when the archived representation is unambiguous."""
     req = record.request
-    if ordered and record.evidence_version == 2:
+    if ordered and record.evidence_rules.stored_request_key:
         if req.body is None and not req.body_sha256:
             raise ValueError(_MISSING)
         return req
     if req.body is None:
         if req.raw_body_base64 is not None:
             return req
-        media, framing = req.representation()[0], _legacy_framing(req)
+        media, framing = req.media_type, _legacy_framing(req)
         if (framing.unencoded and not framing.chunked and not framing.invalid_length
                 and framing.content_length in (None, 0) and (ordered or not single_json(media))):
             return req.model_copy(update={"body_sha256": body_digest(b"")}) if ordered else req
         raise ValueError(_MISSING)
-    media = req.representation()[0]
+    media = req.media_type
     if "json" not in media:
         if "json" in req.content_type.lower() and isinstance(req.body, str) and _legacy_parameter_text(req):
             return req.model_copy(update={"body": None, "raw_body_base64": base64.b64encode(req.body.encode()).decode()})
@@ -152,17 +151,17 @@ def _recorded_parser(record: TraceRecord, ordered: bool, precise: bool) -> bool 
     req = record.request
     if "json" not in req.content_type.lower():
         return None
-    media = req.representation()[0]
+    media = req.media_type
     if "json" in media:
         return None if not ordered or single_json(media) else not precise
-    if record.evidence_version == 2:
+    if record.evidence_rules.stored_request_key:
         return ordered and record.matching.mode not in ("strict", "fingerprint")
     return True
 
 
 def strict_evidence(record: TraceRecord) -> TraceMatching | None:
     proof, req = record.matching, record.request
-    if record.evidence_version == 2:
+    if record.evidence_rules.stored_request_key:
         if proof.request_key is None:
             raise ValueError(_MISSING)
         return proof
@@ -300,7 +299,7 @@ class ReplayMatcher:
             precise = record.precise_request(recorded_order_scope or self.order_scope)
             parse_json = _recorded_parser(record, ordered_body, precise)
             if parse_json is not None and self._json_parsing.setdefault((request.path, request.representation()), parse_json) != parse_json:
-                kind = "stream" if "json" in request.representation()[0] else "parameter"
+                kind = "stream" if "json" in request.media_type else "parameter"
                 raise ValueError(f"ambiguous {'ordered ' if ordered_body else ''}JSON {kind} formats; re-record this channel")
         if ordered_body:
             request = protect_text(request, unparsed_text=(parse_json is not True))
@@ -369,12 +368,8 @@ class ReplayMatcher:
             )
             if (
                 self.match_mode == "ordered"
-                and self.order_scope == "session"
-                and not scope.session_id
-            ) or (
-                self.match_mode == "ordered"
-                and self.order_scope == "user"
-                and not scope.user_id
+                and self.order_scope in ("session", "user")
+                and not getattr(scope, self.order_scope + "_id")
             ):
                 self._counters.mismatched += 1
                 if not hold_active:

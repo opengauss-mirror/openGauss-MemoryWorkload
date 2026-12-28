@@ -106,6 +106,7 @@ class TraceRuntimeSummary(BaseModel):
     bundle_id: str | None = None
     valid: bool
     channels: dict[str, TraceCounterSnapshot] = Field(default_factory=dict)
+    verification_reasons: tuple[str, ...] | None = Field(default=None, exclude=True)
 
 
 class RunRecord(BaseModel):

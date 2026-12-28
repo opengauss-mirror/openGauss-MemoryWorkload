@@ -1,3 +1,4 @@
+import base64
 from collections import UserDict
 import json
 from unittest.mock import patch
@@ -7,7 +8,7 @@ import pytest
 
 from memory_bench_platform.trace_runtime import identity
 from memory_bench_platform.trace_runtime.matching import ReplayMatcher
-from memory_bench_platform.trace_runtime.protocol import ProviderRequest, ProviderResponse, TraceMatching, TraceScope
+from memory_bench_platform.trace_runtime.protocol import ProviderRequest, ProviderResponse, TraceMatching, TraceScope, TraceStreamFrame
 from test_trace_matching import _embedding_record
 
 
@@ -131,4 +132,31 @@ def test_id_like_business_text_is_not_metadata(role, template):
 @pytest.mark.parametrize("prefix", [b"", b"event: update\r\ndata:\rdata:\n: comment\nid: 3\r\ndata: "])
 def test_identity_preserves_json_literals(prefix):
     raw = prefix + b'{"id": "msg_aaaaaaaaaaaa", "logprob": -0.12345678901234567899, "content":"\\u0061"}\r\n\r\n'
-    assert identity._restore_parts([raw], {"msg_aaaaaaaaaaaa": "msg_bbbbbbbbbbbb"}) == [raw.replace(b"a" * 12, b"b" * 12)]
+    b = identity.IdentityBindings()
+    b.reverse["msg_aaaaaaaaaaaa"] = "msg_bbbbbbbbbbbb"
+    assert b.response(ProviderResponse(status=200, raw_body_base64=base64.b64encode(raw).decode("ascii"))).body_bytes() == raw.replace(b"a" * 12, b"b" * 12)
+
+
+def test_streaming_sse_tool_arguments_restore_once():
+    r, before_msg, after_msg = record(), "msg_" + "a" * 12, "msg_" + "b" * 12
+    before_ref = f"prov:1:archive:20261208_123456_aaaaaaaa:{before_msg}"
+    after_ref = f"prov:1:archive:20261208_123456_aaaaaaaa:{after_msg}"
+    args = json.dumps({"provenance_ids": [before_ref], "content": before_ref})
+    split = args.index(before_msg) + 6
+    raw_frames = [
+        b"", b"\xff\xfe\r\n\r\n",
+        f'data: {json.dumps({"id": before_msg, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": before_msg, "function": {"name": "extract_", "arguments": args[:split]}}]}}]})}\n\n'.encode(),
+        f'data: {json.dumps({"id": before_msg, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"name": "entity", "arguments": args[split:]}}]}}]})}\n\n'.encode(),
+        b"data: [DONE]\n\n",
+    ]
+    frames = [TraceStreamFrame(ordinal=i, raw_base64=base64.b64encode(raw).decode("ascii")) for i, raw in enumerate(raw_frames, 1)]
+    r.response = ProviderResponse.from_stream_frames(status=200, headers={"content-type": "text/event-stream"}, frames=frames, body=["stale"])
+    restored = matcher(r).match(changed(r, "fact 42"), TraceScope()).response
+    out = [f.body_bytes() for f in restored.stream_frames]
+    assert restored.body is None and restored.body_bytes() == b"".join(out)
+    assert out[0] == b"" and out[1] == b"\xff\xfe\r\n\r\n" and out[4] == b"data: [DONE]\n\n"
+    chunks = [json.loads(raw.removeprefix(b"data: ")) for raw in out[2:4]]
+    assert [c["id"] for c in chunks] == [after_msg, after_msg] and chunks[0]["choices"][0]["delta"]["tool_calls"][0]["id"] == after_msg
+    funcs = [c["choices"][0]["delta"]["tool_calls"][0]["function"] for c in chunks]
+    assert funcs[0]["name"] + funcs[1]["name"] == "extract_entity"
+    assert json.loads(funcs[0]["arguments"] + funcs[1]["arguments"]) == {"provenance_ids": [after_ref], "content": before_ref}

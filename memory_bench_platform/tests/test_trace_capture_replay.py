@@ -291,6 +291,7 @@ def test_mismatch_diagnostics_and_verification_reasons(tmp_path):
     for mode, snap, reason in [
         ("replay-zero-delay", TraceCounterSnapshot(loaded=1, matched=1, remaining=0, queued=1), "m:queued=1"),
         ("capture", TraceCounterSnapshot(loaded=0), "m:loaded=0"),
+        ("capture", TraceCounterSnapshot(loaded=2, matched=1), "m:loaded=2,matched=1"),
         ("replay-zero-delay", TraceCounterSnapshot(loaded=2, matched=1, remaining=0), "m:loaded=2,matched=1"),
     ]:
         assert trace_verification(TraceRuntimeSummary(mode=mode, valid=False, channels={"m": snap}))["reasons"] == [reason]
@@ -544,6 +545,10 @@ def test_external_runtime_verifies_managed_server_identity_and_counters(tmp_path
         external.stop()
         with patch.object(snapshot, "model_dump_json", return_value='{"loaded":1,"matched":1}'), pytest.raises(ValueError, match="counters incomplete"):
             external.verify_and_collect()
+        with patch.object(snapshot, "model_dump_json", return_value=TraceCounterSnapshot(loaded=2, matched=2).model_dump_json()):
+            mismatch = external.verify_and_collect()
+        assert not mismatch.valid and "verification_reasons" not in mismatch.model_dump(mode="json")
+        assert trace_verification(mismatch) == {"valid": False, "reasons": ["embedding:loaded=2,expected=1"]}
         summary = external.verify_and_collect()
         with socket.create_connection(managed._servers["embedding"].server_address, timeout=3) as conn:
             conn.sendall(b"POST /v1/embeddings HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 8\r\n\r\n")
@@ -571,6 +576,13 @@ def test_external_runtime_verifies_managed_server_identity_and_counters(tmp_path
             ))
             with pytest.raises(ValueError, match="matching policy mismatch"):
                 ext_cap.start()
+        ext_cap = TraceRuntime.prepare(TraceRuntimeConfig(
+            mode="capture", deployment="external", profile_id="openai-compatible@1",
+            channels={"embedding": channel.model_copy(update={"upstream_base_url": None, "listen_url": cap_bindings.endpoints["embedding"], "match_mode": "ordered", "order_scope": "global"})},
+        ))
+        with patch.object(cap_server, "_channel_snapshot", return_value=TraceCounterSnapshot(loaded=2, matched=1)):
+            cap_summary = ext_cap.verify_and_collect()
+        assert not cap_summary.valid and trace_verification(cap_summary) == {"valid": False, "reasons": ["embedding:loaded=2,matched=1"]}
 
 
 def test_mock_fixed_embedding_is_counted_without_bundle():

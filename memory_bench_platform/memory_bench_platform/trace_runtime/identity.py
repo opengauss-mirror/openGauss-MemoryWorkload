@@ -1,14 +1,12 @@
 """Opt-in reversible identities in oGMemory model-request metadata."""
 from __future__ import annotations
 
-import base64
 from dataclasses import dataclass
 import json
 import re
 from urllib.parse import quote, unquote
 
 from .json_codec import canonical_json, unique_object
-from .protocol import ProviderResponse, TraceStreamFrame
 
 _TOKEN = re.compile(
     r"(?<![A-Za-z0-9])(?:mbp-(?:user-|agent-|account-|qa-)?[a-f0-9]{24}"
@@ -284,7 +282,7 @@ class IdentityBindings:
         if index is not None:
             messages = body.get("messages") if isinstance(body, dict) else None
             if (record.protocol != "openai-chat-completions" or proof.mode != "strict"
-                    or not record.evidence_version or not isinstance(messages, list) or not 0 <= index < len(messages)):
+                    or not record.evidence_rules.allows_metadata or not isinstance(messages, list) or not 0 <= index < len(messages)):
                 raise ValueError("invalid_metadata_message")
             msg = messages[index]
             if not isinstance(msg, dict) or msg.get("role") != "user" or "id" in msg or not isinstance(msg.get("content"), str):
@@ -326,10 +324,4 @@ class IdentityBindings:
     def response(self, response):
         if not self.reverse:
             return response
-        body, *frames = _restore_parts([response.body_bytes(), *(f.body_bytes() for f in response.stream_frames)], self.reverse)
-        return ProviderResponse(
-            status=response.status, headers=response.headers,
-            raw_body_base64=base64.b64encode(body).decode(),
-            stream_frames=[TraceStreamFrame(ordinal=f.ordinal, raw_base64=base64.b64encode(raw).decode())
-                           for f, raw in zip(response.stream_frames, frames)],
-        )
+        return response.transform_raw(lambda parts: _restore_parts(parts, self.reverse))

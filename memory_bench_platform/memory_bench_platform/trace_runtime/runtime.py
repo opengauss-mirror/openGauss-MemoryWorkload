@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from contextlib import suppress
@@ -43,6 +44,7 @@ from .protocol import (
     TraceTiming,
     content_encoding,
     header_value,
+    media_type,
     representation_headers,
     single_json,
 )
@@ -119,7 +121,7 @@ class ParsedRequestBody:
 
 def _request_body(decoded: bytes, content_type: str | None, *, strict: bool, ordered: bool = False, parse_json: bool | None = None) -> ParsedRequestBody:
     content_type = (content_type or "").lower()
-    media = content_type.partition(";")[0].strip()
+    media = media_type(content_type)
     if parse_json is None:
         parse_json = "json" in (media if strict else content_type)
         if (strict or ordered) and "json" in media and not single_json(media):
@@ -215,7 +217,7 @@ def _redact_ndjson(raw, pointers):
             public = redact_json(value, pointers)
             if public == value:
                 continue
-        except ValueError:
+        except (ValueError, ArithmeticError, RecursionError):
             public = "[REDACTED]"
         lines[i] = canonical_json(public, sort_keys=False).encode() + line[len(line.rstrip(b"\r\n")):]
     return b"".join(lines)
@@ -619,21 +621,22 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         timeout = conn.gettimeout()
         conn.setblocking(False)
         try:
-            if not peek():
-                self.end_request(conn)  # Idle keep-alives do not count while waiting.
-                deadline = time.monotonic() + timeout
-                with selectors.DefaultSelector() as selector:
-                    selector.register(conn, selectors.EVENT_READ)
-                    while not self._stopping.is_set():
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0 or selector.select(min(remaining, 0.05)):
-                            break
-                # Include bytes queued before shutdown, without waiting for new ones.
-                if not peek():
-                    return False
+            if peek():
+                return True
+            self.end_request(conn)  # Idle keep-alives do not count while waiting.
+            deadline = time.monotonic() + timeout
+            with selectors.DefaultSelector() as selector:
+                selector.register(conn, selectors.EVENT_READ)
+                while (
+                    not self._stopping.is_set()
+                    and (remaining := deadline - time.monotonic()) > 0
+                    and not selector.select(min(remaining, 0.05))
+                ):
+                    pass
+            # Include bytes queued before shutdown, without waiting for new ones.
+            return bool(peek())
         finally:
             conn.settimeout(timeout)
-        return True
 
     def end_request(self, conn):
         with self._drain:
@@ -1008,7 +1011,8 @@ class TraceRuntime:
                 parsed_response, config.redact_json_pointers
             )
             recorded_response_body = redact_bytes(decoded_response_body)
-            stream_frames: list[TraceStreamFrame] = []
+            redacted_headers = redact_headers(recorded_response_headers)
+            recorded_response: ProviderResponse | None = None
             if _is_event_stream(response_headers):
                 stream_frames = [
                     _stream_frame(
@@ -1018,11 +1022,10 @@ class TraceRuntime:
                         _split_sse_frames(decoded_response_body), 1
                     )
                 ]
-                recorded_response_body = b"".join(
-                    frame.body_bytes() for frame in stream_frames
+                recorded_response = ProviderResponse.from_stream_frames(
+                    status=response_status, headers=redacted_headers, frames=stream_frames, body=[frame.data for frame in stream_frames]
                 )
-                redacted_response = [frame.data for frame in stream_frames]
-            elif response_headers.get("content-type", "").partition(";")[0].strip().lower().endswith(
+            elif media_type(response_headers.get("content-type")).endswith(
                 ("/ndjson", "/x-ndjson", "/jsonl", "/x-jsonl")
             ):
                 recorded_response_body = _redact_ndjson(decoded_response_body, config.redact_json_pointers)
@@ -1043,6 +1046,13 @@ class TraceRuntime:
                     ensure_ascii=False,
                     separators=(",", ":"),
                 ).encode("utf-8")
+            if recorded_response is None:
+                recorded_response = ProviderResponse(
+                    status=response_status,
+                    headers=redacted_headers,
+                    body=redacted_response,
+                    raw_body_base64=base64.b64encode(recorded_response_body).decode("ascii"),
+                )
             record = TraceRecord(
                 trace_id=str(uuid.uuid4()),
                 ordinal=self._next_ordinal(channel_name),
@@ -1050,13 +1060,7 @@ class TraceRuntime:
                 protocol=config.protocol,
                 scope=scope,
                 request=provider_request,
-                response=ProviderResponse(
-                    status=response_status,
-                    headers=redact_headers(recorded_response_headers),
-                    body=redacted_response,
-                    raw_body_base64=base64.b64encode(recorded_response_body).decode("ascii"),
-                    stream_frames=stream_frames,
-                ),
+                response=recorded_response,
                 timing=TraceTiming(
                     started_at=started_at,
                     upstream_duration_ms=duration_ms,
@@ -1136,7 +1140,6 @@ class TraceRuntime:
         try:
             if self.config.mode == "replay-with-delay":
                 time.sleep(record.timing.upstream_duration_ms * self.config.delay_scale / 1000)
-            response_body = record.response.body_bytes()
             if record.response.stream_frames:
                 handler._write_stream(
                     record.response.status,
@@ -1144,7 +1147,7 @@ class TraceRuntime:
                     [frame.body_bytes() for frame in record.response.stream_frames],
                 )
             else:
-                handler._write_response(record.response.status, record.response.headers, response_body)
+                handler._write_response(record.response.status, record.response.headers, record.response.body_bytes())
         except Exception:
             matcher.record_error()
             raise
@@ -1232,71 +1235,23 @@ class TraceRuntime:
             raise RuntimeError("trace runtime drain timed out: " + ", ".join(lingering))
 
     def verify_and_collect(self) -> TraceRuntimeSummary:
-        if self.config.mode in {"capture", "mock-fixed"} and self.config.deployment == "managed":
-            if self.config.mode == "mock-fixed":
-                snapshots = {
-                    name: counters.snapshot()
-                    for name, counters in self._capture_counters.items()
-                }
-                return TraceRuntimeSummary(
-                    mode=self.config.mode,
-                    bundle_id=None,
-                    valid=all(snapshot.errors == 0 for snapshot in snapshots.values()),
-                    channels=snapshots,
-                )
+        if self.config.deployment == "managed" and self.config.mode == "capture":
             if self._writer is None:
                 raise RuntimeError("capture bundle writer is unavailable")
             if self._finalized_manifest_id is None:
-                manifest = self._writer.finalize()
-                self._finalized_manifest_id = manifest.bundle_id
-            snapshots = {
-                name: counters.snapshot()
-                for name, counters in self._capture_counters.items()
-            }
-            valid = all(
-                snapshot.loaded > 0 and snapshot.errors == 0
-                for snapshot in snapshots.values()
-            )
-            return TraceRuntimeSummary(
-                mode=self.config.mode,
-                bundle_id=self._finalized_manifest_id,
-                valid=valid,
-                channels=snapshots,
-            )
+                self._finalized_manifest_id = self._writer.finalize().bundle_id
         if self.config.deployment == "external":
             snapshots = {}
             for name, config in self._channel_configs.items():
-                endpoint = config.listen_url or ""
-                with urlopen(
-                    _control_url(endpoint, "/counters"),
-                    timeout=config.request_timeout_seconds,
-                ) as response:
-                    snapshots[name] = _external_counters(
-                        response.read()
-                    )
+                with urlopen(_control_url(config.listen_url or "", "/counters"), timeout=config.request_timeout_seconds) as response:
+                    snapshots[name] = _external_counters(response.read())
         else:
-            snapshots = {
-                name: matcher.snapshot() for name, matcher in self._matchers.items()
-            }
-        valid = all(
-            snapshot.mismatched == 0
-            and snapshot.remaining == 0
-            and snapshot.errors == 0
-            and snapshot.active == 0
-            and snapshot.queued == 0
-            and (self.config.mode != "capture" or (snapshot.loaded > 0 and snapshot.matched == snapshot.loaded))
-            and (not self._bundle or snapshot.loaded == snapshot.matched == len(self._bundle.records[name]) * self.config.copies)
-            for name, snapshot in snapshots.items()
-        )
+            snapshots = {name: self._channel_snapshot(name) for name in self._channel_configs}
+        expected = {name: len(self._bundle.records[name]) * self.config.copies for name in snapshots} if self._bundle else None
+        reasons = channel_verification_reasons(self.config.mode, snapshots, expected_counts=expected)
+        bundle_id = self._finalized_manifest_id or (self._bundle.manifest.bundle_id if self._bundle else self._external_bundle_id)
         return TraceRuntimeSummary(
-            mode=self.config.mode,
-            bundle_id=(
-                self._bundle.manifest.bundle_id
-                if self._bundle
-                else self._external_bundle_id
-            ),
-            valid=valid,
-            channels=snapshots,
+            mode=self.config.mode, bundle_id=bundle_id, valid=not reasons, channels=snapshots, verification_reasons=tuple(reasons)
         )
 
     def collect(self, run_dir: Path, summary: TraceRuntimeSummary) -> None:
@@ -1334,6 +1289,28 @@ class TraceRuntime:
             "records_sha256": self._bundle.manifest.channels[channel_name].sha256 if self._bundle else None,
             "bundle_id": self._bundle.manifest.bundle_id if self._bundle else None,
         }
+
+
+def channel_verification_reasons(
+    mode: str, channels: Mapping[str, TraceCounterSnapshot], *, expected_counts: Mapping[str, int] | None = None
+) -> list[str]:
+    reasons: list[str] = []
+    for channel, snapshot in channels.items():
+        for field in ("mismatched", "remaining", "errors", "active", "queued"):
+            if value := getattr(snapshot, field):
+                reasons.append(f"{channel}:{field}={value}")
+        if mode == "capture":
+            if snapshot.loaded == 0:
+                reasons.append(f"{channel}:loaded=0")
+            if snapshot.loaded != snapshot.matched:
+                reasons.append(f"{channel}:loaded={snapshot.loaded},matched={snapshot.matched}")
+        elif mode.startswith("replay-"):
+            expected = expected_counts.get(channel) if expected_counts is not None else None
+            if expected is not None and snapshot.loaded != expected:
+                reasons.append(f"{channel}:loaded={snapshot.loaded},expected={expected}")
+            if not snapshot.remaining and snapshot.loaded != snapshot.matched:
+                reasons.append(f"{channel}:loaded={snapshot.loaded},matched={snapshot.matched}")
+    return reasons
 
 
 def _external_counters(raw):

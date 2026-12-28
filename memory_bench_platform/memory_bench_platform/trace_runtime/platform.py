@@ -12,7 +12,7 @@ from memory_bench_platform.protocol import (
 )
 
 from .bundle import load_bundle
-from .runtime import TraceBindings
+from .runtime import TraceBindings, channel_verification_reasons
 
 
 DEFAULT_MATCHING = {
@@ -264,22 +264,11 @@ def trace_metrics(summary: TraceRuntimeSummary, run_id: str) -> list[dict[str, A
 
 
 def trace_verification(summary: TraceRuntimeSummary) -> dict[str, Any]:
-    reasons: list[str] = []
-    for channel, snapshot in summary.channels.items():
-        if snapshot.mismatched:
-            reasons.append(f"{channel}:mismatched={snapshot.mismatched}")
-        if snapshot.remaining:
-            reasons.append(f"{channel}:remaining={snapshot.remaining}")
-        if snapshot.errors:
-            reasons.append(f"{channel}:errors={snapshot.errors}")
-        if snapshot.active:
-            reasons.append(f"{channel}:active={snapshot.active}")
-        if snapshot.queued:
-            reasons.append(f"{channel}:queued={snapshot.queued}")
-        if summary.mode == "capture" and snapshot.loaded == 0:
-            reasons.append(f"{channel}:loaded=0")
-        elif summary.mode.startswith("replay-") and not snapshot.remaining and snapshot.loaded != snapshot.matched:
-            reasons.append(f"{channel}:loaded={snapshot.loaded},matched={snapshot.matched}")
+    reasons = (
+        list(summary.verification_reasons)
+        if summary.verification_reasons is not None
+        else channel_verification_reasons(summary.mode, summary.channels)
+    )
     if not summary.valid and not reasons:
         reasons.append("trace_count_mismatch")
     return {"valid": summary.valid, "reasons": reasons}

@@ -140,7 +140,7 @@ class BundleWriter:
         request_id = record.scope.request_id
         _validate_record_secrets(record)
         proof = record.matching
-        if record.evidence_version == 2 and (proof.metadata_message is not None or proof.metadata_lines):
+        if record.evidence_rules.identity_key and (proof.metadata_message is not None or proof.metadata_lines):
             key = reviewed_key(record)
             record = record.model_copy(update={"matching": proof.model_copy(update={"identity_key": key})})
         with self._lock:
@@ -198,6 +198,30 @@ class BundleWriter:
                 shutil.rmtree(self._temp_path)
 
 
+@contextmanager
+def _verified_records(bundle_root: Path, path: Path, name: str, channel: TraceBundleChannel):
+    records_path = (path / channel.records).resolve()
+    try:
+        records_path.relative_to(bundle_root)
+    except ValueError as exc:
+        raise ValueError(f"trace records path escapes bundle root: {channel.records}") from exc
+    if not records_path.is_file():
+        raise ValueError(f"trace records file does not exist: {channel.records}")
+    digest = hashlib.sha256()
+    with records_path.open("rb") as stream:
+        try:
+            yield stream, digest
+        except ValueError:
+            if hashlib.file_digest(stream, lambda: digest).hexdigest() == channel.sha256:
+                raise
+    actual_sha256 = digest.hexdigest()
+    if actual_sha256 != channel.sha256:
+        raise ValueError(
+            f"trace records sha256 mismatch for {name}: "
+            f"expected {channel.sha256}, got {actual_sha256}"
+        )
+
+
 def load_bundle(path: Path) -> LoadedBundle:
     manifest_path = path / "manifest.json"
     try:
@@ -210,33 +234,9 @@ def load_bundle(path: Path) -> LoadedBundle:
     records_by_channel: dict[str, list[TraceRecord]] = {}
     request_ids: set[str] = set()
     bundle_root = path.resolve()
-
-    @contextmanager
-    def verified_records(name, channel):
-        records_path = (path / channel.records).resolve()
-        try:
-            records_path.relative_to(bundle_root)
-        except ValueError as exc:
-            raise ValueError(f"trace records path escapes bundle root: {channel.records}") from exc
-        if not records_path.is_file():
-            raise ValueError(f"trace records file does not exist: {channel.records}")
-        digest = hashlib.sha256()
-        with records_path.open("rb") as stream:
-            try:
-                yield stream, digest
-            except ValueError:
-                if hashlib.file_digest(stream, lambda: digest).hexdigest() == channel.sha256:
-                    raise
-        actual_sha256 = digest.hexdigest()
-        if actual_sha256 != channel.sha256:
-            raise ValueError(
-                f"trace records sha256 mismatch for {name}: "
-                f"expected {channel.sha256}, got {actual_sha256}"
-            )
-
     for name, channel in manifest.channels.items():
         records: list[TraceRecord] = []
-        with verified_records(name, channel) as (stream, digest):
+        with _verified_records(bundle_root, path, name, channel) as (stream, digest):
             for line_number, line in enumerate(stream, 1):
                 digest.update(line)
                 if not line.strip():

@@ -27,7 +27,7 @@ def canonical_json(value, *, sort_keys: bool = True) -> str:
         # Only lossless numeric literals take this path. Keep numbers distinct from strings.
         if isinstance(value, Decimal):
             return str(value) if value.as_tuple().exponent else str(value) + ".0"
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
             return "[" + ",".join(canonical_json(v, sort_keys=sort_keys) for v in value) + "]"
         if isinstance(value, dict):
             keys = sorted(value) if sort_keys else value
