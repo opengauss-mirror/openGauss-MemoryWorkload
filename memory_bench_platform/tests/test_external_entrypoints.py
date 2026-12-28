@@ -34,6 +34,27 @@ def test_classify_entrypoint_marks_official_locomo_script_as_external():
     assert classify_entrypoint(entry) == "external_runner"
 
 
+@pytest.mark.parametrize("entry", ["official_small", "official_sample0", "locomo_test_remote", "openclaw_import"])
+@pytest.mark.parametrize("backend,mode", [
+    ("mem0", "backend_direct"), ("ogmemory", "backend_direct"), ("ogmemory", "agent_plugin"),
+])
+def test_locomo_external_entries_reject_harness_before_archiving(entry, backend, mode, tmp_path, monkeypatch, capsys):
+    from memory_bench_platform import cli
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOCOMO_OPENCLAW_IMPORT_MODE", "copy")
+    monkeypatch.setattr(cli, "_build_version_selection", lambda *a, **kw: pytest.fail("version selection started"))
+    monkeypatch.setattr(cli, "execute_external_runner", lambda *a, **kw: pytest.fail("external runner started"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["run", "--benchmark", "locomo", "--agent", "deepseek-harness",
+                  "--memory-backend", backend, "--memory-integration", mode, "--entrypoint", entry])
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert f"locomo:{entry} does not support agent deepseek-harness" in error
+    assert "Supported agents: openclaw" in error
+    assert not (tmp_path / "runs").exists()
+
+
 def test_resolve_benchmark_entrypoint_reads_manifest_external_runner():
     entrypoint = resolve_benchmark_entrypoint("locomo", "official_small")
     assert entrypoint.entrypoint_kind == "external_runner"
@@ -187,6 +208,7 @@ def test_external_runner_missing_output_becomes_failed_summary(monkeypatch, tmp_
                 "entrypoint_id": "official_small",
                 "entrypoint_kind": "external_runner",
                 "command": ["bash", "dummy.sh"],
+                "metadata": {},
             },
         )(),
     )
@@ -320,6 +342,7 @@ def test_run_smoke_gate_failure_blocks_external_runner(monkeypatch, tmp_path: Pa
                 "entrypoint_id": "official_small",
                 "entrypoint_kind": "external_runner",
                 "command": ["bash", "dummy.sh"],
+                "metadata": {},
             },
         )(),
     )
@@ -410,6 +433,7 @@ def test_external_runner_receives_expected_version_env(monkeypatch, tmp_path: Pa
                 "entrypoint_id": "official_small",
                 "entrypoint_kind": "external_runner",
                 "command": ["bash", "dummy.sh"],
+                "metadata": {},
             },
         )(),
     )
@@ -515,6 +539,7 @@ def test_external_runner_receives_version_override_env(monkeypatch, tmp_path: Pa
                 "entrypoint_id": "official_small",
                 "entrypoint_kind": "external_runner",
                 "command": ["bash", "dummy.sh"],
+                "metadata": {},
             },
         )(),
     )

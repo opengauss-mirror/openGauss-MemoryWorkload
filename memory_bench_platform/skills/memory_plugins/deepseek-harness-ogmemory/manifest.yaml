@@ -1,0 +1,33 @@
+kind: memory_plugin
+id: deepseek-harness-ogmemory
+version: 0.3.0
+agent: deepseek-harness
+memory: ogmemory
+entry:
+  runner: scripts/run_lifecycle.py
+runtime:
+  package:
+    name: "@opengauss/ogmemory-dsh-plugin"
+    version: "0.2.1"
+    release_build: false
+    source_commit: f70ba22a689c49c971bf2bf5eed699244b5a016b
+    sha256: a3a7efadfdd6a7fbf673bfdddd925cc10f3f30efa68d53b08c92e0df8c54227e
+  actions: [validate, prepare, set_phase, before_agent, after_agent, finalize]
+capabilities:
+  uses_deployed_memory: true
+  session_state_in_backend: true
+  auto_capture: true
+  auto_recall: true
+  qa_read_only: true
+  namespace_isolation: true
+  extraction_trigger: native_after_turn
+  commit: {supported: false, required_after_ingest: false}
+  readiness: {supported: false}
+phases:
+  ingest: {capture: true, recall: false}
+  qa: {capture: false, recall: true}
+integration:
+  protocol_version: memory-plugin/1
+lifecycle:
+  phases: [ingest, qa]
+  actions: [validate, prepare, set_phase, before_agent, after_agent, finalize]

@@ -12,8 +12,9 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from .compatibility import effective_agent_capabilities, required_agent_capabilities, supports_direct_qa
 from .judges import SCORER_MANIFEST_LIMIT
-from .loader import load_all_skills
+from .loader import agent_qa_settings, load_all_skills
 from .manifests import (
     AgentManifest,
     BenchmarkManifest,
@@ -311,10 +312,11 @@ def build_run_contract(
     memory_runtime = memory.runtime if memory is not None else {}
     memory_ingest = memory.ingest if memory is not None else {}
     memory_recall = memory.recall if memory is not None else {}
+    environment = {**os.environ, **_adapter_environment.get()}
+    qa_settings = agent_qa_settings(skills_root, agent, environment)
     recall_config = {}
     if memory is not None and memory_integration == "backend_direct":
         # Preserve the runner's environment input, including unset (null).
-        environment = {**os.environ, **_adapter_environment.get()}
         recall_config = {key: environment.get(key) for key in _RECALL_ENV_KEYS.get(memory.id, ())}
     memory_completion = memory.completion if memory is not None else {}
     from .judge_handlers import resolve_handler_config
@@ -333,11 +335,12 @@ def build_run_contract(
         "execution": {
             "benchmark_mode": benchmark_execution.get("mode"),
             "task_isolation": benchmark_execution.get("task_isolation"),
-            "requires_stateful_agent": bool(benchmark_execution.get("requires_stateful_agent")),
+            "requires_stateful_agent": bool(_agent_requirements(bundle).get("stateful_session")),
             "benchmark_ingest_unit": benchmark_execution.get("ingest_unit"),
             "entrypoints": benchmark_execution.get("entrypoints", {}),
         },
         "agent_runtime": {
+            **({"qa": qa_settings} if qa_settings else {}),
             "mode": agent.runtime.get("mode"),
             "protocol_mode": agent.io.get("protocol_mode"),
             "startup_required": bool(agent.lifecycle.get("startup_required")),
@@ -356,6 +359,8 @@ def build_run_contract(
         },
         "memory_plugin_runtime": {
             "enabled": memory_plugin is not None,
+            **({"package": memory_plugin.runtime["package"]}
+               if memory_plugin and "package" in memory_plugin.runtime else {}),
             "runner": memory_plugin.entry.runner if memory_plugin is not None else None,
             "actions": memory_plugin.runtime.get("actions", []) if memory_plugin is not None else [],
             "capabilities": memory_plugin.capabilities if memory_plugin is not None else {},
@@ -729,15 +734,32 @@ def _find_manifest_by_id(manifests: list[Any], skill_id: str, *, kind: str) -> A
     raise FileNotFoundError(f"{kind} skill not found: {skill_id}")
 
 
+def _agent_requirements(bundle: RunSkillBundle) -> dict:
+    required = required_agent_capabilities(
+        bundle.benchmark.requirements, bundle.agent, bundle.memory, bundle.memory_plugin
+    )
+    if bundle.benchmark.execution.get("requires_stateful_agent"):
+        required["stateful_session"] = True
+    return required
+
+
 def _validate_run_skill_bundle(bundle: RunSkillBundle) -> None:
+    if (bundle.memory_plugin is None and "direct_qa_backends" in bundle.agent.capabilities
+            and not supports_direct_qa(bundle.agent, bundle.memory)):
+        supported = ", ".join(bundle.agent.capabilities["direct_qa_backends"])
+        raise ValueError(f"agent {bundle.agent.id} requires one of these direct backends: {supported}")
     benchmark_execution = bundle.benchmark.execution or {}
-    requires_stateful_agent = bool(benchmark_execution.get("requires_stateful_agent"))
+    required = _agent_requirements(bundle)
     protocol_mode = str(bundle.agent.io.get("protocol_mode", "") or "")
-    if requires_stateful_agent and protocol_mode != "stateful_session":
+    capabilities = effective_agent_capabilities(bundle.agent)
+    if required.get("stateful_session") and not capabilities["stateful_session"]:
         raise ValueError(
             f"benchmark {bundle.benchmark.id} requires stateful agent, "
             f"but agent {bundle.agent.id} protocol_mode={protocol_mode!r}"
         )
+
+    if required.get("multi_turn") and not capabilities.get("multi_turn"):
+        raise ValueError(f"benchmark {bundle.benchmark.id} requires multi_turn agent")
 
     memory_requirements = bundle.benchmark.requirements.get("memory", {})
     required_actions = {str(item) for item in memory_requirements.get("actions", [])}

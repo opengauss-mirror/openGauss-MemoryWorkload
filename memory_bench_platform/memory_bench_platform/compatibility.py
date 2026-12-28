@@ -53,6 +53,46 @@ def _require_output_fields(
         missing.append(f"{prefix}.outputs.{action}.{field}")
 
 
+def supports_direct_qa(agent: AgentManifest, memory: MemoryManifest | None) -> bool:
+    """The backend owns history and recall. Each agent request is a standalone question."""
+    return memory is not None and memory.id in agent.capabilities.get("direct_qa_backends", [])
+
+
+def plugin_manages_history(plugin: MemoryPluginManifest | None) -> bool:
+    return plugin is not None and plugin.capabilities.get("session_state_in_backend") is True
+
+
+def backend_manages_history(
+    agent: AgentManifest, memory: MemoryManifest | None, plugin: MemoryPluginManifest | None,
+) -> bool:
+    """Use the same session requirements for planning and scenario validation."""
+    if plugin is not None:
+        return plugin_manages_history(plugin)
+    return supports_direct_qa(agent, memory)
+
+
+def required_agent_capabilities(
+    requirements: dict[str, Any], agent: AgentManifest, memory: MemoryManifest | None,
+    plugin: MemoryPluginManifest | None,
+) -> dict[str, Any]:
+    """Only history storage can be delegated. Explicit Agent requirements always apply."""
+    required = dict(requirements.get("agent", {}))
+    if not backend_manages_history(agent, memory, plugin):
+        for name, value in requirements.get("history", {}).items():
+            if value is True:
+                required[name] = True
+    return required
+
+
+def effective_agent_capabilities(agent: AgentManifest) -> dict[str, Any]:
+    """Stateful sessions need protocol support and must not be explicitly disabled."""
+    return {
+        **agent.capabilities,
+        "stateful_session": (agent.io.get("protocol_mode") == "stateful_session"
+                             and agent.capabilities.get("stateful_session", True) is True),
+    }
+
+
 def resolve_compatibility(
     scenario: BenchmarkScenario,
     binding: RunBinding,
@@ -62,13 +102,8 @@ def resolve_compatibility(
     memory_plugin: MemoryPluginManifest | None,
 ) -> CompatibilityResult:
     missing: list[str] = []
-    required_agent = scenario.requirements.get("agent", {})
-    agent_capabilities = {
-        **agent.capabilities,
-        "stateful_session": agent.capabilities.get(
-            "stateful_session", agent.io.get("protocol_mode") == "stateful_session"
-        ),
-    }
+    required_agent = required_agent_capabilities(scenario.requirements, agent, memory, memory_plugin)
+    agent_capabilities = effective_agent_capabilities(agent)
     for name, required in required_agent.items():
         if required is True and not agent_capabilities.get(name):
             missing.append(f"agent.{name}")

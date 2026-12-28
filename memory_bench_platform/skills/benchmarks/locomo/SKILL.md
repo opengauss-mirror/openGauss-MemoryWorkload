@@ -20,6 +20,7 @@
 
 ## 外部 runner 约束
 
+- `official_small`、`official_sample0`、`locomo_test_remote` 和 `openclaw_import` 仅支持 `openclaw`。使用 DeepSeek Harness 时省略 `--entrypoint`，走默认原生评测流程。
 - `official_small` 这类 external runner 依赖真实 `OpenClaw/OpenViking` 环境。
 - `locomo_test_remote` 代表“通过 `memory_bench_platform` 调起 `locomo_test`”的 LoCoMo 专项路径。
 - `openclaw_import` 代表“由平台重新驱动 OpenClaw 完整执行 LoCoMo”的路径。

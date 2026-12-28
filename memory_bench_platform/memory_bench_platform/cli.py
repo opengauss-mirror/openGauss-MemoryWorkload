@@ -1326,6 +1326,17 @@ def _main(args, parser) -> None:
         args.memory_integration,
     )
     entrypoint = resolve_benchmark_entrypoint(args.benchmark, getattr(args, "entrypoint", None))
+    if entrypoint.entrypoint_kind == "external_runner" and "supported_agents" in entrypoint.metadata:
+        supported = entrypoint.metadata["supported_agents"]
+        if not isinstance(supported, list) or not supported or not all(
+            isinstance(agent, str) and agent.strip() for agent in supported
+        ):
+            parser.error(f"{args.benchmark}:{entrypoint.entrypoint_id} requires a non-empty list of supported_agents")
+        if args.agent not in supported:
+            parser.error(
+                f"{args.benchmark}:{entrypoint.entrypoint_id} does not support agent {args.agent}. "
+                f"Supported agents: {', '.join(supported)}. Omit --entrypoint to use the native runner."
+            )
     profiling_config = None
     if args.profiling_config is not None:
         from .profiling_config import load_profiling_config
@@ -1385,6 +1396,16 @@ def _main(args, parser) -> None:
         run_record.version_selection,
     )
     storage.write_json_record(run_dir, "records/run_contract.json", run_contract)
+    for target in run_record.version_selection.get("agent", {}).get("targets", []):
+        if target.get("selection_error"):
+            error = ValueError(target["selection_error"])
+            _archive_run_failure(
+                storage=storage, run_dir=run_dir, run_record=run_record,
+                phase="version_selection", status="failed", error=error,
+                traceback_text="".join(traceback.format_exception_only(error)),
+                details={"target": target["name"]},
+            )
+            raise error
 
     if (
         getattr(args, "trace_mode", "off") == "capture"

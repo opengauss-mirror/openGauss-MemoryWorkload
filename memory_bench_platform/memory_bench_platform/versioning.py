@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
+from importlib import metadata
 from typing import Any
 
 
@@ -74,6 +76,34 @@ def resolve_latest_release_tag(
     }
 
 
+def _sdk_observation(manifest, requested: str | None) -> dict:
+    """Keep the observed installation even when the requested version is incompatible."""
+    sdk = manifest.runtime["sdk"]
+    distribution, expected = sdk["distribution"], sdk["version"]
+    try:
+        installed = metadata.version(distribution)
+    except metadata.PackageNotFoundError:
+        installed = None
+    result = {"distribution": distribution, "actual_version": installed}
+    if not requested:
+        result["selection_error"] = (f"No official release resolved for {manifest.id}. "
+                                     f"Select the compatible SDK explicitly with {sdk['override_env']}={expected}")
+    elif requested != expected:
+        result["selection_error"] = f"{manifest.id} requires {distribution}=={expected}, requested {requested}"
+    elif installed is None:
+        result["selection_error"] = f"Install {distribution}=={expected}"
+    elif installed != expected:
+        result["selection_error"] = f"Expected {distribution}=={expected}, installed {installed}"
+    return result
+
+
+def checked_sdk_version(manifest) -> str:
+    observation = _sdk_observation(manifest, manifest.runtime["sdk"]["version"])
+    if "selection_error" in observation:
+        raise ValueError(observation["selection_error"])
+    return observation["actual_version"]
+
+
 def build_version_selection(
     manifest: Any,
     *,
@@ -83,9 +113,16 @@ def build_version_selection(
     overrides = overrides or {}
     targets: list[dict[str, Any]] = []
     overridden = False
+    sdk = manifest.runtime.get("sdk") if getattr(manifest, "kind", None) == "agent" else None
     for target in policy.targets:
         target_record = target.model_dump(mode="json")
-        if target.version_source == "upstream_release_tag" and target.upstream:
+        if sdk and target.name not in overrides:
+            configured = os.getenv(sdk["override_env"], "").strip()
+            if configured:
+                overrides = {**overrides, target.name: configured}
+        if sdk and overrides.get(target.name):
+            target_record["resolved_default"] = {"status": "skipped_explicit_override", "upstream": target.upstream}
+        elif target.version_source == "upstream_release_tag" and target.upstream:
             target_record["resolved_default"] = resolve_latest_release_tag(target.upstream)
         else:
             target_record["resolved_default"] = {
@@ -103,10 +140,13 @@ def build_version_selection(
             resolved_default = target_record.get("resolved_default") or {}
             if isinstance(resolved_default, dict):
                 selected_version = resolved_default.get("resolved_version")
+        if sdk:
+            target_record.update(_sdk_observation(manifest, selected_version))
         target_record["selected_version"] = selected_version
         target_record["selected_by"] = selected_by
         targets.append(target_record)
     return {
+        **({"default_selection": policy.default_selection} if sdk else {}),
         "selection_mode": "user_specified_official_version" if overridden else policy.default_selection,
         "overridden": overridden,
         "overrides": dict(overrides),

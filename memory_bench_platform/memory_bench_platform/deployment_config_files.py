@@ -54,9 +54,7 @@ def prepare_instance_configs(group: DeploymentGroup, root: Path) -> dict[str, li
     result = {}
     for combo in group.combinations:
         template = group.agents[combo.id]
-        base = "agent_" + combo.id.replace("-", "_")
-        names = [f"{base}_{index}" for index in range(1, combo.agent_replicas + 1)] if combo.gateway_pool else [base]
-        for service_name in names:
+        for service_name in combo.agent_services():
             result[service_name] = _copy_service(template, group.source_root, root / service_name,
                                                   group.agent_config_overrides.get(combo.id, {}))
     result["memory"] = _copy_service(group.memory_template, group.source_root, root / "memory",

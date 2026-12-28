@@ -154,6 +154,27 @@ combinations:
     data_path: ./data/locomo_small.json
 ```
 
+### 宿主机 Agent
+
+`deployment/1` 支持在宿主机运行进程型 Agent。以 DeepSeek Harness 为例，Agent 模板只允许以下两个字段。
+
+```yaml
+agents:
+  harness:
+    skill: deepseek-harness
+    placement: host
+```
+
+Agent Skill 须声明 `runtime.mode: process`。请在运行 Workload 的 Python 环境安装 SDK 并提供答题模型配置。Compose 不创建 Agent 容器，因而无需填写镜像、`client`、健康检查或 `verify`。记忆服务使用 `placement: service`，Workload 通过其 `client.endpoint_env` 注入映射到宿主机的服务地址。
+
+- 不支持 Gateway Pool、Agent 容器副本、托管的 `plugin_runtime`、针对 Agent 容器的模型控制或容器核验步骤。
+- `agent_plugin` 要求插件声明 `uses_deployed_memory: true`，当前仅支持串行样本。Harness 的 oGMemory 插件由宿主进程加载。
+- 参见 [Harness 一键部署示例](../examples/deploy-and-test.md#deepseek-harness)。
+
+### 服务环境变量指纹
+
+容器服务可用 `fingerprint_env` 列出影响实验结果的非敏感参数，例如 `fingerprint_env: [WORKER_THREADS]`。每个名称必须在本服务的 `environment` 中显式定义，且不能被 `environment_from` 或 `service_endpoints` 覆盖。平台将这些参数展开后的键值摘要纳入实验配置指纹。不要列入密钥或凭据。
+
 ### OpenClaw Gateway Pool
 
 一个组合需要多个 OpenClaw Gateway 时，可在同一部署中启用 Gateway Pool。以下字段是在上方 YAML 示例中的增量配置；Pool 镜像必须包含与参考项目 `gateway_pool.py` 的 `--host`、`--port`、`--upstream`、`--expected` 参数兼容的程序，健康检查需验证 `/pool/status`。上方 `agents.claw.client.endpoint_env` 应设为 `OPENCLAW_GATEWAY_URL`。

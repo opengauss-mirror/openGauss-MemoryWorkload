@@ -198,6 +198,14 @@ CaseSource -> Case/Step DAG -> Operator Execution -> Gate/Retry -> Trace/Evidenc
 - `dev build`
 - `non-tag commit`
 
+### Agent 会话与历史保存
+
+Benchmark manifest 和场景的 `requirements.agent` 声明 Agent 必须具备的能力。需要同一会话连续追问的场景应在此声明 `multi_turn` 和 `stateful_session`，后端保存历史不会取消这些要求。`execution.requires_stateful_agent: true` 也会强制校验会话能力。
+
+Agent 可通过 `runtime.qa` 声明 `model_env` 和 `default_model`，并将模型变量列入 `behavior_env`。仅在需要配置文件时声明 `patch`，平台会记录该文件的 SHA-256 摘要。
+
+对允许独立答题的场景，使用 `requirements.history` 声明保存多轮历史所需的能力。仅在直连 Agent 声明支持当前后端独立答题，或插件声明 `session_state_in_backend: true` 时，历史才可交给后端管理。其余组合仍由 Agent 满足历史要求。
+
 ### 5.1 CaseSource 与 Workflow Core 的边界
 
 CaseSource 只负责“定义测试”：

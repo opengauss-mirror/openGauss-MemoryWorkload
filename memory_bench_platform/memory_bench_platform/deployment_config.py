@@ -111,7 +111,8 @@ class Service(StrictModel):
     privileged: bool = False
     skill: str | None = None
     image: Image | None = None
-    placement: Literal["service", "agent"] = "service"
+    placement: Literal["service", "agent", "host"] = "service"
+    fingerprint_env: list[str] = Field(default_factory=list)
     model_proxy: ModelProxy | None = None
     command: list[str] | None = None
     container_port: int | None = None
@@ -129,6 +130,13 @@ class Service(StrictModel):
     verify: Verify | None = None
     resources: Resources | None = None
     allow_agent_storage_access: bool = False
+
+    @model_validator(mode="after")
+    def validate_fingerprint_env(self):
+        if any(key not in self.environment or key in self.environment_from or key in self.service_endpoints
+               for key in self.fingerprint_env):
+            raise ValueError("fingerprint_env requires explicit, non-overridden environment entries")
+        return self
 
 
 class GatewayPool(Service):
@@ -258,8 +266,11 @@ class Combination(StrictModel):
     preparation: Preparation = Field(default_factory=Preparation)
 
     _sample_gateways: int = PrivateAttr(default=1)
+    _host_agent: bool = PrivateAttr(default=False)
 
     def agent_services(self):
+        if self._host_agent:
+            return []
         base = "agent_" + self.id.replace("-", "_")
         if self.gateway_pool:
             return [f"{base}_{i}" for i in range(1, self.agent_replicas + 1)]
@@ -402,6 +413,10 @@ def _type_matches(value, kind: str) -> bool:
 
 
 def _validate_service(service: Service, root: Path, role: str):
+    if service.placement == "host":
+        if role != "agent" or not service.skill or service.model_fields_set - {"placement", "skill"}:
+            raise ValueError("Host Agent requires only skill and placement")
+        return
     if service.model_proxy:
         if role != "memory":
             raise ValueError("model_proxy belongs to a memory service")
@@ -527,6 +542,16 @@ def _load_deployment(path: Path) -> DeploymentConfig:
         memory_id = combo.memory or config.shared_memory_instances[combo.memory_instance].memory
         bundle = resolve_run_skill_bundle(combo.benchmark, config.agents[combo.agent].skill,
                                           config.memories[memory_id].skill, combo.memory_integration)
+        combo._host_agent = config.agents[combo.agent].placement == "host"
+        if combo._host_agent:
+            if bundle.agent.runtime.get("mode") != "process" or combo.gateway_pool or combo.plugin_runtime:
+                raise ValueError("Host Agent requires a process skill without Gateway or plugin_runtime")
+            if config.memories[memory_id].placement != "service":
+                raise ValueError("Host Agent requires a deployed memory service")
+            if bundle.memory_plugin and not bundle.memory_plugin.capabilities.get("uses_deployed_memory"):
+                raise ValueError("This plugin does not support a deployed memory service")
+            if any(control.service == "agent" for control in config.experiment.model_controls.values()):
+                raise ValueError("Host Agent does not support container model controls")
         if combo.memory_integration == "agent_plugin" and combo.execution.sample_concurrency > 1:
             if (not combo.plugin_runtime or not bundle.benchmark.entry.scenario_builder or combo.entrypoint
                     or config.agents[combo.agent].skill != "openclaw" or not memory_id
@@ -625,14 +650,15 @@ def _load_deployment(path: Path) -> DeploymentConfig:
             for source in (combo.plugin_runtime.source_config, combo.plugin_runtime.upstream_plugin, combo.plugin_runtime.memory_config):
                 if source is not None and not (config.source_path.parent / source).exists():
                     raise ValueError(f"plugin runtime source missing: {source}")
-        if agent.client.endpoint_env == memory.client.endpoint_env:
+        if agent.client and agent.client.endpoint_env == memory.client.endpoint_env:
             raise ValueError(f"client endpoint_env collision in {combo.id}")
         storage_consumer = agent if memory.placement == "agent" else memory
         if vector and "vector" not in storage_consumer.service_endpoints.values():
             raise ValueError(f"memory {memory.skill} does not reference configured vector")
         if graph and "graph" not in storage_consumer.service_endpoints.values():
             raise ValueError(f"memory {memory.skill} does not reference configured graph")
-        if combo.memory_integration == "agent_plugin" and memory.placement == "service" and "memory" not in agent.service_endpoints.values():
+        if (combo.memory_integration == "agent_plugin" and agent.placement != "host"
+                and memory.placement == "service" and "memory" not in agent.service_endpoints.values()):
             raise ValueError(f"agent {combo.agent} does not reference configured memory")
         for consumer, role, mock_ref in ((agent, "agent", combo.mock), (memory, "memory", shared.mock if shared else combo.mock)):
             for ref in consumer.service_endpoints.values():
@@ -670,7 +696,7 @@ def _load_deployment(path: Path) -> DeploymentConfig:
             for step in steps:
                 if not step.enabled:
                     continue
-                if step.target not in available | {"agent"}:
+                if step.target not in available and (step.target != "agent" or agent.placement == "host"):
                     raise ValueError(f"invalid preparation target: {step.target}")
                 if shared and preparation is shared.preparation and step.target == "agent":
                     raise ValueError("shared preparation target cannot be agent")

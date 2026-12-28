@@ -34,17 +34,20 @@ dataset:
   local_source: ../../../../locomo_test/data/locomo_small.json
 execution:
   mode: multi_turn
-  requires_stateful_agent: true
   task_isolation: per_task
   ingest_unit: session
   entrypoints:
     official_small:
+      supported_agents: [openclaw]
       external_runner: tooling/test_entrypoints/run_official_locomo_small.sh
     official_sample0:
+      supported_agents: [openclaw]
       external_runner: tooling/test_entrypoints/run_official_locomo_sample.sh
     locomo_test_remote:
+      supported_agents: [openclaw]
       external_runner: tooling/test_entrypoints/run_locomo_test_remote.sh
     openclaw_import:
+      supported_agents: [openclaw]
       external_runner: tooling/test_entrypoints/run_locomo_openclaw_import.sh
 judging:
   mode: external
@@ -61,7 +64,7 @@ judging:
 integration:
   protocol_version: benchmark/1
 requirements:
-  agent:
+  history:
     multi_turn: true
     stateful_session: true
   memory:
