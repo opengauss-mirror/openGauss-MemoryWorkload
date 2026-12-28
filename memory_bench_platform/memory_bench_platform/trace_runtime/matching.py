@@ -203,7 +203,7 @@ def matching_key(
             }
         )
     if mode == "ordered":
-        if TraceScope.supports_order_scope(order_scope):
+        if TraceScope.requires_order_scope_id(order_scope):
             return scope.order_value(order_scope) or f"missing-{order_scope}"
         if order_scope == "global":
             return "global"
@@ -368,7 +368,7 @@ class ReplayMatcher:
             )
             if (
                 self.match_mode == "ordered"
-                and TraceScope.supports_order_scope(self.order_scope)
+                and TraceScope.requires_order_scope_id(self.order_scope)
                 and not scope.order_value(self.order_scope)
             ):
                 self._counters.mismatched += 1

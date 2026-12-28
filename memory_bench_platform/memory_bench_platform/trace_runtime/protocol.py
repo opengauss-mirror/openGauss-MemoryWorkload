@@ -22,7 +22,7 @@ class TraceScope(BaseModel):
     request_id: str | None = None
 
     @classmethod
-    def supports_order_scope(cls, order_scope: str) -> bool:
+    def requires_order_scope_id(cls, order_scope: str) -> bool:
         return order_scope in _ORDER_SCOPE_FIELDS
 
     def order_value(self, order_scope: str) -> str | None:

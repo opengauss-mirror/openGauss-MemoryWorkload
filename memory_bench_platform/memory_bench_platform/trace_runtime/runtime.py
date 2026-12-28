@@ -909,7 +909,7 @@ class TraceRuntime:
                     handler.path, headers, raw_body, config, strict_raw=False, protect=True
                 )
                 scope = _scope_from_headers(provider_request.headers, request_id, provider_request.body)
-                if config.match_mode == "ordered" and TraceScope.supports_order_scope(config.order_scope):
+                if config.match_mode == "ordered" and TraceScope.requires_order_scope_id(config.order_scope):
                     value = scope.order_value(config.order_scope)
                     if value != _scope_from_headers(headers, request_id, parsed.body).order_value(config.order_scope) or "[REDACTED]" in (value or ""):
                         error = True
