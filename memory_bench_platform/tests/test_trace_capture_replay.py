@@ -6,7 +6,8 @@ import http.client
 import json
 import socket
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Callable
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,9 +17,12 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from memory_bench_platform.protocol import TraceChannelConfig, TraceRuntimeConfig
+from memory_bench_platform.protocol import TraceChannelConfig, TraceCounterSnapshot, TraceRuntimeConfig, TraceRuntimeSummary
 from memory_bench_platform.trace_runtime import TraceRuntime
 from memory_bench_platform.trace_runtime.bundle import load_bundle
+from memory_bench_platform.trace_runtime.matching import matching_key
+from memory_bench_platform.trace_runtime.platform import trace_verification
+from memory_bench_platform.trace_runtime.protocol import ProviderRequest, TraceScope
 
 
 class _ProviderHandler(BaseHTTPRequestHandler):
@@ -59,15 +63,14 @@ class _GzipProviderHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         size = int(self.headers.get("content-length", "0"))
         self.rfile.read(size)
-        response_body = gzip.compress(
-            json.dumps(
-                {
-                    "output": [{"type": "message", "content": "captured"}],
-                    "access_token": "gzip-response-token-must-not-be-recorded",
-                },
-                separators=(",", ":"),
-            ).encode()
-        )
+        raw = json.dumps(
+            {
+                "output": [{"type": "message", "content": "captured"}],
+                "access_token": "gzip-response-token-must-not-be-recorded",
+            },
+            separators=(",", ":"),
+        ).encode()
+        response_body = gzip.compress(raw[:20]) + gzip.compress(raw[20:])
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.send_header("content-encoding", "gzip")
@@ -96,17 +99,31 @@ def _post(url: str, payload: dict, *, request_id: str) -> tuple[int, bytes]:
         return response.status, response.read()
 
 
+def _mock_capture(tmp_path: Path, name: str, channel: TraceChannelConfig, send_fn, *, response_headers=None, response_body=b"ok", response_bodies=None):
+    runtime = TraceRuntime.prepare(TraceRuntimeConfig(mode="capture", profile_id="test", output_path=str(tmp_path / "bundle"), channels={name: channel}))
+    with runtime.activate() as bindings, patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
+        resp = upstream.return_value.__enter__.return_value
+        resp.status, resp.headers = 200, dict(response_headers or {})
+        if response_bodies is not None:
+            resp.read.side_effect = list(response_bodies)
+        else:
+            resp.read.return_value = response_body
+        send_fn(bindings.endpoints[name], upstream)
+    return runtime
+
+
 def capture_one(tmp_path, protocol, path, payload, mode="strict"):
     channel = TraceChannelConfig(protocol=protocol, match_mode=mode, order_scope="fingerprint", upstream_base_url="http://localhost")
-    capture = TraceRuntime.prepare(TraceRuntimeConfig(mode="capture", profile_id="test", output_path=str(tmp_path / "bundle"), channels={"model": channel}))
-    with capture.activate() as bindings, patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
-        response = upstream.return_value.__enter__.return_value
-        response.status, response.headers, response.read.return_value = 200, {"content-type": "application/json"}, b'{"id":"msg_aaaaaaaaaaaa"}'
-        compressed = gzip.compress(payload[:1]) + gzip.compress(payload[1:]) + gzip.compress(b" ") * 256
-        urlopen(Request(bindings.endpoints["model"] + path, compressed, {"Content-Type": "application/json", "Content-Encoding": "gzip"}), timeout=5).read()
-    assert capture.verify_and_collect().valid
-    with patch.object(Path, "read_bytes", side_effect=[(tmp_path / "bundle/manifest.json").read_bytes()]):
+    compressed = gzip.compress(payload[:1]) + gzip.compress(payload[1:]) + gzip.compress(b" ") * 256
+    runtime = _mock_capture(
+        tmp_path, "model", channel,
+        lambda ep, _: urlopen(Request(ep + path, compressed, {"Content-Type": "application/json", "Content-Encoding": "gzip"}), timeout=5).read(),
+        response_headers={"content-type": "application/json"}, response_body=b'{"id":"msg_aaaaaaaaaaaa"}',
+    )
+    assert runtime.verify_and_collect().valid
+    with patch.object(Path, "read_bytes", side_effect=AssertionError("load_bundle must stream records")):
         return load_bundle(tmp_path / "bundle").records["model"][0]
+
 
 @pytest.mark.parametrize("mode", ["strict", "fingerprint"])
 @pytest.mark.parametrize("protocol,path,data", [
@@ -150,21 +167,17 @@ def test_lossy_capture_still_requires_the_original_business_input(tmp_path, prot
 def test_unusable_order_scope_never_reaches_upstream(tmp_path, scope, opaque):
     field = scope + "_id"
     channel = TraceChannelConfig(protocol="memory-http", match_mode="ordered", order_scope=scope,
-        upstream_base_url="http://localhost", redact_json_pointers=[] if opaque else ["/metadata/" + field])
-    capture = TraceRuntime.prepare(TraceRuntimeConfig(mode="capture", profile_id="test",
-        output_path=str(tmp_path / "bundle"), channels={"memory": channel}))
-    with capture.activate() as bindings, patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
-        body = json.dumps({"metadata": {field: "private"}}).encode()
-        headers = {"Content-Type": "application/json"}
-        if opaque:
-            headers["Content-Encoding"] = "deflate"
-            body = zlib.compress(body)
+                                 upstream_base_url="http://localhost", redact_json_pointers=[] if opaque else ["/metadata/" + field])
+    body = json.dumps({"metadata": {field: "private"}}).encode()
+    headers = {"Content-Type": "application/json", **({"Content-Encoding": "deflate"} if opaque else {})}
+
+    def send(ep, upstream):
         with pytest.raises(HTTPError) as error:
-            urlopen(Request(bindings.endpoints["memory"] + "/save", body, headers), timeout=5)
-        expected = "trace_order_scope_missing" if opaque else "trace_order_scope_redacted"
-        assert error.value.code == 400 and json.load(error.value)["error"]["type"] == expected
+            urlopen(Request(ep + "/save", zlib.compress(body) if opaque else body, headers), timeout=5)
+        assert error.value.code == 400 and json.load(error.value)["error"]["type"] == ("trace_order_scope_missing" if opaque else "trace_order_scope_redacted")
         upstream.assert_not_called()
-    assert capture.verify_and_collect().channels["memory"].errors == 1
+
+    assert _mock_capture(tmp_path, "memory", channel, send).verify_and_collect().channels["memory"].errors == 1
 
 
 @pytest.mark.parametrize("mode", ["ordered", "compat"])
@@ -172,156 +185,146 @@ def test_unusable_order_scope_never_reaches_upstream(tmp_path, scope, opaque):
     (b"", None), (b'{"input":[],"input":["x"]}', None), (b"null", None), (zlib.compress(b"null"), "deflate"),
 ])
 def test_non_strict_capture_only_publishes_valid_evidence(tmp_path, mode, payload, encoding):
-    channel = TraceChannelConfig(protocol="memory-http", match_mode=mode,
-        order_scope="session", upstream_base_url="http://localhost")
-    bundle = str(tmp_path / "bundle")
-    capture = TraceRuntime.prepare(TraceRuntimeConfig(
-        mode="capture", profile_id="test", output_path=bundle, channels={"memory": channel},
-    ))
-    headers = {"Content-Type": "application/json", "X-Trace-Session-Id": "session-1"}
-    if encoding:
-        headers["Content-Encoding"] = encoding
+    channel = TraceChannelConfig(protocol="memory-http", match_mode=mode, order_scope="session", upstream_base_url="http://localhost")
+    headers = {"Content-Type": "application/json", "X-Trace-Session-Id": "session-1", **({"Content-Encoding": encoding} if encoding else {})}
 
-    def check(runtime):
-        with runtime.activate() as bindings:
-            with urlopen(Request(bindings.endpoints["memory"] + "/save", payload, headers), timeout=5) as result:
-                assert result.read() == b"ok"
-        assert runtime.verify_and_collect().valid
+    def post_ok(ep, upstream=None):
+        assert urlopen(Request(ep + "/save", payload, headers), timeout=5).read() == b"ok"
+        assert upstream is None or (upstream.call_args.args[0].data == payload and upstream.call_args.args[0].get_header("Content-encoding") == encoding)
 
-    with patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
-        response = upstream.return_value.__enter__.return_value
-        response.status, response.headers, response.read.return_value = 200, {}, b"ok"
-        check(capture)
-        sent = upstream.call_args.args[0]
-        assert sent.data == payload and sent.get_header("Content-encoding") == encoding
-    config = TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test", bundle_path=bundle, channels={})
-    check(TraceRuntime.prepare(config))
-    for target in ("strict", "fingerprint"):
-        config.channels = {"memory": channel.model_copy(update={"match_mode": target})}
-        if payload == b"null":
-            check(TraceRuntime.prepare(config))
+    assert _mock_capture(tmp_path, "memory", channel, post_ok).verify_and_collect().valid
+    config = TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test", bundle_path=str(tmp_path / "bundle"), channels={})
+    for target in (None, "strict", "fingerprint"):
+        config.channels = {} if target is None else {"memory": channel.model_copy(update={"match_mode": target})}
+        if target is None or payload == b"null":
+            rt = TraceRuntime.prepare(config)
+            with rt.activate() as bindings:
+                post_ok(bindings.endpoints["memory"])
+            assert rt.verify_and_collect().valid
         else:
             with pytest.raises(ValueError, match="trace_request_evidence_missing"):
                 TraceRuntime.prepare(config)
 
 
-@pytest.mark.parametrize("match_mode,kind", [
-    ("compat", "embedding"), ("ordered", "embedding"), ("ordered", "decimal"), ("ordered", "string"),
-    ("strict", "ndjson"), ("fingerprint", "ndjson"), ("ordered", "ndjson"), ("ordered", "null"),
-    ("ordered", "invalid-null"), ("strict", "jsonl"), ("fingerprint", "jsonl"), ("ordered", "jsonl"),
-    ("strict", "parameter"), ("fingerprint", "parameter"), ("ordered", "parameter"), ("strict", "text"),
-    ("strict", "gzip"), ("fingerprint", "gzip"), ("ordered", "gzip"), ("ordered", "media"),
-    ("strict", "multipart"), ("fingerprint", "multipart"), ("ordered", "multipart"),
-])
-def test_body_matching_replays_in_reverse_order(tmp_path, match_mode, kind):
-    channel = TraceChannelConfig(protocol="openai-embeddings" if kind == "embedding" else "memory-http", match_mode=match_mode,
-        order_scope="fingerprint", upstream_base_url="http://localhost")
-    if kind in ("parameter", "text"):
-        channel.redact_json_pointers = ["/note"]
-    bundle = str(tmp_path / "bundle")
+@dataclass(frozen=True)
+class _BodyMatchCase:
+    modes: tuple[str, ...]
+    make_request: Callable[[int, str], tuple[bytes, dict[str, str]]]
+    protocol: str = "memory-http"
+    redact_pointers: tuple[str, ...] = ()
+    replay_mode: str | None = None
+    response_headers: tuple[tuple[str, str], ...] = ()
+    make_response: Callable[[int, str], bytes] = lambda s, _m: str(s).encode()
 
-    def check(mode, sizes, **paths):
-        runtime = TraceRuntime.prepare(TraceRuntimeConfig(mode=mode, profile_id="test", channels={"model": channel}, **paths))
-        with runtime.activate() as bindings:
-            for size in sizes:
-                data = json.dumps({"model": f"m{size}", "dimensions": size, "input": ["x"] * size}).encode()
-                if kind == "gzip":
-                    headers = {"Content-Type": "application/json"}
-                    payload = b'{"input":"same"}'
-                    if size == 2:
-                        headers["Content-Encoding"] = "GZip" if mode == "capture" else "gzip"
-                        payload = gzip.compress(payload)
-                elif kind == "media":
-                    headers = {"Content-Type": "application/json" if size == 1 else "application/problem+json"}
-                    payload = b"{}"
-                elif kind in ("parameter", "text"):
-                    headers = {"Content-Type": "text/plain; profile=JSON" if kind == "parameter" else "text/plain"}
-                    payload = b'{"password":"private","note":"private-note"}' if size == 1 else b"plain"
-                elif kind == "multipart":
-                    headers = {"Content-Type": f"multipart/form-data; boundary=B{size}"}
-                    payload = b'--B1\r\nContent-Disposition: form-data; name="x"\r\n\r\nvalue\r\n--B1--\r\n'
-                elif kind == "ndjson":
-                    headers = {"Content-Type": "application/x-ndjson", "Content-Encoding": "gzip"}
-                    payload = gzip.compress(b'{"password":"private"}\n' + data + b"\n")
-                elif kind == "jsonl":
-                    headers = {"Content-Type": "application/x-ndjson"}
-                    payload = b'{"password":"private"}' + (b"\n" if size == 1 else b"\r\n")
-                elif kind in ("null", "invalid-null"):
-                    headers = {"Content-Type": "application/json"}
-                    payload = b"" if kind == "null" else b"\vnull"
-                    if size == 2:
-                        payload = b"null" if mode == "capture" else b" null\r\n"
-                else:
-                    headers = {"Content-Type": "application/json", "Content-Encoding": "deflate"}
-                    if kind == "string":
-                        data = b'"value%d"' % size
-                    payload = zlib.compress(b'{"n":0.1234567890123456789%d}' % size if kind == "decimal" else data)
-                request = Request(bindings.endpoints["model"] + "/embeddings", payload, headers)
-                with urlopen(request, timeout=5) as result:
-                    expected = str(size).encode()
-                    if kind == "ndjson":
-                        expected += b'\n{"password":"%s"}\n' % (b"private" if mode == "capture" else b"[REDACTED]")
-                    assert result.read() == expected
-        assert runtime.verify_and_collect().valid
 
-    with patch("memory_bench_platform.trace_runtime.runtime.urlopen") as upstream:
-        response = upstream.return_value.__enter__.return_value
-        response.status, response.headers, response.read.side_effect = 200, {}, [b"1", b"2"]
-        if kind == "ndjson":
-            response.headers = {"content-type": "application/x-ndjson"}
-            response.read.side_effect = [b'%d\n{"password":"private"}\n' % i for i in (1, 2)]
-        check("capture", [1, 2], output_path=bundle)
+def _deflate_json(body_fn: Callable[[int], bytes]) -> Callable[[int, str], tuple[bytes, dict[str, str]]]:
+    return lambda s, _m: (zlib.compress(body_fn(s)), {"Content-Type": "application/json", "Content-Encoding": "deflate"})
+
+
+_BODY_MATCH_CASES: dict[str, _BodyMatchCase] = {
+    "embedding": _BodyMatchCase(("compat", "ordered"), _deflate_json(lambda s: json.dumps({"model": f"m{s}", "dimensions": s, "input": ["x"] * s}).encode()), protocol="openai-embeddings"),
+    "decimal": _BodyMatchCase(("ordered",), _deflate_json(lambda s: b'{"n":0.1234567890123456789%d}' % s)),
+    "string": _BodyMatchCase(("ordered",), _deflate_json(lambda s: b'"value%d"' % s)),
+    "ndjson": _BodyMatchCase(
+        ("strict", "fingerprint", "ordered"),
+        lambda s, _m: (gzip.compress(b'{"password":"private"}\n{"size":%d}\n' % s), {"Content-Type": "application/x-ndjson", "Content-Encoding": "gzip"}),
+        response_headers=(("content-type", "application/x-ndjson"),),
+        make_response=lambda s, m: b'%d\n{"password":"%s"}\n' % (s, b"private" if m == "capture" else b"[REDACTED]"),
+    ),
+    "jsonl": _BodyMatchCase(("strict", "fingerprint", "ordered"), lambda s, _m: (b'{"password":"private"}' + (b"\n" if s == 1 else b"\r\n"), {"Content-Type": "application/x-ndjson"}), replay_mode="ordered"),
+    "parameter": _BodyMatchCase(("strict", "fingerprint", "ordered"), lambda s, _m: (b'{"password":"private","note":"private-note"}' if s == 1 else b"plain", {"Content-Type": "text/plain; profile=JSON"}), redact_pointers=("/note",), replay_mode="ordered"),
+    "parameter_json_string": _BodyMatchCase(("ordered",), lambda s, _m: (b'"{secret}"' if s == 1 else b'"plain"', {"Content-Type": "text/plain; profile=JSON"})),
+    "text": _BodyMatchCase(("strict",), lambda s, _m: (b'{"password":"private","note":"private-note"}' if s == 1 else b"plain", {"Content-Type": "text/plain"}), redact_pointers=("/note",), replay_mode="ordered"),
+    "gzip": _BodyMatchCase(("strict", "fingerprint", "ordered"), lambda s, m: (b'{"input":"same"}', {"Content-Type": "application/json"}) if s == 1 else (gzip.compress(b'{"input":"same"}'), {"Content-Type": "application/json", "Content-Encoding": "GZip" if m == "capture" else "gzip"})),
+    "media": _BodyMatchCase(("ordered",), lambda s, _m: (b"{}", {"Content-Type": "application/json" if s == 1 else "application/problem+json"})),
+    "multipart": _BodyMatchCase(("strict", "fingerprint", "ordered"), lambda s, _m: (b'--B1\r\nContent-Disposition: form-data; name="x"\r\n\r\nvalue\r\n--B1--\r\n', {"Content-Type": f"multipart/form-data; boundary=B{s}"})),
+    "null": _BodyMatchCase(("ordered",), lambda s, m: (b"" if s == 1 else (b"null" if m == "capture" else b" null\r\n"), {"Content-Type": "application/json"})),
+    "invalid_null": _BodyMatchCase(("ordered",), lambda s, m: (b"\vnull" if s == 1 else (b"null" if m == "capture" else b" null\r\n"), {"Content-Type": "application/json"})),
+}
+
+
+@pytest.mark.parametrize("name,match_mode", [(n, m) for n, case in _BODY_MATCH_CASES.items() for m in case.modes])
+def test_body_matching_replays_in_reverse_order(tmp_path, name, match_mode):
+    case = _BODY_MATCH_CASES[name]
+    channel = TraceChannelConfig(protocol=case.protocol, match_mode=match_mode, order_scope="fingerprint",
+                                 upstream_base_url="http://localhost", redact_json_pointers=list(case.redact_pointers))
+
+    def send_batch(ep, mode, sizes):
+        for size in sizes:
+            payload, headers = case.make_request(size, mode)
+            assert urlopen(Request(ep + "/embeddings", payload, headers), timeout=5).read() == case.make_response(size, mode)
+
+    assert _mock_capture(
+        tmp_path, "model", channel, lambda ep, _: send_batch(ep, "capture", [1, 2]),
+        response_headers=dict(case.response_headers), response_bodies=[case.make_response(i, "capture") for i in (1, 2)],
+    ).verify_and_collect().valid
     assert b"private" not in (tmp_path / "bundle/model/records.jsonl").read_bytes()
-    if kind in ("jsonl", "parameter", "text"):
-        channel.match_mode = "ordered"
-    check("replay-zero-delay", [2, 1], bundle_path=bundle)
+    replay = TraceRuntime.prepare(TraceRuntimeConfig(
+        mode="replay-zero-delay", profile_id="test", bundle_path=str(tmp_path / "bundle"),
+        channels={"model": channel.model_copy(update={"match_mode": case.replay_mode or match_mode})},
+    ))
+    with replay.activate() as bindings:
+        send_batch(bindings.endpoints["model"], "replay", [2, 1])
+    assert replay.verify_and_collect().valid
+
+
+def test_mismatch_diagnostics_and_verification_reasons(tmp_path):
+    channel = TraceChannelConfig(protocol="memory-http", match_mode="ordered", order_scope="session", upstream_base_url="http://localhost")
+    assert _mock_capture(
+        tmp_path, "memory", channel,
+        lambda ep, _: urlopen(Request(ep + "/save", b'{"ok":true}', {"Content-Type": "application/json", "X-Trace-Session-Id": "session-1"}), timeout=5).read(),
+    ).verify_and_collect().valid
+    replay = TraceRuntime.prepare(TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test", bundle_path=str(tmp_path / "bundle"), channels={}))
+    with replay.activate() as bindings, pytest.raises(HTTPError, match="HTTP Error 409"):
+        urlopen(Request(bindings.endpoints["memory"] + "/save", b"{}", {"Content-Type": "application/json", "X-Trace-Session-Id": "Bearer supersecret123"}), timeout=5)
+    replay.collect(tmp_path / "run", replay.verify_and_collect())
+    raw_mismatch = (tmp_path / "run/artifacts/trace_runtime/mismatch.jsonl").read_text()
+    assert "supersecret123" not in raw_mismatch and "Bearer [REDACTED]" in raw_mismatch
+    fp_replay = TraceRuntime.prepare(TraceRuntimeConfig(
+        mode="replay-zero-delay", profile_id="test", bundle_path=str(tmp_path / "bundle"),
+        channels={"memory": channel.model_copy(update={"order_scope": "fingerprint"})},
+    ))
+    with fp_replay.activate() as bindings, pytest.raises(HTTPError, match="HTTP Error 409"):
+        urlopen(Request(bindings.endpoints["memory"] + "/unmatched", b'"hello"', {"Content-Type": "text/plain; profile=JSON"}), timeout=5)
+    expected_key = matching_key(ProviderRequest(method="POST", path="/unmatched", headers={"content-type": "text/plain; profile=JSON"}, body="hello"), "ordered", TraceScope(), "fingerprint")
+    assert fp_replay._mismatches[0]["matching_key"] == expected_key
+    for mode, snap, reason in [
+        ("replay-zero-delay", TraceCounterSnapshot(loaded=1, matched=1, remaining=0, queued=1), "m:queued=1"),
+        ("capture", TraceCounterSnapshot(loaded=0), "m:loaded=0"),
+        ("replay-zero-delay", TraceCounterSnapshot(loaded=2, matched=1, remaining=0), "m:loaded=2,matched=1"),
+    ]:
+        assert trace_verification(TraceRuntimeSummary(mode=mode, valid=False, channels={"m": snap}))["reasons"] == [reason]
 
 
 def test_stop_preserves_request_between_peek_and_busy_registration():
     runtime = TraceRuntime.prepare(TraceRuntimeConfig(
         mode="mock-fixed", profile_id="test", drain_timeout_seconds=5,
-        channels={"embedding": TraceChannelConfig(
-            protocol="openai-embeddings", match_mode="strict", order_scope="fingerprint",
-        )},
+        channels={"embedding": TraceChannelConfig(protocol="openai-embeddings", match_mode="strict", order_scope="fingerprint")},
     ))
     runtime.start()
     server = runtime._servers["embedding"]
-    begin, drain = server.begin_request, server.wait_for_drain
-    peeked, draining = Event(), Event()
+    begin, drain, peeked, draining = server.begin_request, server.wait_for_drain, Event(), Event()
 
     def pause_after_peek(conn, reader):
-        peek = reader.peek
-
-        def paused(size):
-            data = peek(size)
-            if data:
-                peeked.set()
-                assert draining.wait(3)
-            return data
-
-        with patch.object(reader, "peek", paused):
+        orig = reader.peek
+        with patch.object(reader, "peek", lambda n: (data := orig(n), data and (peeked.set(), draining.wait(3)))[0]):
             return begin(conn, reader)
 
-    def signal_drain(timeout):
-        draining.set()
-        return drain(timeout)
-
-    with patch.object(server, "begin_request", pause_after_peek), patch.object(server, "wait_for_drain", signal_drain):
-        with socket.create_connection(server.server_address, timeout=5) as client:
-            body = b'{"input":["one"]}'
-            client.sendall(b"POST /v1/embeddings HTTP/1.1\r\nContent-Type: application/json\r\n"
-                           b"Content-Length: %d\r\n\r\n" % len(body))
-            assert peeked.wait(3)
-            assert server.counters(runtime, "embedding").active == 1
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                stop = pool.submit(runtime.stop)
-                assert draining.wait(3)
-                client.sendall(body)
-                with http.client.HTTPResponse(client) as response:
-                    response.begin()
-                    assert response.status == 200
-                    assert len(json.loads(response.read())["data"]) == 1
-                stop.result(timeout=5)
+    with patch.object(server, "begin_request", pause_after_peek), patch.object(
+        server, "wait_for_drain", lambda timeout: (draining.set(), drain(timeout))[1]
+    ), socket.create_connection(server.server_address, timeout=5) as client:
+        body = b'{"input":["one"]}'
+        client.sendall(b"POST /v1/embeddings HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body))
+        assert peeked.wait(3) and server.counters(runtime, "embedding").active == 1
+        stop = Thread(target=runtime.stop)
+        stop.start()
+        assert draining.wait(3)
+        client.sendall(body)
+        with http.client.HTTPResponse(client) as response:
+            response.begin()
+            assert response.status == 200 and len(json.loads(response.read())["data"]) == 1
+        stop.join(timeout=5)
+        assert not stop.is_alive()
     assert runtime.verify_and_collect().valid
 
 
@@ -555,6 +558,19 @@ def test_external_runtime_verifies_managed_server_identity_and_counters(tmp_path
     assert status == 200
     assert summary.valid is True
     assert summary.channels["embedding"].matched == 1
+    # External capture enforces matching policy parity even without a local bundle.
+    cap_server = TraceRuntime.prepare(TraceRuntimeConfig(
+        mode="capture", profile_id="openai-compatible@1", output_path=str(tmp_path / "ext-cap"),
+        channels={"embedding": channel.model_copy(update={"match_mode": "ordered", "order_scope": "global"})},
+    ))
+    with cap_server.activate() as cap_bindings:
+        for bad in ({"match_mode": "strict"}, {"match_mode": "ordered", "order_scope": "session"}):
+            ext_cap = TraceRuntime.prepare(TraceRuntimeConfig(
+                mode="capture", deployment="external", profile_id="openai-compatible@1",
+                channels={"embedding": channel.model_copy(update={"upstream_base_url": None, "listen_url": cap_bindings.endpoints["embedding"], **bad})},
+            ))
+            with pytest.raises(ValueError, match="matching policy mismatch"):
+                ext_cap.start()
 
 
 def test_mock_fixed_embedding_is_counted_without_bundle():

@@ -5,7 +5,7 @@ from email.message import Message
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, StrictInt
-from .json_codec import _json
+from .json_codec import canonical_json
 
 
 class TraceScope(BaseModel):
@@ -17,12 +17,17 @@ class TraceScope(BaseModel):
     request_id: str | None = None
 
 
+def header_value(headers: dict[str, str], name: str, default: str | None = None) -> str | None:
+    target = name.lower()
+    return next((v for k, v in headers.items() if k.lower() == target), default)
+
+
 def representation_headers(headers: dict[str, str]) -> dict[str, str]:
     return {k.lower(): v for k, v in headers.items() if k.lower() in ("content-type", "content-encoding")}
 
 
 def content_encoding(headers: dict[str, str]) -> str:
-    return next((v.strip().lower() for k, v in headers.items() if k.lower() == "content-encoding"), "")
+    return (header_value(headers, "content-encoding", "") or "").strip().lower()
 
 
 def single_json(media: str) -> bool:
@@ -52,8 +57,8 @@ class ProviderRequest(BaseModel):
     body_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     @property
-    def content_type(self):
-        return next((v for k, v in self.headers.items() if k.lower() == "content-type"), "")
+    def content_type(self) -> str:
+        return header_value(self.headers, "content-type", "") or ""
 
     def representation(self):
         content_type = self.content_type
@@ -84,7 +89,7 @@ class ProviderResponse(BaseModel):
             return base64.b64decode(self.raw_body_base64)
         if isinstance(self.body, str):
             return self.body.encode("utf-8")
-        return _json(self.body, sort_keys=False).encode("utf-8")
+        return canonical_json(self.body, sort_keys=False).encode("utf-8")
 
 
 class TraceTiming(BaseModel):
@@ -92,15 +97,7 @@ class TraceTiming(BaseModel):
     upstream_duration_ms: float = Field(ge=0, allow_inf_nan=False)
 
 
-_EVIDENCE = {"1": ("metadata",), "2": ("digest",), "3": ("digest", "metadata", "reviewed"),
-             "4": ("digest", "metadata", "reviewed", "typed", "precise"),
-             "5": ("digest", "metadata", "reviewed", "typed", "precise", "parameters", "precise_ordered")}
-
-_EVIDENCE["6"] = _EVIDENCE["5"] + ("encoding",)
-_EVIDENCE["7"] = _EVIDENCE["6"] + ("opaque_body",)
-KEY_VERSION = "8"
-CURRENT_EVIDENCE = _EVIDENCE["7"] + ("ordered_stream_bytes",)
-_EVIDENCE[KEY_VERSION] = CURRENT_EVIDENCE
+KEY_VERSION = "2"
 
 
 class TraceMatching(BaseModel):
@@ -135,16 +132,14 @@ class TraceRecord(BaseModel):
     redaction: TraceRedaction = Field(default_factory=TraceRedaction)
 
     @property
-    def evidence(self):
+    def evidence_version(self) -> int:
         protocol, _, version = self.matching.key_version.rpartition("/") if self.matching else ("", "", "")
-        return _EVIDENCE.get(version, ()) if protocol == self.protocol else ()
+        return int(version) if protocol == self.protocol and version in ("1", "2") else 0
 
     def precise_request(self, order_scope: str) -> bool:
-        if not self.matching:
+        if self.evidence_version < 2:
             return False
-        if self.matching.mode == "ordered":
-            return order_scope == "fingerprint" and "precise_ordered" in self.evidence
-        return "precise" in self.evidence and self.matching.mode in ("strict", "fingerprint")
+        return order_scope == "fingerprint" if self.matching.mode == "ordered" else self.matching.mode in ("strict", "fingerprint")
 
 
 class TraceBundleChannel(BaseModel):

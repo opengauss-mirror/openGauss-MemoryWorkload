@@ -274,4 +274,12 @@ def trace_verification(summary: TraceRuntimeSummary) -> dict[str, Any]:
             reasons.append(f"{channel}:errors={snapshot.errors}")
         if snapshot.active:
             reasons.append(f"{channel}:active={snapshot.active}")
+        if snapshot.queued:
+            reasons.append(f"{channel}:queued={snapshot.queued}")
+        if summary.mode == "capture" and snapshot.loaded == 0:
+            reasons.append(f"{channel}:loaded=0")
+        elif summary.mode.startswith("replay-") and not snapshot.remaining and snapshot.loaded != snapshot.matched:
+            reasons.append(f"{channel}:loaded={snapshot.loaded},matched={snapshot.matched}")
+    if not summary.valid and not reasons:
+        reasons.append("trace_count_mismatch")
     return {"valid": summary.valid, "reasons": reasons}

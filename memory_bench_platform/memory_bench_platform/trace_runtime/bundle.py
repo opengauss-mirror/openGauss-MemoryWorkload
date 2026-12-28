@@ -17,7 +17,7 @@ import uuid
 from pydantic import ValidationError
 
 from .matching import reviewed_key
-from .json_codec import _json, _precise_float
+from .json_codec import canonical_json, parse_precise_float
 from .protocol import TraceBundleChannel, TraceBundleManifest, TraceRecord
 from .redaction import contains_secret, redact_bytes
 
@@ -140,7 +140,7 @@ class BundleWriter:
         request_id = record.scope.request_id
         _validate_record_secrets(record)
         proof = record.matching
-        if "reviewed" in record.evidence and (proof.metadata_message is not None or proof.metadata_lines):
+        if record.evidence_version == 2 and (proof.metadata_message is not None or proof.metadata_lines):
             key = reviewed_key(record)
             record = record.model_copy(update={"matching": proof.model_copy(update={"identity_key": key})})
         with self._lock:
@@ -154,8 +154,7 @@ class BundleWriter:
             if record.ordinal != expected:
                 record = record.model_copy(update={"ordinal": expected})
             stream = self._streams[record.channel]
-            exact_request = record.precise_request(self.channels[record.channel]["order_scope"])
-            stream.write(_json(record.model_dump(), sort_keys=False) if exact_request or record.response.raw_body_base64 is None else record.model_dump_json())
+            stream.write(canonical_json(record.model_dump(), sort_keys=False))
             stream.write("\n")
             self._counts[record.channel] = expected
 
@@ -199,11 +198,11 @@ class BundleWriter:
                 shutil.rmtree(self._temp_path)
 
 
-def load_bundle(path: Path, *, _file_hashes=None) -> LoadedBundle:
+def load_bundle(path: Path) -> LoadedBundle:
     manifest_path = path / "manifest.json"
     try:
         manifest = TraceBundleManifest.model_validate_json(
-            raw_manifest := manifest_path.read_bytes()
+            manifest_path.read_text(encoding="utf-8")
         )
     except (OSError, ValidationError, ValueError) as exc:
         raise ValueError(f"invalid trace bundle manifest: {exc}") from exc
@@ -243,7 +242,7 @@ def load_bundle(path: Path, *, _file_hashes=None) -> LoadedBundle:
                 if not line.strip():
                     continue
                 try:
-                    record = TraceRecord.model_validate(json.loads(line, parse_float=_precise_float))
+                    record = TraceRecord.model_validate(json.loads(line, parse_float=parse_precise_float))
                 except (ValidationError, ValueError, ArithmeticError) as exc:
                     raise ValueError(
                         f"invalid trace record schema_version or payload in "
@@ -274,7 +273,4 @@ def load_bundle(path: Path, *, _file_hashes=None) -> LoadedBundle:
                 f"expected {channel.record_count}, got {len(records)}"
             )
         records_by_channel[name] = records
-    if _file_hashes is not None:
-        _file_hashes.update({Path(ch.records).as_posix(): ch.sha256 for ch in manifest.channels.values()})
-        _file_hashes["manifest.json"] = hashlib.sha256(raw_manifest).hexdigest()
     return LoadedBundle(path=path, manifest=manifest, records=records_by_channel)

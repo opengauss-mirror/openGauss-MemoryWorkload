@@ -15,7 +15,7 @@ import selectors
 from threading import BoundedSemaphore, Condition, Event, Lock, Thread
 import time
 from types import TracebackType
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
@@ -30,8 +30,8 @@ from memory_bench_platform.protocol import (
 )
 
 from .bundle import BundleWriter, LoadedBundle, load_bundle
-from .matching import ReplayMatcher, body_digest, matching_key, identity_key, protect_text, validate_compat_body
-from .json_codec import _json, unique_object, _precise_float
+from .matching import ReplayMatcher, body_digest, identity_key, matching_key, protect_text, validate_compat_body
+from .json_codec import canonical_json, parse_precise_float, unique_object
 from .protocol import (
     KEY_VERSION,
     ProviderRequest,
@@ -42,6 +42,7 @@ from .protocol import (
     TraceStreamFrame,
     TraceTiming,
     content_encoding,
+    header_value,
     representation_headers,
     single_json,
 )
@@ -101,7 +102,22 @@ class _CaptureCounters:
             )
 
 
-def _request_body(raw, content_type, *, strict, ordered=False, parse_json=None):
+@dataclass(frozen=True)
+class ParsedRequestBody:
+    decoded: bytes | None
+    body: Any
+    kind: Literal["json", "json_null", "text", "opaque"]
+
+    @property
+    def raw_bytes(self) -> bytes | None:
+        return b"null" if self.kind == "json_null" else self.decoded
+
+    @property
+    def raw_b64(self) -> str | None:
+        return base64.b64encode(self.raw_bytes).decode() if self.body is None and self.raw_bytes else None
+
+
+def _request_body(decoded: bytes, content_type: str | None, *, strict: bool, ordered: bool = False, parse_json: bool | None = None) -> ParsedRequestBody:
     content_type = (content_type or "").lower()
     media = content_type.partition(";")[0].strip()
     if parse_json is None:
@@ -110,60 +126,67 @@ def _request_body(raw, content_type, *, strict, ordered=False, parse_json=None):
             parse_json = False
     if not parse_json:
         # Keep JSON streams opaque. Non-JSON text keeps its original representation.
-        return (None if "json" in media else _parse_body(raw, None)), False
+        body = None if "json" in media else _parse_body(decoded, None)
+        return ParsedRequestBody(decoded, body, "text" if isinstance(body, str) else "opaque")
     try:
         if strict or ordered:
-            value = json.loads(raw, parse_float=_precise_float, parse_constant=_precise_float,
+            value = json.loads(decoded, parse_float=parse_precise_float, parse_constant=parse_precise_float,
                                object_pairs_hook=unique_object if strict else None)
         else:
-            value = json.loads(raw)
+            value = json.loads(decoded)
     except (json.JSONDecodeError, UnicodeDecodeError):
         if strict and "json" in media:
             raise
-        return None, False
-    return value, value is None
+        return ParsedRequestBody(decoded, None, "opaque")
+    return ParsedRequestBody(decoded, value, "json_null" if value is None else "json")
 
 
-def _parse_request(raw, headers, config, *, parse_json=None):
+def _parse_request(raw: bytes, headers: dict[str, str], config: TraceChannelConfig, *, parse_json: bool | None = None) -> ParsedRequestBody:
     strict = config.match_mode in ("strict", "fingerprint")
     encoding = content_encoding(headers)
     ordered_body = config.match_mode == "ordered" and config.order_scope == "fingerprint"
-    if encoding == "deflate" and (config.match_mode == "compat" or ordered_body):
-        decoder = zlib.decompressobj()
-        try:
-            decoded = decoder.decompress(raw, config.max_body_bytes + 1)
-        except zlib.error as exc:
-            raise ValueError("invalid deflate request") from exc
-        if len(decoded) > config.max_body_bytes:
-            raise OverflowError("decompressed request exceeds trace limit")
-        if not decoder.eof or decoder.unused_data:
-            raise ValueError("invalid deflate request")
-    elif not strict and not ordered_body and encoding not in ("", "identity", "gzip"):
-        # Pass opaque bytes upstream, but never archive them or use them as strict evidence.
-        return None, None, False
-    else:
-        decoded, _ = _decode_response_body(raw, encoding, config.max_body_bytes, request=True)
-    return decoded, *_request_body(decoded, headers.get("content-type"), strict=strict,
-                                   ordered=ordered_body, parse_json=parse_json)
+    allow_deflate = config.match_mode == "compat" or ordered_body
+    allowed = ("", "identity", "gzip", "deflate") if allow_deflate else ("", "identity", "gzip")
+    if not strict and not ordered_body and encoding not in allowed:
+        return ParsedRequestBody(None, None, "opaque")
+    decoded, _ = _decode_body(raw, encoding, config.max_body_bytes, allow_deflate=allow_deflate)
+    return _request_body(decoded, header_value(headers, "content-type"), strict=strict, ordered=ordered_body, parse_json=parse_json)
 
 
-def _matching_request(recorded, path, decoded, headers, body, json_null, strict) -> ProviderRequest | None:
+def _prepare_request(
+    path: str, headers: dict[str, str], raw_body: bytes, config: TraceChannelConfig,
+    *, strict_raw: bool, protect: bool, matcher: ReplayMatcher | None = None,
+) -> tuple[ProviderRequest, ParsedRequestBody]:
+    request = ProviderRequest(
+        method="POST",
+        path=path if strict_raw else redact_json(path),
+        headers=representation_headers(headers) if strict_raw else redact_headers(headers),
+    )
+    parsed = _parse_request(raw_body, headers, config, parse_json=matcher.recorded_json_parsing(request) if matcher else None)
+    request = request.model_copy(update={
+        "body": parsed.body if strict_raw else redact_json(parsed.body, config.redact_json_pointers),
+        "raw_body_base64": parsed.raw_b64 if strict_raw else None,
+        "body_sha256": body_digest(parsed.raw_bytes) if parsed.body is None and parsed.raw_bytes is not None else None,
+    })
+    if protect:
+        request = protect_text(request, unparsed_text=(parsed.kind == "text"))
+    if config.match_mode == "compat":
+        validate_compat_body(config.protocol, request.body)
+    return request, parsed
+
+
+def _matching_request(recorded: ProviderRequest, path: str, headers: dict[str, str], parsed: ParsedRequestBody, strict: bool) -> ProviderRequest | None:
     # Deflate is not supported by strict replay. Never publish strict evidence for it.
-    if decoded is None or content_encoding(headers) == "deflate":
+    if parsed.decoded is None or content_encoding(headers) == "deflate":
         return None
     if not strict:
         # Permissive capture may still supply evidence for later strict replay.
-        # Never derive it from the permissive parser's lossy result.
         try:
-            body, json_null = _request_body(decoded, headers.get("content-type"), strict=True)
+            parsed = _request_body(parsed.decoded, header_value(headers, "content-type"), strict=True)
         except (ValueError, RecursionError, InvalidOperation, OverflowError):
             return None
-    raw = b"null" if json_null else decoded
     return recorded.model_copy(update={
-        "path": path,
-        "headers": representation_headers(headers),
-        "body": body,
-        "raw_body_base64": base64.b64encode(raw).decode() if body is None and raw else None,
+        "path": path, "headers": representation_headers(headers), "body": parsed.body, "raw_body_base64": parsed.raw_b64,
     })
 
 
@@ -188,41 +211,39 @@ def _redact_ndjson(raw, pointers):
         if not line.strip():
             continue
         try:
-            value = json.loads(line, parse_float=_precise_float, parse_constant=_precise_float, object_pairs_hook=unique_object)
+            value = json.loads(line, parse_float=parse_precise_float, parse_constant=parse_precise_float, object_pairs_hook=unique_object)
             public = redact_json(value, pointers)
             if public == value:
                 continue
         except ValueError:
             public = "[REDACTED]"
-        lines[i] = _json(public, sort_keys=False).encode() + line[len(line.rstrip(b"\r\n")):]
+        lines[i] = canonical_json(public, sort_keys=False).encode() + line[len(line.rstrip(b"\r\n")):]
     return b"".join(lines)
 
 
-def _decode_response_body(
-    raw: bytes, content_encoding: str | None, max_body_bytes: int, *, request=False
-) -> tuple[bytes, bool]:
-    encoding = (content_encoding or "identity").strip().lower()
+def _decode_body(raw: bytes, encoding: str | None, max_body_bytes: int, *, allow_deflate: bool = False) -> tuple[bytes, bool]:
+    encoding = (encoding or "identity").strip().lower()
     if encoding in {"", "identity"}:
         return raw, False
-    if encoding != "gzip":
-        raise ValueError(f"unsupported upstream content encoding: {encoding}")
-    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    if encoding not in ("gzip", "deflate") or (encoding == "deflate" and not allow_deflate):
+        raise ValueError(f"unsupported content encoding: {encoding}")
+    wbits = 16 + zlib.MAX_WBITS if encoding == "gzip" else zlib.MAX_WBITS
+    decoder, decoded, data = zlib.decompressobj(wbits), bytearray(), memoryview(raw)
     try:
-        decoded, data = bytearray(), memoryview(raw)
         while data:
-            chunk = data[:1024]  # Bound the tail zlib copies at each member boundary.
+            chunk = data[:1024] if encoding == "gzip" else data  # Bound gzip tail copies per member.
             decoded.extend(decoder.decompress(chunk, max_body_bytes + 1 - len(decoded)))
-            if len(decoded) > max_body_bytes or (decoder.eof and not request):
+            if len(decoded) > max_body_bytes or (decoder.eof and encoding == "deflate"):
                 break
             data = data[len(chunk) - len(decoder.unused_data):]
             if decoder.eof and data:
-                decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                decoder = zlib.decompressobj(wbits)
     except zlib.error as exc:
-        raise ValueError("invalid gzip upstream response") from exc
+        raise ValueError(f"invalid {encoding} body") from exc
     if len(decoded) > max_body_bytes:
-        raise OverflowError("decompressed upstream response exceeds trace limit")
-    if not decoder.eof:
-        raise ValueError("incomplete gzip upstream response")
+        raise OverflowError("decompressed body exceeds trace limit")
+    if not decoder.eof or (encoding == "deflate" and decoder.unused_data):
+        raise ValueError(f"invalid {encoding} body")
     return bytes(decoded), True
 
 
@@ -387,10 +408,12 @@ def _stream_frame(
     )
 
 
-@dataclass
 class _HeaderReader:
     """http.client accepts EOF as a header terminator; model accesses must be complete."""
-    reader: Any
+
+    def __init__(self, reader: Any):
+        self.reader = reader
+
     def readline(self, limit=-1):
         line = self.reader.readline(limit)
         if not line.endswith(b"\n") and (limit < 0 or len(line) < limit):
@@ -440,8 +463,6 @@ class _TraceRequestHandler(BaseHTTPRequestHandler):
                 value.strip() != "0" for value in self.headers.get_all("content-length", [])):
             return self.send_error(400, "Control requests must have no body")
         self.server.end_request(self.connection)
-        if self.path == "/info" and self.channel_name in self.runtime.model_info:
-            return self._write_response(200, {"content-type": "application/json"}, json.dumps(self.runtime.model_info[self.channel_name]).encode())
         if self.path == "/health":
             body = json.dumps(
                 self.runtime._health_payload(self.channel_name),
@@ -697,7 +718,6 @@ class TraceRuntime:
         self._external_bundle_id: str | None = None
         self._mismatches: list[dict[str, Any]] = []
         self._mismatch_lock = Lock()
-        self.model_info: dict[str, dict[str, Any]] = {}
         self._diagnostic_pointers = {}
         self._prepare()
 
@@ -706,17 +726,9 @@ class TraceRuntime:
         return cls(config)
 
     def _prepare(self) -> None:
-        if self.config.mode == "mock-fixed":
+        if self.config.mode == "mock-fixed" or (self.config.deployment == "external" and self.config.mode == "capture"):
             self._channel_configs = dict(self.config.channels)
-            self._capture_counters = {
-                name: _CaptureCounters() for name in self.config.channels
-            }
-            return
-        if self.config.deployment == "external" and self.config.mode == "capture":
-            self._channel_configs = dict(self.config.channels)
-            self._capture_counters = {
-                name: _CaptureCounters() for name in self.config.channels
-            }
+            self._capture_counters = {name: _CaptureCounters() for name in self.config.channels}
             return
         if self.config.mode == "capture":
             self._channel_configs = dict(self.config.channels)
@@ -820,11 +832,14 @@ class TraceRuntime:
                 raise ValueError(f"external trace protocol identity mismatch for {name}")
             if payload.get("mode") != self.config.mode:
                 raise ValueError(f"external trace mode mismatch for {name}")
-            if self._bundle and (payload.get("match_mode") != config.match_mode
-                    or payload.get("identity_policy") != config.identity_policy
-                    or config.match_mode == "ordered" and payload.get("order_scope") != config.order_scope
-                    or payload.get("records_sha256") != self._bundle.manifest.channels[name].sha256):
-                raise ValueError(f"external trace matching policy or recording mismatch for {name}")
+            if self.config.mode != "mock-fixed" and (
+                payload.get("match_mode") != config.match_mode
+                or payload.get("identity_policy") != config.identity_policy
+                or (config.match_mode == "ordered" and payload.get("order_scope") != config.order_scope)
+            ):
+                raise ValueError(f"external trace matching policy mismatch for {name}")
+            if self._bundle and payload.get("records_sha256") != self._bundle.manifest.channels[name].sha256:
+                raise ValueError(f"external trace recording mismatch for {name}")
             scale = payload.get("delay_scale")
             if self.config.mode == "replay-with-delay" and (type(scale) not in (int, float) or scale != self.config.delay_scale):
                 raise ValueError(f"external trace delay_scale mismatch for {name}")
@@ -887,23 +902,14 @@ class TraceRuntime:
             try:
                 mode = config.match_mode
                 strict = mode in ("strict", "fingerprint")
-                decoded, request_body, json_null = _parse_request(raw_body, headers, config)
-                provider_request = ProviderRequest(
-                    method="POST", path=redact_json(handler.path), headers=redact_headers(headers),
-                    body=redact_json(request_body, config.redact_json_pointers),
-                    body_sha256=body_digest(decoded, request_body, json_null),
+                provider_request, parsed = _prepare_request(
+                    handler.path, headers, raw_body, config, strict_raw=False, protect=True
                 )
-                provider_request = protect_text(
-                    provider_request, parsed_json=not strict and "json" in headers.get("content-type", "").lower()
-                )
-                if config.match_mode == "compat":
-                    validate_compat_body(config.protocol, provider_request.body)
                 scope = _scope_from_headers(provider_request.headers, request_id, provider_request.body)
                 if config.match_mode == "ordered" and config.order_scope in ("user", "session"):
                     field = config.order_scope + "_id"
-                    original = _scope_from_headers(headers, request_id, request_body)
                     value = getattr(scope, field)
-                    if value != getattr(original, field) or "[REDACTED]" in (value or ""):
+                    if value != getattr(_scope_from_headers(headers, request_id, parsed.body), field) or "[REDACTED]" in (value or ""):
                         error = True
                         return handler._send_error(400, "trace_order_scope_redacted")
                     if not value:
@@ -975,7 +981,7 @@ class TraceRuntime:
                     handler._write_response(response_status, response_headers, response_body)
                 return
             try:
-                decoded_response_body, response_was_encoded = _decode_response_body(
+                decoded_response_body, response_was_encoded = _decode_body(
                     response_body,
                     response_headers.get("content-encoding"),
                     config.max_body_bytes,
@@ -993,7 +999,7 @@ class TraceRuntime:
                 recorded_response_headers.pop("content-length", None)
             duration_ms = (time.monotonic() - started) * 1000
             matching_request = _matching_request(
-                provider_request, handler.path, decoded, headers, request_body, json_null, strict
+                provider_request, handler.path, headers, parsed, strict
             )
             parsed_response = _parse_body(
                 decoded_response_body, response_headers.get("content-type")
@@ -1093,28 +1099,17 @@ class TraceRuntime:
         request_id = headers.get("x-request-id") or str(uuid.uuid4())
         config = self._channel_configs[channel_name]
         strict = config.match_mode in ("strict", "fingerprint")
-        request = ProviderRequest(
-            method="POST",
-            path=handler.path if strict else redact_json(handler.path),
-            headers=representation_headers(headers) if strict else redact_headers(headers),
-        )
+        ordered_body = config.match_mode == "ordered" and config.order_scope == "fingerprint"
         try:
-            parse_json = matcher.recorded_json_parsing(request)
-            raw_body, body, json_null = _parse_request(raw_body, headers, config, parse_json=parse_json)
-            request.body = body if strict else redact_json(body, config.redact_json_pointers)
-            if config.match_mode == "compat":
-                validate_compat_body(config.protocol, request.body)
-            scope = _scope_from_headers(headers, request_id, body)
+            request, parsed = _prepare_request(
+                handler.path, headers, raw_body, config, strict_raw=strict, protect=ordered_body, matcher=matcher
+            )
+            scope = _scope_from_headers(headers, request_id, parsed.body)
         except (ValueError, RecursionError, InvalidOperation, OverflowError) as exc:
             matcher.record_error()
             return handler._send_error(413 if isinstance(exc, OverflowError) else 400, "trace_invalid_request_body")
-        request.body_sha256 = body_digest(raw_body, body, json_null)
-        if config.match_mode == "ordered" and config.order_scope == "fingerprint":
-            request = protect_text(request, parsed_json=parse_json)
-        if strict and body is None and raw_body:
-            request.raw_body_base64 = base64.b64encode(raw_body).decode()
         try:
-            record = matcher.match(request, scope, hold_active=True, json_null=json_null)
+            record = matcher.match(request, scope, hold_active=True)
         except Exception:
             matcher.record_error()
             matcher.finish_request()
@@ -1122,22 +1117,14 @@ class TraceRuntime:
         if record is None:
             with self._mismatch_lock:
                 if len(self._mismatches) < 10_000:
-                    pointers = self._diagnostic_pointers[channel_name]
-                    scope = _scope_from_headers(headers, request_id, redact_json(body, pointers))
-                    self._mismatches.append(
-                        {
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                            "channel": channel_name,
-                            "path": redact_json(request.path),
-                            "matching_key": matching_key(
-                                request,
-                                self._channel_configs[channel_name].match_mode,
-                                scope,
-                                self._channel_configs[channel_name].order_scope,
-                            ),
-                            "scope": redact_json(scope.model_dump(mode="json", exclude_none=True)),
-                        }
-                    )
+                    scope = _scope_from_headers(redact_headers(headers), request_id, redact_json(parsed.body, self._diagnostic_pointers[channel_name]))
+                    self._mismatches.append({
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "channel": channel_name,
+                        "path": redact_json(request.path),
+                        "matching_key": matching_key(request, config.match_mode, scope, config.order_scope),
+                        "scope": redact_json(scope.model_dump(mode="json", exclude_none=True)),
+                    })
             try:
                 handler._send_error(409, "trace_request_mismatch")
             except Exception:
@@ -1297,7 +1284,7 @@ class TraceRuntime:
             and snapshot.errors == 0
             and snapshot.active == 0
             and snapshot.queued == 0
-            and (self.config.mode != "capture" or snapshot.loaded > 0)
+            and (self.config.mode != "capture" or (snapshot.loaded > 0 and snapshot.matched == snapshot.loaded))
             and (not self._bundle or snapshot.loaded == snapshot.matched == len(self._bundle.records[name]) * self.config.copies)
             for name, snapshot in snapshots.items()
         )
