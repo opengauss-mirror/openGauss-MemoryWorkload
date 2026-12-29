@@ -12,7 +12,7 @@ from memory_bench_platform.protocol import (
 )
 
 from .bundle import load_bundle
-from .runtime import TraceBindings
+from .runtime import TraceBindings, channel_verification_reasons
 
 
 DEFAULT_MATCHING = {
@@ -123,6 +123,11 @@ def build_trace_runtime_config(
     if not channels:
         raise ValueError("trace runtime requires at least one channel")
 
+    policies = _parse_named_values(getattr(args, "trace_identity_policy", None) or [], "--trace-identity-policy")
+    for name in policies:
+        if (not mode.startswith("replay-") or name not in channels or channels[name].match_mode != "strict"
+                or channels[name].protocol != "openai-chat-completions"):
+            raise ValueError(f"--trace-identity-policy requires a strict chat replay channel: {name}")
     environment = environ or os.environ
     dependencies = run_contract.get("model_dependencies", {})
     for name, channel in list(channels.items()):
@@ -133,6 +138,7 @@ def build_trace_runtime_config(
         channels[name] = TraceChannelConfig.model_validate(
             {
                 **channel.model_dump(),
+                "identity_policy": policies.get(name),
                 "upstream_base_url": upstream or None,
                 "listen_url": endpoint or None,
                 "redact_json_pointers": redact_pointers.get(name, []),
@@ -258,14 +264,11 @@ def trace_metrics(summary: TraceRuntimeSummary, run_id: str) -> list[dict[str, A
 
 
 def trace_verification(summary: TraceRuntimeSummary) -> dict[str, Any]:
-    reasons: list[str] = []
-    for channel, snapshot in summary.channels.items():
-        if snapshot.mismatched:
-            reasons.append(f"{channel}:mismatched={snapshot.mismatched}")
-        if snapshot.remaining:
-            reasons.append(f"{channel}:remaining={snapshot.remaining}")
-        if snapshot.errors:
-            reasons.append(f"{channel}:errors={snapshot.errors}")
-        if snapshot.active:
-            reasons.append(f"{channel}:active={snapshot.active}")
+    reasons = (
+        list(summary.verification_reasons)
+        if summary.verification_reasons is not None
+        else channel_verification_reasons(summary.mode, summary.channels)
+    )
+    if not summary.valid and not reasons:
+        reasons.append("trace_count_mismatch")
     return {"valid": summary.valid, "reasons": reasons}

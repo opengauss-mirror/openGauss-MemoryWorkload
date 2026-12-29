@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -15,6 +16,8 @@ import uuid
 
 from pydantic import ValidationError
 
+from .matching import reviewed_key
+from .json_codec import canonical_json, parse_precise_float
 from .protocol import TraceBundleChannel, TraceBundleManifest, TraceRecord
 from .redaction import contains_secret, redact_bytes
 
@@ -136,6 +139,10 @@ class BundleWriter:
             raise ValueError(f"unknown trace channel: {record.channel}")
         request_id = record.scope.request_id
         _validate_record_secrets(record)
+        proof = record.matching
+        if record.evidence_rules.identity_key and (proof.metadata_message is not None or proof.metadata_lines):
+            key = reviewed_key(record)
+            record = record.model_copy(update={"matching": proof.model_copy(update={"identity_key": key})})
         with self._lock:
             if self._finalized:
                 raise RuntimeError("trace bundle has already been finalized")
@@ -147,7 +154,7 @@ class BundleWriter:
             if record.ordinal != expected:
                 record = record.model_copy(update={"ordinal": expected})
             stream = self._streams[record.channel]
-            stream.write(record.model_dump_json())
+            stream.write(canonical_json(record.model_dump(), sort_keys=False))
             stream.write("\n")
             self._counts[record.channel] = expected
 
@@ -191,6 +198,30 @@ class BundleWriter:
                 shutil.rmtree(self._temp_path)
 
 
+@contextmanager
+def _verified_records(bundle_root: Path, path: Path, name: str, channel: TraceBundleChannel):
+    records_path = (path / channel.records).resolve()
+    try:
+        records_path.relative_to(bundle_root)
+    except ValueError as exc:
+        raise ValueError(f"trace records path escapes bundle root: {channel.records}") from exc
+    if not records_path.is_file():
+        raise ValueError(f"trace records file does not exist: {channel.records}")
+    digest = hashlib.sha256()
+    with records_path.open("rb") as stream:
+        try:
+            yield stream, digest
+        except ValueError:
+            if hashlib.file_digest(stream, lambda: digest).hexdigest() == channel.sha256:
+                raise
+    actual_sha256 = digest.hexdigest()
+    if actual_sha256 != channel.sha256:
+        raise ValueError(
+            f"trace records sha256 mismatch for {name}: "
+            f"expected {channel.sha256}, got {actual_sha256}"
+        )
+
+
 def load_bundle(path: Path) -> LoadedBundle:
     manifest_path = path / "manifest.json"
     try:
@@ -204,27 +235,15 @@ def load_bundle(path: Path) -> LoadedBundle:
     request_ids: set[str] = set()
     bundle_root = path.resolve()
     for name, channel in manifest.channels.items():
-        records_path = (path / channel.records).resolve()
-        try:
-            records_path.relative_to(bundle_root)
-        except ValueError as exc:
-            raise ValueError(f"trace records path escapes bundle root: {channel.records}") from exc
-        if not records_path.is_file():
-            raise ValueError(f"trace records file does not exist: {channel.records}")
-        actual_sha256 = _sha256(records_path)
-        if actual_sha256 != channel.sha256:
-            raise ValueError(
-                f"trace records sha256 mismatch for {name}: "
-                f"expected {channel.sha256}, got {actual_sha256}"
-            )
         records: list[TraceRecord] = []
-        with records_path.open("r", encoding="utf-8") as stream:
+        with _verified_records(bundle_root, path, name, channel) as (stream, digest):
             for line_number, line in enumerate(stream, 1):
+                digest.update(line)
                 if not line.strip():
                     continue
                 try:
-                    record = TraceRecord.model_validate_json(line)
-                except (ValidationError, ValueError) as exc:
+                    record = TraceRecord.model_validate(json.loads(line, parse_float=parse_precise_float))
+                except (ValidationError, ValueError, ArithmeticError) as exc:
                     raise ValueError(
                         f"invalid trace record schema_version or payload in "
                         f"{channel.records}:{line_number}: {exc}"

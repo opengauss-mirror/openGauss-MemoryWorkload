@@ -30,7 +30,8 @@
         "path": {"type": "string"},
         "headers": {"type": "object", "additionalProperties": {"type": "string"}},
         "body": {},
-        "raw_body_base64": {"type": ["string", "null"]}
+        "raw_body_base64": {"type": ["string", "null"]},
+        "body_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}
       }
     },
     "response": {

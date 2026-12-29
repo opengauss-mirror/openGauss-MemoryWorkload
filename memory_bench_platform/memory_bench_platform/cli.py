@@ -160,6 +160,8 @@ def build_parser() -> argparse.ArgumentParser:
         command_parser.add_argument("--trace-copies", type=int, default=1)
         command_parser.add_argument("--trace-delay-scale", type=float, default=1.0)
         command_parser.add_argument("--trace-channel", action="append", default=[])
+        command_parser.add_argument("--trace-identity-policy", action="append", default=[], metavar="CHANNEL=POLICY",
+                                    help="Strict chat replay only: ogmemory-ids/1 or ogmemory-ids/2")
         command_parser.add_argument("--trace-endpoint", action="append", default=[])
         command_parser.add_argument("--trace-upstream", action="append", default=[])
         command_parser.add_argument(

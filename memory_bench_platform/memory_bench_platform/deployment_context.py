@@ -615,7 +615,7 @@ profiling_run.py profiling_targets.py profiling_trace_import.py protocol.py
 resource_monitor.py storage.py token_collectors.py token_proxy.py
 token_proxy_audit.py token_usage.py trace_runtime/__init__.py trace_runtime/bundle.py
 trace_runtime/matching.py trace_runtime/openclaw_importer.py trace_runtime/platform.py trace_runtime/protocol.py
-trace_runtime/redaction.py trace_runtime/runtime.py versioning.py workflow.py
+trace_runtime/redaction.py trace_runtime/identity.py trace_runtime/json_codec.py trace_runtime/runtime.py versioning.py workflow.py
 workflow_inputs.py workflow_operators.py
 """.split())
 _OFFLINE = frozenset("""
