@@ -1,0 +1,8 @@
+schema: experiment/1
+env_file: .env
+environment:
+  DSH_SDK_VERSION: "0.2.1rc2"
+  DSH_MEM0_DEPLOYMENT: mem0-harness-plugin
+  DSH_MEM0_MODE: agent_plugin
+deployment:
+  config: ./deployment.yaml

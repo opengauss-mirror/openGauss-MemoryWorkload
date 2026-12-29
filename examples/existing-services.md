@@ -69,7 +69,7 @@ export DEEPSEEK_MODEL=deepseek-v4-flash
 memory-bench validate --agent deepseek-harness
 ```
 
-检查输出中 `agent.status` 为 `ok`。这一步会实际请求一次答题模型。两个实验文件均通过 `DSH_SDK_VERSION` 显式选择兼容插件的预发布版 `0.2.1rc2`。直接使用 `run` 参数时可传 `--version-override deepseek-harness=0.2.1rc2`。未指定时按官方最新正式版解析，无法解析或版本不兼容时会终止评测。此版本使用 Messages 流式协议，以上代理示例会请求 `/v1/messages`。仅提供 Chat Completions 的代理无法用于该答题路径。
+检查输出中 `agent.status` 为 `ok`。这一步会实际请求一次答题模型。Harness 实验文件均通过 `DSH_SDK_VERSION` 显式选择兼容插件的预发布版 `0.2.1rc2`。直接使用 `run` 参数时可传 `--version-override deepseek-harness=0.2.1rc2`。未指定时按官方最新正式版解析，无法解析或版本不兼容时会终止评测。此版本使用 Messages 流式协议，以上代理示例会请求 `/v1/messages`。仅提供 Chat Completions 的代理无法用于该答题路径。
 
 编辑 `examples/existing-services/.env`，按上表填写数据集和 Judge 配置，忽略 `OPENCLAW_*`。首次验证可设置 `BENCHMARK_ID=locomo` 和 `DATA_PATH=../../memory_bench_platform/tests/fixtures/locomo_minimal.json`。评测会写入记忆，请使用专用测试服务。
 
@@ -77,6 +77,7 @@ memory-bench validate --agent deepseek-harness
 |---|---|
 | oGMemory 直连或插件 | `OGMEM_API_URL`（如 `http://127.0.0.1:8090`）和服务要求的 `OGMEM_API_KEY` |
 | Mem0 OSS 直连 | `MEM0_API_URL`（如 `http://127.0.0.1:8000`），按接口设置 `MEM0_HTTP_PROFILE=server` 或 `benchmark`，需要认证时填写 `MEM0_API_KEY` |
+| Mem0 插件 | `MEM0_API_URL` 填写 Mem0 REST 根地址。启用鉴权时填写 `MEM0_API_KEY`，通过 `X-API-Key` 发送。 |
 
 ### Harness 直连
 
@@ -88,13 +89,13 @@ MEMORY_BACKEND=ogmemory memory-bench run --config "$cfg"
 MEMORY_BACKEND=mem0 memory-bench run --config "$cfg"
 ```
 
-### Harness 官方插件
-
-Harness 插件模式目前仅支持 oGMemory，直接加载其官方 Cordis 插件，由插件负责写入、检索和组装上下文。Workload 按运行和样本分配独立身份，串行执行样本。历史阶段只开启自动捕获，QA 阶段关闭捕获、开启自动召回。插件采用官方检索配置，`OGMEM_COMPOSE_TOKEN_BUDGET` 仅适用于直连。
-
-先在同一终端[安装 Harness 插件公共依赖](deploy-and-test.md#harness-插件公共依赖)，保留 `DSH_PLUGIN_DIR` 和 `DSH_PLUGIN_NODE_MODULES`。使用已有服务时不需要执行 Docker 命令。
+### Harness 插件模式
 
 #### Harness 与 oGMemory
+
+oGMemory 模式直接加载官方 Cordis 插件，由插件负责写入、检索和组装上下文。Workload 按运行和样本分配独立身份，串行执行样本。历史阶段只开启自动捕获，QA 阶段关闭捕获、开启自动召回。插件采用官方检索配置，`OGMEM_COMPOSE_TOKEN_BUDGET` 仅适用于直连。
+
+先在同一终端[安装 Harness 插件公共依赖](deploy-and-test.md#harness-插件公共依赖)，保留 `DSH_PLUGIN_DIR` 和 `DSH_PLUGIN_NODE_MODULES`。使用已有服务时不需要执行 Docker 命令。
 
 该插件为实验性开发构建。接受该构建时，继续[安装 oGMemory 官方插件](deploy-and-test.md#安装-ogmemory-官方插件)，保留同一终端导出的 `DSH_ALLOW_DEV_PLUGIN=true`，然后回到这里运行评测。远程服务建议使用 HTTPS。仅在可信测试网络中使用明文 HTTP 时设置 `DSH_ALLOW_INSECURE_HTTP=true`。
 
@@ -103,6 +104,18 @@ memory-bench run --config examples/existing-services/experiment-deepseek-harness
 ```
 
 历史回合由插件调用 `after_turn`，QA 通过 `compose` 自动召回。评测关闭显式工具和额外的 Trace 上报，无需手动执行 compact。
+
+#### Harness 与 FastMCP
+
+使用官方 Mem0 OSS Server 或[示例 Benchmark HTTP 服务](deploy-and-test.md#mem0-images)。服务需提供 `GET /openapi.json`、同步写入 `POST /memories` 和 `POST /search`，写入默认开启记忆抽取。建议与直连统一使用 `mem0ai==2.2.1`，外部 SDK 版本需由服务维护者确认。远端使用 HTTPS 或本地隧道。使用同一 Python 环境安装 FastMCP 并执行评测。
+
+```bash
+python -m pip install -e '.[deepseek-harness,mem0-mcp]'
+export MEM0_API_URL=http://127.0.0.1:8000
+memory-bench run --config examples/existing-services/experiment-deepseek-harness-mem0-plugin.yaml
+```
+
+每个回合由 Harness 启动本地 FastMCP。写入仅开放 `add_memories`，QA 仅开放 `search_memories`。按运行和样本隔离用户。插件使用服务默认检索上限，不读取直连的 `MEM0_TOP_K`。外部记忆由服务维护者清理，服务端模型消耗需另行采集。
 
 Harness 用户可直接[查看结果与保留的数据](#查看结果与保留的数据)。
 
@@ -397,7 +410,11 @@ memory-bench score-run --benchmark beam --run-dir "$run_dir"
 `reports/case_results.json` 的 `qa_memory_verification` 标注该题的插件证据。
 `verified` 表示回执已确认，`unverified` 表示回执缺失或无法关联，
 `violation` 表示已确认违反评测条件。
-Harness 插件通过本机临时记录器转发请求，归档操作路径和状态码。`verified` 表示检索请求成功，不能证明结果非空。未观察到成功请求时标记为 `unverified`，保留已完成的评分。每段历史和每道 QA 各启动一个独立进程，时延包含冷启动。可在 `reports/token_summary.md` 查看 `agent_ingest` 和 `agent_qa`，记忆服务内部用量需另行采集。
+Harness 的 Mem0 插件在 QA 缺少搜索回执或无法配对时保留已完成的答案，标记为 `unverified`。调用未授权工具、参数违规或服务明确返回错误时标记为 `violation`。历史写入必须取得已确认的回执。
+
+Harness 已完成的违规 QA 保留答案和诊断评分。报告将该题计入 `violations`，并以 `qa_memory_access_violation` 标记本次评测无效，正式分数 `benchmark_score` 为空。
+
+Harness 的 oGMemory 插件通过本机临时记录器转发请求，归档操作路径和状态码。`verified` 表示检索请求成功，不能证明结果非空。未观察到成功请求时标记为 `unverified`，保留已完成的评分。每段历史和每道 QA 各启动一个独立进程，时延包含冷启动。可在 `reports/token_summary.md` 查看 `agent_ingest` 和 `agent_qa`，记忆服务内部用量需另行采集。
 
 使用 OpenClaw 时，Mem0 在本题日志窗口产生多条无法关联的回执时，正常回答仍可评分。
 MemOS 成功读取本题搜索未命中的原文时，评分只用于诊断。

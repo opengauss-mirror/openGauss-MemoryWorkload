@@ -52,8 +52,6 @@ def test_explicit_session_requirements_rejected_during_planning(capability, monk
 
 def test_unsupported_bindings():
     with pytest.raises(ValueError, match="no memory plugin"):
-        resolve_run_skill_bundle("locomo", AGENT, "mem0", "agent_plugin")
-    with pytest.raises(ValueError, match="no memory plugin"):
         resolve_run_skill_bundle("locomo", AGENT, "hindsight", "agent_plugin")
     with pytest.raises(ValueError, match="ogmemory, mem0"):
         resolve_run_skill_bundle("locomo", AGENT, "hindsight")
@@ -115,14 +113,16 @@ def test_isolated_answer(runner, monkeypatch, reason, text, ok):
                              "messages": [{"role": "user", "content": "Evidence and question"}]})
         assert result["status"] == ("ok" if ok else "failed")
         assert result.get("agent_answer") == (text if ok else None)
-        assert result["raw"]["usage"]["total_tokens"] == 35
+        assert result["raw"]["usage"] == {
+            "profile": "deepseek-harness-v1", "events": [{"inputTokens": 33, "outputTokens": 2}],
+        }
     assert homes[0] != homes[1]
     assert all(not home.parent.exists() for home in homes)
 
 
 def test_plugin_phase_and_receipt_checks(tmp_path):
     backend = "ogmemory"
-    execute = importlib.import_module("skills.memory_plugins.deepseek-harness-ogmemory.scripts.run_lifecycle").execute
+    execute = importlib.import_module("skills.agents.deepseek-harness.scripts.plugin_lifecycle").execute
 
     plugin = f"{AGENT}-{backend}"
     context = dict(run_dir=str(tmp_path), run_id="r", memory_id=backend, agent_id=AGENT,
@@ -231,7 +231,8 @@ def test_ogmemory_http_200_receipt(native_package, tmp_path, monkeypatch, phase,
         "memory_integration": "agent_plugin", "scope_id": "r:one",
         "purpose": f"memory_{phase}", "memory_plugin_id": "deepseek-harness-ogmemory",
     }}
-    with runtime.native_turn(request, tmp_path) as (patches, env, receipt, _):
+    with runtime.native_turn(request, tmp_path) as turn:
+        patches, env, receipt = turn.patches, turn.env, turn.receipt
         config = json.loads(Path(patches[0]).read_text())[0]["insert"][0]["config"]
         response = requests.post(
             config["baseUrl"] + "/api/v1/" + endpoint,
@@ -242,20 +243,25 @@ def test_ogmemory_http_200_receipt(native_package, tmp_path, monkeypatch, phase,
     assert receipt["status"] == ("verified" if phase == verified_phase else "unverified")
 
 
-def test_qa_rejects_ogmemory_write(native_package, tmp_path):
+@pytest.mark.parametrize("endpoint,reason", [
+    ("after_turn", "Unexpected oGMemory request for this phase"),
+    ("compose", "oGMemory request identity mismatch"),
+])
+def test_qa_rejects_ogmemory_violation(native_package, tmp_path, endpoint, reason):
     import requests
 
     request = {"task_id": "q1", "metadata": {"memory_integration": "agent_plugin", "scope_id": "r:one",
                                             "purpose": "memory_qa", "memory_plugin_id": "deepseek-harness-ogmemory"}}
-    with runtime.native_turn(request, tmp_path) as (patches, env, receipt, _):
+    with runtime.native_turn(request, tmp_path) as turn:
+        patches, env, receipt = turn.patches, turn.env, turn.receipt
         patch = Path(patches[0]).read_text()
         assert "test-key" not in patch
         config = json.loads(patch)[0]["insert"][0]["config"]
         assert config["autoRecall"] and not config["autoCapture"]
-        response = requests.post(config["baseUrl"] + "/api/v1/after_turn", json={},
+        response = requests.post(config["baseUrl"] + "/api/v1/" + endpoint, json={},
                                  headers={"X-API-Key": env["OGMEM_DSH_API_KEY"]}, timeout=3)
         assert response.status_code == 403
-    assert receipt["status"] == "violation"
+    assert receipt["status"] == "violation" and receipt["reason"] == reason
 
 
 def test_harness_lifecycle_entry_is_local_and_validates_binding(tmp_path):

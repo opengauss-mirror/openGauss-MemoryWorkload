@@ -28,29 +28,28 @@ def answer(request):
     with tempfile.TemporaryDirectory(prefix="memory-bench-dsh-") as root:
         workspace = Path(root) / "workspace"
         workspace.mkdir()
-        with runtime.native_turn(request, Path(root)) as (patches, env, receipt, capture):
-            env["DSH_SYSTEM_PROMPT"] = request.get("system_prompt") or "Answer using the recalled evidence."
+        with runtime.native_turn(request, Path(root)) as turn:
+            receipt = turn.receipt
+            turn.env["DSH_SYSTEM_PROMPT"] = request.get("system_prompt") or "Answer using the recalled evidence."
             with DeepSeekHarness(
                 profile="sdk-minimal", model=model, cwd=str(workspace), runtime_cwd=str(workspace),
-                dsh_home=str(Path(root) / "home"), patches=(str(patch), *patches), env=env,
-                shutdown_timeout_seconds=315 if capture else 1,
+                dsh_home=str(Path(root) / "home"), patches=(str(patch), *turn.patches), env=turn.env,
+                **turn.sdk_options,
             ) as harness:
-                result = harness.run(messages[0]["content"])
-                if capture and result.finish_reason == "completed":
-                    capture()
+                result = harness.run(turn.message or messages[0]["content"])
+                if turn.on_completed and result.finish_reason == "completed":
+                    turn.on_completed(result.events)
     raw = {"model": model, "sdk_version": sdk_version,
            "finish_reason": result.finish_reason}
-    usage = [event["data"]["usage"] for event in result.events
-             if event.get("type") == "assistant/message" and event["data"].get("usage")]
-    if usage and all("inputTokens" in item and "outputTokens" in item for item in usage):
-        prompt = sum(item["inputTokens"] for item in usage)
-        completion = sum(item["outputTokens"] for item in usage)
-        raw["usage"] = {"prompt_tokens": prompt, "completion_tokens": completion,
-                        "total_tokens": prompt + completion}
+    # Keep SDK evidence per message, including missing usage on individual tool rounds.
+    events = [event["data"].get("usage") for event in result.events if event.get("type") == "assistant/message"]
+    if events:
+        raw["usage"] = {"profile": "deepseek-harness-v1", "events": events}
     if receipt:
         raw["memory_receipt"] = receipt
+        # Completed QA needs its receipt for diagnostic grading and run invalidation.
         if receipt["action"] == "ingest" and receipt["status"] != "verified":
-            return {"status": "failed", "error_message": "Native memory capture not confirmed",
+            return {"status": "failed", "error_message": receipt.get("reason") or "Native memory capture not confirmed",
                     "raw": raw, "exit_code": 1}
     if result.finish_reason != "completed" or not result.final_response.strip():
         return {"status": "failed", "error_message": "Harness did not complete a non-empty answer",

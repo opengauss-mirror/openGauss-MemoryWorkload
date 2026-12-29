@@ -36,7 +36,7 @@ def test_classify_entrypoint_marks_official_locomo_script_as_external():
 
 @pytest.mark.parametrize("entry", ["official_small", "official_sample0", "locomo_test_remote", "openclaw_import"])
 @pytest.mark.parametrize("backend,mode", [
-    ("mem0", "backend_direct"), ("ogmemory", "backend_direct"), ("ogmemory", "agent_plugin"),
+    ("mem0", "backend_direct"), ("mem0", "agent_plugin"), ("ogmemory", "backend_direct"), ("ogmemory", "agent_plugin"),
 ])
 def test_locomo_external_entries_reject_harness_before_archiving(entry, backend, mode, tmp_path, monkeypatch, capsys):
     from memory_bench_platform import cli

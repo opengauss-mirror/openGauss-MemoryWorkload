@@ -20,7 +20,8 @@ class HarnessDocker(RecordingDocker):
 
 def example(tmp_path, monkeypatch, backend):
     root = Path(__file__).resolve().parents[2] / "examples"
-    for name in ("DSH_SDK_VERSION", "DSH_OGMEMORY_DEPLOYMENT", "DSH_OGMEMORY_MODE"):
+    for name in ("DSH_SDK_VERSION", "DSH_OGMEMORY_DEPLOYMENT", "DSH_OGMEMORY_MODE",
+                 "DSH_MEM0_DEPLOYMENT", "DSH_MEM0_MODE"):
         monkeypatch.delenv(name, raising=False)
     directory = tmp_path / (backend + "-deepseek-harness")
     shutil.copytree(root / directory.name, directory, ignore=shutil.ignore_patterns(".env", ".memory-bench", "runs"))
@@ -36,7 +37,7 @@ def example(tmp_path, monkeypatch, backend):
 
 
 @pytest.mark.parametrize("backend,mode", [("ogmemory", "backend_direct"), ("ogmemory", "agent_plugin"),
-                                          ("mem0", "backend_direct")])
+                                          ("mem0", "backend_direct"), ("mem0", "agent_plugin")])
 def test_harness_experiment(tmp_path, monkeypatch, backend, mode):
     directory = example(tmp_path, monkeypatch, backend)
     docker = HarnessDocker()
@@ -75,12 +76,13 @@ def test_harness_experiment(tmp_path, monkeypatch, backend, mode):
 
 
 @pytest.mark.parametrize("old,new,reason", [
-    ("backend_direct", "agent_plugin", "no memory plugin integration"),
+    ("endpoint_env: MEM0_API_URL", "endpoint_env: BAD_URL", "endpoint_env=MEM0_API_URL"),
     ("skill: deepseek-harness", "skill: openclaw", "process skill"),
     ("placement: host", "placement: host\n    container_port: 9000", "only skill"),
 ])
 def test_invalid_host_agent(tmp_path, monkeypatch, old, new, reason):
-    path = example(tmp_path, monkeypatch, "mem0") / "deployment-direct.yaml"
+    path = example(tmp_path, monkeypatch, "mem0") / "deployment.yaml"
+    monkeypatch.setenv("DSH_MEM0_MODE", "agent_plugin")
     path.write_text(path.read_text().replace(old, new))
     with pytest.raises(ValueError, match=reason):
         load_deployment(path)
@@ -91,7 +93,7 @@ def test_host_agent_and_private_mem0_config(tmp_path, monkeypatch):
     from memory_bench_platform.deployment_config_files import prepare_instance_configs
     from memory_bench_platform.deployment_env import deployment_environment
 
-    path = example(tmp_path, monkeypatch, "mem0") / "deployment-direct.yaml"
+    path = example(tmp_path, monkeypatch, "mem0") / "deployment.yaml"
     monkeypatch.setenv("LLM_API_KEY", "dummy-model-key")
     monkeypatch.setenv("EMBEDDING_API_KEY", "dummy-embedding-key")
     with deployment_environment(path):
@@ -107,18 +109,19 @@ def test_host_agent_and_private_mem0_config(tmp_path, monkeypatch):
     assert "dummy-model-key" in config.read_text() and "dummy-embedding-key" in config.read_text()
 
 
-def test_ogmemory_experiments_share_service_configuration(tmp_path, monkeypatch):
+@pytest.mark.parametrize("backend", ["ogmemory", "mem0"])
+def test_experiments_share_service_configuration(tmp_path, monkeypatch, backend):
     from memory_bench_platform.experiment_config import configured_command
 
-    directory = example(tmp_path, monkeypatch, "ogmemory")
+    directory = example(tmp_path, monkeypatch, backend)
     configs = []
     for filename, suffix, mode in [("experiment.yaml", "plugin", "agent_plugin"),
                                    ("experiment-direct.yaml", "direct", "backend_direct")]:
         with configured_command(directory / filename, "experiment") as argv:
             assert Path(argv[-1]) == directory / "deployment.yaml"
             config = load_deployment(Path(argv[-1]))
-            assert config.name == "ogmemory-harness-" + suffix
-            service = config.memories["ogmemory"]
+            assert config.name == backend + "-harness-" + suffix
+            service = config.memories[backend]
             assert list(service.healthcheck[1:]) == list(service.verify.command)
             assert config.combinations[0].memory_integration == mode
             configs.append(config.model_dump(exclude={"name": True, "combinations": {0: {"memory_integration"}}}))
@@ -132,7 +135,7 @@ def test_qa_model_and_patch_are_fixed_conditions(tmp_path, monkeypatch):
     from memory_bench_platform.deployment_lifecycle import deploy
     from test_deployment_context import native_protocol
 
-    path = example(tmp_path, monkeypatch, "mem0") / "deployment-direct.yaml"
+    path = example(tmp_path, monkeypatch, "mem0") / "deployment.yaml"
     with deployment_environment(path):
         state = deploy(path, tmp_path, HarnessDocker())
         config = load_deployment(path)

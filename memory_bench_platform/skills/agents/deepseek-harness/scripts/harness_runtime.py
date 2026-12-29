@@ -1,11 +1,23 @@
 """SDK checks and optional per-turn plugin dispatch for DeepSeek Harness."""
 import re
 from contextlib import nullcontext
+from dataclasses import dataclass, field
+from typing import Callable
 from importlib import import_module
 
 from memory_bench_platform.loader import load_agent_skill, load_memory_plugin_skill
 from memory_bench_platform.paths import SKILLS_ROOT
 from memory_bench_platform.versioning import checked_sdk_version
+
+
+@dataclass
+class Turn:
+    patches: tuple[str, ...] = ()
+    env: dict[str, str] = field(default_factory=dict)
+    receipt: dict | None = None
+    message: str | None = None
+    on_completed: Callable | None = None
+    sdk_options: dict = field(default_factory=dict)
 
 
 class ConfigurationError(ValueError):
@@ -37,6 +49,6 @@ def plugin_adapter(plugin):
 def native_turn(request, root):
     meta = request.get("metadata", {})
     if meta.get("memory_integration") != "agent_plugin":
-        return nullcontext(((), {}, None, None))
+        return nullcontext(Turn())
     plugin = load_binding(meta.get("memory_plugin_id"))
     return plugin_adapter(plugin).native_turn(request, root, plugin)

@@ -128,7 +128,7 @@ memory-bench experiment --config examples/ogmemory-deepseek-harness/experiment.y
 
 ### Mem0 OSS 直连
 
-先查看[直连参数并准备 Mem0 镜像](#mem0-images)，保留 `MEM0_HTTP_PROFILE=benchmark`。DeepSeek Harness 与 Mem0 仅支持直连模式。
+先查看[直连参数并准备 Mem0 镜像](#mem0-images)，保留 `MEM0_HTTP_PROFILE=benchmark`。需要测试 Agent 主动调用工具时，使用下方的 FastMCP 示例。
 
 ```bash
 dir=examples/mem0-deepseek-harness
@@ -136,6 +136,22 @@ test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
 vi "$dir/.env"
 memory-bench experiment --config "$dir/experiment-direct.yaml"
 ```
+
+### Mem0 与 FastMCP
+
+`agent_plugin` 和直连共用[同一套 Mem0 镜像和 Qdrant](#mem0-images)，请先按链接准备镜像。示例使用 Mem0 官方 Benchmark HTTP 服务和 `mem0ai==2.2.1`。在运行 Workload 的 Python 环境中安装可选依赖，然后填写 Harness、数据集、Judge、记忆抽取模型和 Embedding 配置。
+
+```bash
+python -m pip install -e '.[deepseek-harness,mem0-mcp]'
+dir=examples/mem0-deepseek-harness
+test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
+vi "$dir/.env"
+memory-bench experiment --config "$dir/experiment.yaml"
+```
+
+`LLM_BASE_URL` 和 `EMBEDDING_BASE_URL` 必须能从容器访问。宿主机上的 `127.0.0.1` 在容器内指向容器本身。已有 Mem0 服务可直接使用[已有服务入口](existing-services.md#harness-与-fastmcp)。
+
+Harness 通过标准输入输出启动 FastMCP，按 Mem0 服务的 OpenAPI 描述提供工具，无需另启 MCP 端口或注册 Mem0 Platform。写入时仅开放 `add_memories`，转发前校验历史原文并限制单次写入。QA 仅开放 `search_memories`，可多次检索。用户身份由运行和样本确定，召回条数由服务决定。可在Agent 步骤结果的 `structured_output.raw.raw.memory_receipt` 查看工具回执，在 `reports/token_summary.md` 查看消耗。
 
 以下各节为 OpenClaw 示例。Harness 用户可直接[查看结果与清理](#查看结果与清理)。
 
@@ -266,7 +282,7 @@ docker pull qdrant/qdrant:v1.15.3
 )
 ```
 
-Harness 用户请返回 [Mem0 OSS 直连](#mem0-oss-直连)。OpenClaw 用户继续执行以下命令。
+Harness 用户请返回 [Mem0 OSS 直连](#mem0-oss-直连)或 [Mem0 与 FastMCP](#mem0-与-fastmcp)。OpenClaw 用户继续执行以下命令。
 
 ```bash
 (

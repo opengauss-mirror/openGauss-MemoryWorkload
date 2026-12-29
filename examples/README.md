@@ -13,8 +13,8 @@
 
 | 你的环境 | 操作指南 |
 |---|---|
-| DeepSeek Harness 连接已有 oGMemory（直连或插件）或 Mem0 OSS（直连） | [使用已有服务](existing-services.md#deepseek-harness) |
-| DeepSeek Harness 一键部署 oGMemory（直连或插件）或 Mem0 OSS（直连） | [部署服务并测试](deploy-and-test.md#deepseek-harness) |
+| DeepSeek Harness 连接已有 oGMemory（直连或插件）或 Mem0（OSS 直连或 FastMCP 工具） | [使用已有服务](existing-services.md#deepseek-harness) |
+| DeepSeek Harness 一键部署 oGMemory（直连或插件）或 Mem0（OSS 直连或 FastMCP 工具） | [部署服务并测试](deploy-and-test.md#deepseek-harness) |
 | 已有记忆系统和 OpenClaw Gateway | [连接已有服务并测试](existing-services.md) |
 | 使用 OpenClaw，需用 Docker Compose 创建服务并测试 | [部署服务并测试](deploy-and-test.md) |
 
