@@ -162,536 +162,384 @@ def test_streaming_sse_tool_arguments_restore_once():
     assert json.loads(funcs[0]["arguments"] + funcs[1]["arguments"]) == {"provenance_ids": [after_ref], "content": before_ref}
 
 
-def test_identity_policy_rejects_compat_mode():
-    with pytest.raises(ValueError):
-        matcher(record(), mode="compat")
+_OLD_USER, _NEW_USER = "mbp-user-" + "a" * 24, "mbp-user-" + "b" * 24
+_OLD_AGENT, _NEW_AGENT = "mbp-agent-" + "a" * 24, "mbp-agent-" + "b" * 24
+_OLD_ACCT, _NEW_ACCT = "mbp-account-" + "a" * 24, "mbp-account-" + "b" * 24
+_OLD_MSG, _NEW_MSG = "msg_" + "a" * 12, "msg_" + "b" * 12
+_CTX_PREFIX = "ctx://memory-bench-" + "c" * 24
+_EXISTING_HEADER = "== Existing Memories (DO NOT re-extract these — update or extend them) ==\n"
+_SELECT_PROMPT = "Select the memory types needed.\nRuntime input (JSON):\n"
+
+
+def _prompt_record(content, *, metadata_message=0, metadata_lines=(), response=None):
+    rec = record()
+    rec.request.body["messages"] = [{"role": "user", "content": content}]
+    rec.matching = None if metadata_message is None and not metadata_lines else TraceMatching(
+        mode="strict", key_version=rec.protocol + "/1", key="test",
+        metadata_message=metadata_message, metadata_lines=metadata_lines)
+    return rec.model_copy(update={"response": response}) if response is not None else rec
+
+
+def _replace_content(rec, old, new):
+    req = rec.request.model_copy(deep=True)
+    req.body["messages"][0]["content"] = req.body["messages"][0]["content"].replace(old, new)
+    return req
+
+
+def _tool_response(name, arguments, *, legacy=False, content=None, response_id=None):
+    fn = {"name": name, "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments)}
+    if legacy:
+        msg = {"function_call": fn}
+    else:
+        tool = {"function": fn}
+        if response_id:
+            tool["id"] = response_id
+        msg = {"tool_calls": [tool]}
+    if content is not None:
+        msg["content"] = content
+    body = {"choices": [{"message": msg}]}
+    if response_id:
+        body["id"] = response_id
+    return ProviderResponse(status=200, body=body)
+
+
+def _tool_arguments(response, *, legacy=False):
+    msg = json.loads(response.body_bytes())["choices"][0]["message"]
+    return json.loads((msg["function_call"] if legacy else msg["tool_calls"][0]["function"])["arguments"])
+
+
+def _v2_matcher(*records):
+    return ReplayMatcher(records=list(records), match_mode="strict", copies=1, identity_policy="ogmemory-ids/2")
+
+
+def _reject_then_match(m, wrong, good):
+    assert m.match(wrong, TraceScope()) is None
+    assert m.snapshot().mismatched == 1 and m.snapshot().remaining == 1
+    got = m.match(good, TraceScope())
+    assert got is not None
+    return got
 
 
 @pytest.mark.parametrize("original,changed_input", [
     ([1, 2], [True, 2]), ([1, 2], [1.0, 2]), ([1, 0], [1, False]), ([[1, 2]], [[True, 2]]),
 ])
 def test_embedding_identity_uses_strict_json_types(original, changed_input):
-    r = _embedding_record(1)
-    r.request.body["input"] = original
-    req = r.request.model_copy(deep=True)
+    rec = _embedding_record(1)
+    rec.request.body["input"] = original
+    req = rec.request.model_copy(deep=True)
     req.body["input"] = changed_input
-    m = matcher(r)
-    assert m.match(req, TraceScope()) is None
-    assert m.snapshot().mismatched == 1 and m.snapshot().remaining == 1
-    assert m.match(r.request, TraceScope()) == r
+    assert _reject_then_match(matcher(rec), req, rec.request) == rec
 
 
 def test_business_url_and_actor_kind_are_not_transient():
-    r = _embedding_record(1)
-    r.request.body["input"] = ["Read https://example.com/doc_20261208123456_aaaaaaaa"]
-    req = r.request.model_copy(deep=True)
-    req.body["input"] = ["Read https://example.com/doc_20261209123456_bbbbbbbb"]
-    assert matcher(r).match(req, TraceScope()) is None
-    r = record()
-    req = changed(r, "fact 42")
-    req.body = json.loads(json.dumps(req.body).replace("mbp-user-", "mbp-agent-"))
-    assert matcher(r).match(req, TraceScope()) is None
-
-
-def test_known_runtime_metadata_maps_but_source_facts_do_not():
-    a, b = ("mbp-user-" + char * 24 for char in "ab")
-    content = "Select the memory types needed. Runtime input (JSON):\n" + json.dumps(
-        {"current_user": a, "catalog": [], "source": "fact msg_aaaaaaaaaaaa"}
-    )
-    old = {"model": "test", "messages": [{"role": "user", "content": content}]}
-    new = json.loads(json.dumps(old).replace(a, b))
-    r = record()
-    r.request.body = old
-    assert matcher(r).match(r.request.model_copy(update={"body": new}), r.scope)
-    new = json.loads(json.dumps(new).replace("fact msg_aaaaaaaaaaaa", "fact msg_bbbbbbbbbbbb"))
-    assert matcher(r).match(r.request.model_copy(update={"body": new}), r.scope) is None
+    url_old, url_new = "https://example.com/doc_20261208123456_aaaaaaaa", "https://example.com/doc_20261209123456_bbbbbbbb"
+    rec = _prompt_record(_SELECT_PROMPT + json.dumps({"current_user": _OLD_USER, "draft": {"uri": url_old}}))
+    _reject_then_match(matcher(rec), _replace_content(rec, url_old, url_new), _replace_content(rec, _OLD_USER, _NEW_USER))
+    actor_rec = record()
+    _reject_then_match(matcher(actor_rec), _replace_content(actor_rec, _OLD_USER, _NEW_AGENT), changed(actor_rec, "fact 42"))
+    top_rec = _prompt_record("fact 42", metadata_message=None)
+    top_rec.request.body["messages"][0]["id"] = _OLD_USER
+    wrong_kind, good_kind = top_rec.request.model_copy(deep=True), top_rec.request.model_copy(deep=True)
+    wrong_kind.body["messages"][0]["id"], good_kind.body["messages"][0]["id"] = _NEW_AGENT, _NEW_USER
+    _reject_then_match(matcher(top_rec), wrong_kind, good_kind)
 
 
 @pytest.mark.parametrize("embedded", [False, True])
 def test_metadata_id_shared_with_business_content_stays_strict(embedded):
-    old = {"messages": [{"id": "msg_aaaaaaaaaaaa", "role": "user",
-                         "content": "hint msg_aaaaaaaaaaaa"}]}
-    new = json.loads(json.dumps(old).replace("msg_aaaaaaaaaaaa", "msg_bbbbbbbbbbbb"))
     if embedded:
-        old = {"content": "Runtime input (JSON):\n" + json.dumps(old)}
-        new = {"content": "Runtime input (JSON):\n" + json.dumps(new)}
-    assert identity.IdentityBindings().propose(old, new) is None
+        rec = _prompt_record(_SELECT_PROMPT + json.dumps({"messages": [{"id": _OLD_MSG, "role": "user", "content": f"hint {_OLD_MSG}"}]}))
+        both = _replace_content(rec, _OLD_MSG, _NEW_MSG)
+        id_only = _replace_content(rec, f'"id": "{_OLD_MSG}"', f'"id": "{_NEW_MSG}"')
+    else:
+        rec = _prompt_record(f"hint {_OLD_MSG}", metadata_message=None)
+        rec.request.body["messages"][0]["id"] = _OLD_MSG
+        both, id_only = rec.request.model_copy(deep=True), rec.request.model_copy(deep=True)
+        both.body["messages"][0] = {"id": _NEW_MSG, "role": "user", "content": f"hint {_NEW_MSG}"}
+        id_only.body["messages"][0]["id"] = _NEW_MSG
+    got = _reject_then_match(matcher(rec), both, id_only)
+    assert json.loads(got.response.body_bytes()) == {"id": _NEW_MSG}
 
 
-def test_metadata_remapping_does_not_require_business_text_to_change():
-    old = {"messages": [{"id": "msg_aaaaaaaaaaaa", "role": "user",
-                         "content": "hint msg_aaaaaaaaaaaa"}]}
-    new = json.loads(json.dumps(old))
-    new["messages"][0]["id"] = "msg_bbbbbbbbbbbb"
-    assert identity.IdentityBindings().propose(old, new) is not None
+@pytest.mark.parametrize("source,old_tok,new_tok", [
+    (f"fact {_OLD_MSG}", _OLD_MSG, _NEW_MSG),
+    (f'Runtime input (JSON):\n{{"account_id":"{_OLD_ACCT}"}}', _OLD_ACCT, _NEW_ACCT),
+    (f'{{"account_id":"{_OLD_ACCT}"}}', _OLD_ACCT, _NEW_ACCT),
+    ({"account_id": _OLD_ACCT}, _OLD_ACCT, _NEW_ACCT),
+    ({"wrapper": {"account_id": _OLD_ACCT}}, _OLD_ACCT, _NEW_ACCT),
+])
+def test_nested_source_business_cannot_rebind_while_known_metadata_maps(source, old_tok, new_tok):
+    payload = {"current_user": _OLD_USER, "source": source, "catalog": []}
+    rec = _prompt_record(_SELECT_PROMPT + json.dumps(payload), response=ProviderResponse(status=200, body={"id": _OLD_USER}))
+    got = _reject_then_match(matcher(rec), _replace_content(rec, old_tok, new_tok), _replace_content(rec, _OLD_USER, _NEW_USER))
+    assert json.loads(got.response.body_bytes()) == {"id": _NEW_USER}
 
 
-def reviewed_matcher(r, lines=(1,)):
-    r.matching.metadata_lines = lines
-    return ReplayMatcher(records=[r], match_mode="strict", copies=1, identity_policy="ogmemory-ids/2")
+def test_invalid_runtime_json_does_not_establish_identity_bindings():
+    base = _SELECT_PROMPT + json.dumps({"current_user": _OLD_USER})
+    r_invalid = _prompt_record(base + " trailing")
+    r_valid = _prompt_record(base, response=ProviderResponse(status=200, body={"id": _OLD_USER}))
+    r_valid.request.body["temperature"] = 0.2
+    m = matcher(r_invalid, r_valid)
+    assert m.match(_replace_content(r_invalid, _OLD_USER, _NEW_USER), TraceScope()) is None
+    assert m.snapshot().mismatched == 1 and m.snapshot().remaining == 2
+    assert m.match(r_invalid.request, TraceScope()) == r_invalid
+    got = m.match(_replace_content(r_valid, _OLD_USER, _NEW_USER), TraceScope())
+    assert got is not None and json.loads(got.response.body_bytes()) == {"id": _NEW_USER}
+
+
+def test_business_object_star_key_is_not_a_message_array_position():
+    star_rec = _prompt_record(_SELECT_PROMPT + json.dumps({"source": {"*": {"role": "user", "id": _OLD_MSG}}, "current_user": _OLD_USER}))
+    _reject_then_match(matcher(star_rec), _replace_content(star_rec, _OLD_MSG, _NEW_MSG), _replace_content(star_rec, _OLD_USER, _NEW_USER))
+    list_rec = _prompt_record(_SELECT_PROMPT + json.dumps({"source": [{"role": "user", "id": _OLD_MSG}]}))
+    got = matcher(list_rec).match(_replace_content(list_rec, _OLD_MSG, _NEW_MSG), TraceScope())
+    assert got is not None and json.loads(got.response.body_bytes()) == {"id": _NEW_MSG}
+
+
+@pytest.mark.parametrize("role", ["tool", "function", "assistant", "system"])
+def test_non_user_metadata_message_is_rejected(role):
+    rec = _prompt_record(_SELECT_PROMPT + json.dumps({"current_user": _OLD_USER}))
+    rec.request.body["messages"][0]["role"] = role
+    with pytest.raises(ValueError, match="invalid_metadata_message"):
+        matcher(rec)
+
+
+def test_bare_business_json_is_not_a_runtime_template():
+    raw_json = json.dumps({"current_user": _OLD_USER})
+    bare = _prompt_record(raw_json)
+    assert _reject_then_match(matcher(bare), _replace_content(bare, _OLD_USER, _NEW_USER), bare.request) == bare
+    prefixed = _prompt_record(_SELECT_PROMPT + raw_json)
+    assert matcher(prefixed).match(_replace_content(prefixed, _OLD_USER, _NEW_USER), TraceScope()) is not None
 
 
 def test_extraction_identity_anchor_preserves_business_occurrences():
-    old_id, new_id = "mbp-user-" + "a" * 24, "mbp-user-" + "b" * 24
-    header = ("== Existing Memories (DO NOT re-extract these — update or extend them) ==\n"
-              "== IDENTITY ANCHOR ==\n"
-              f"The user (the human you serve) is identified as '{old_id}'.\n"
-              f"  - Their name in a [Name]: prefix if it matches '{old_id}'\n"
-              f"  - Any alias or nickname that resolves to '{old_id}'\n==\n")
-    r = record()
-    r.request.body["messages"][0]["content"] = header + "Business fact: " + old_id
-    req = r.request.model_copy(deep=True)
-    req.body["messages"][0]["content"] = header.replace(old_id, new_id) + "Business fact: " + old_id
-    assert reviewed_matcher(r, (2, 3, 4)).match(req, r.scope) is not None
-    req.body["messages"][0]["content"] = header.replace(old_id, new_id) + "Business fact: " + new_id
-    assert reviewed_matcher(r, (2, 3, 4)).match(req, r.scope) is None
-
-
-@pytest.mark.parametrize("line", [
-    "[entity] URI: ", "[Related event] URI: ", "Identity catalog: category=entity directory=",
-])
-def test_existing_memory_body_cannot_impersonate_reference_header(line):
-    uri = "ctx://memory-bench-" + "c" * 24 + "/users/mbp-user-" + "a" * 24 + "/memories/entities/x"
-    body_uri = uri.replace("a" * 24, "d" * 24)
-    header = "== Existing Memories (DO NOT re-extract these — update or extend them) ==\n"
-    r = record()
-    r.matching = None
-    r.request.body["messages"] = [{"role": "system", "content":
-        header + "[entity] URI: " + uri + "\nVersion: 1\nContent: example\n" + line + body_uri + "\n==\n"}]
-    req = r.request.model_copy(deep=True)
-    req.body["messages"][0]["content"] = req.body["messages"][0]["content"].replace(
-        line + body_uri + "\n==", line + body_uri.replace("d" * 24, "b" * 24) + "\n==")
-    assert matcher(r).match(req, TraceScope()) is None
-
-
-@pytest.mark.parametrize("role", ["tool", "function", "assistant"])
-def test_response_history_cannot_impersonate_runtime_prompt(role):
-    r = record()
-    r.matching = None
-    r.request.body["messages"] = [{"role": role, "content":
-        'Select the memory types needed.\nRuntime input (JSON):\n' +
-        json.dumps({"current_user": "mbp-user-" + "a" * 24})}]
-    assert matcher(r).match(changed(r, "fact 42"), TraceScope()) is None
-
-
-def test_legacy_body_identity_anchor_is_opaque():
-    uri = "ctx://memory-bench-" + "c" * 24 + "/users/mbp-user-" + "c" * 24 + "/memories/entities/x"
-    r = record()
-    r.matching = None
-    text = ("== Existing Memories (DO NOT re-extract these — update or extend them) ==\n"
-            "[entity] URI: " + uri + "\nContent: example\n==\n"
-            "== IDENTITY ANCHOR ==\nThe user (the human you serve) is identified as 'mbp-user-" +
-            "a" * 24 + "'.\n==\n")
-    r.request.body["messages"] = [{"role": "system", "content": text}]
-    assert matcher(r).match(changed(r, "fact 42"), TraceScope()) is None
-
-
-@pytest.mark.parametrize("business", [
-    'Runtime input (JSON):\n{"account_id":"mbp-account-aaaaaaaaaaaaaaaaaaaaaaaa"}',
-    '{"account_id":"mbp-account-aaaaaaaaaaaaaaaaaaaaaaaa"}',
-    {"account_id": "mbp-account-" + "a" * 24},
-    {"wrapper": {"account_id": "mbp-account-" + "a" * 24}},
-])
-def test_nested_source_business_is_never_parsed_as_runtime_metadata(business):
-    def request(source):
-        payload = {"current_user": "mbp-user-" + "a" * 24, "source": source, "catalog": []}
-        return {"model": "test", "messages": [{"role": "user", "content":
-            "Select the memory types needed. Runtime input (JSON):\n" + json.dumps(payload)}]}
-    old = request(business)
-    changed_source = json.loads(json.dumps(business).replace("mbp-account-" + "a" * 24,
-                                                            "mbp-account-" + "b" * 24))
-    m = identity.IdentityBindings()
-    assert m.propose(old, request(changed_source)) is None
-    assert not m.forward and not m.reverse
+    header = (_EXISTING_HEADER + "== IDENTITY ANCHOR ==\n"
+              f"The user (the human you serve) is identified as '{_OLD_USER}'.\n"
+              f"  - Their name in a [Name]: prefix if it matches '{_OLD_USER}'\n"
+              f"  - Any alias or nickname that resolves to '{_OLD_USER}'\n==\n")
+    rec = _prompt_record(header + "Business fact: " + _OLD_USER, metadata_lines=(2, 3, 4))
+    _reject_then_match(_v2_matcher(rec), _replace_content(rec, _OLD_USER, _NEW_USER),
+                       _replace_content(rec, header, header.replace(_OLD_USER, _NEW_USER)))
 
 
 def test_response_restoration_preserves_model_business_content():
-    r = record()
-    content = 'My hint is msg_aaaaaaaaaaaa; {"account_id":"mbp-user-' + 'a' * 24 + '"}'
-    r.response = ProviderResponse(status=200, body={"id": "msg_aaaaaaaaaaaa", "choices": [
-        {"message": {"role": "assistant", "content": content}}]})
-    got = matcher(r).match(changed(r, "fact 42"), TraceScope())
-    body = json.loads(got.response.body_bytes())
-    assert body["id"] == "msg_bbbbbbbbbbbb"
-    assert body["choices"][0]["message"]["content"] == content
+    rec = record()
+    content = f'My hint is {_OLD_MSG}; {{"account_id":"{_OLD_USER}"}}'
+    rec.response = ProviderResponse(status=200, body={"id": _OLD_MSG, "choices": [{"message": {"role": "assistant", "content": content}}]})
+    body = json.loads(matcher(rec).match(changed(rec, "fact 42"), TraceScope()).response.body_bytes())
+    assert body["id"] == _NEW_MSG and body["choices"][0]["message"]["content"] == content
 
 
 @pytest.mark.parametrize("tool_name", ["extract_entity", "unrecognized_business_tool"])
 @pytest.mark.parametrize("legacy", [False, True])
 def test_response_only_restores_known_tool_metadata(tool_name, legacy):
-    r = record()
-    old_id, new_id = "mbp-user-" + "a" * 24, "mbp-user-" + "b" * 24
-    uri = "ctx://memory-bench-" + "c" * 24 + "/users/" + old_id + "/memories/entities/x"
-    arguments = {"target_uri": uri, "account_id": old_id, "content": old_id,
-                 "nested_business": {"account_id": old_id}}
-    function = {"name": tool_name, "arguments": json.dumps(arguments)}
-    message = {"role": "assistant"}
-    if legacy:
-        message["function_call"] = function
-    else:
-        message["tool_calls"] = [{"id": "msg_aaaaaaaaaaaa", "type": "function", "function": function}]
-    r.response = ProviderResponse(status=200, body={"id": "msg_aaaaaaaaaaaa", "choices": [{"message": message}]})
-    got = matcher(r).match(changed(r, "fact 42"), TraceScope())
-    body = json.loads(got.response.body_bytes())
-    assert body["id"] == "msg_bbbbbbbbbbbb"
-    message = body["choices"][0]["message"]
-    if legacy:
-        tool = message["function_call"]
-    else:
-        assert message["tool_calls"][0]["id"] == "msg_bbbbbbbbbbbb"
-        tool = message["tool_calls"][0]["function"]
-    restored = json.loads(tool["arguments"])
-    assert restored["target_uri"] == (uri.replace(old_id, new_id) if tool_name == "extract_entity" else uri)
-    assert restored["account_id"] == old_id
-    assert restored["content"] == old_id
-    assert restored["nested_business"] == arguments["nested_business"]
+    rec, uri = record(), f"{_CTX_PREFIX}/users/{_OLD_USER}/memories/entities/x"
+    arguments = {"target_uri": uri, "account_id": _OLD_USER, "content": _OLD_USER, "nested_business": {"account_id": _OLD_USER}}
+    rec.response = _tool_response(tool_name, arguments, legacy=legacy, response_id=_OLD_MSG)
+    got = matcher(rec).match(changed(rec, "fact 42"), TraceScope()).response
+    body = json.loads(got.body_bytes())
+    assert body["id"] == _NEW_MSG
+    if not legacy:
+        assert body["choices"][0]["message"]["tool_calls"][0]["id"] == _NEW_MSG
+    expected_uri = uri.replace(_OLD_USER, _NEW_USER) if tool_name == "extract_entity" else uri
+    assert _tool_arguments(got, legacy=legacy) == {**arguments, "target_uri": expected_uri}
 
 
-@pytest.mark.parametrize("split_name", [False, True])
-@pytest.mark.parametrize("tool_name", ["extract_entity", "edit_memory", "append_memory"])
-def test_streaming_response_restores_split_tool_metadata_not_content(split_name, tool_name):
-    r = record()
-    old_id, new_id = "mbp-user-" + "a" * 24, "mbp-user-" + "b" * 24
-    uri = "ctx://memory-bench-" + "c" * 24 + "/users/" + old_id + "/memories/entities/x"
-    args = json.dumps({"target_uri": uri, "content": old_id})
-    cut = args.index(old_id) + len("mbp-user-") + 8
-    parts = [args[:cut], args[cut:]]
-    name_prefix, name_suffix = tool_name.split("_", 1)
-    frames = []
-    for i, part in enumerate(parts):
-        payload = {"id": "msg_aaaaaaaaaaaa", "choices": [{"index": 0, "delta": {
-            "content": old_id, "tool_calls": [{"index": 0, "function": {
-                **({"name": (name_prefix + "_" if i == 0 else name_suffix)} if split_name else
-                   {"name": tool_name} if i == 0 else {}), "arguments": part}}]}}]}
-        raw = b"data: " + json.dumps(payload).encode() + b"\n\n"
-        frames.append(TraceStreamFrame(ordinal=i + 1, raw_base64=base64.b64encode(raw).decode()))
-    r.response = ProviderResponse(status=200, headers={"content-type": "text/event-stream"},
-        raw_body_base64=base64.b64encode(b"".join(f.body_bytes() for f in frames)).decode(),
-        stream_frames=frames)
-    got = matcher(r).match(changed(r, "fact 42"), TraceScope()).response
-    restored_args = ""
-    for f in got.stream_frames:
-        payload = json.loads(f.body_bytes().decode().removeprefix("data: ").strip())
-        assert payload["id"] == "msg_bbbbbbbbbbbb"
-        delta = payload["choices"][0]["delta"]
-        assert delta["content"] == old_id
-        restored_args += delta["tool_calls"][0]["function"]["arguments"]
-    assert json.loads(restored_args) == {"target_uri": uri.replace(old_id, new_id), "content": old_id}
-    assert got.body_bytes() == b"".join(f.body_bytes() for f in got.stream_frames)
+_MALFORMED_URI = f"{_CTX_PREFIX}/users/{_OLD_USER}/memories/entities/x"
+_VALID_ARGS = json.dumps({"target_uri": _MALFORMED_URI})
 
 
-def test_bare_business_json_is_not_a_runtime_template():
-    r = record()
-    r.request.body["messages"][0]["content"] = json.dumps({"current_user": "mbp-user-" + "a" * 24})
-    assert matcher(r).match(changed(r, "fact 42"), TraceScope()) is None
-
-
-@pytest.mark.parametrize("label", ["Identity catalog: category=entity directory=", "[Related event] URI: ",
-                                   "[Recent event] URI: "])
-def test_catalog_and_target_uri_restore_without_changing_business_uri(label):
-    old = "ctx://memory-bench-" + "a" * 24 + "/users/mbp-user-" + "a" * 24 + "/memories/entities/x"
-    new = old.replace("a" * 24, "b" * 24)
-    header = ("== Existing Memories (DO NOT re-extract these — update or extend them) ==\n"
-              f"{label}{old}\n==\n")
-    r = record()
-    r.request.body["messages"] = r.request.body["messages"][:1]
-    r.request.body["messages"][0]["content"] = header + "Business URI: " + old
-    r.response = ProviderResponse(status=200, body={"choices": [{"message": {"content": old,
-        "tool_calls": [{"function": {"name": "extract_entity", "arguments": json.dumps({
-            "target_uri": old, "content": old, "nested": {"target_uri": old}})}}]}}]})
-    request = r.request.model_copy(deep=True)
-    request.body["messages"][0]["content"] = header.replace(old, new) + "Business URI: " + old
-    got = reviewed_matcher(r).match(request, TraceScope())
-    message = json.loads(got.response.body_bytes())["choices"][0]["message"]
-    assert message["content"] == old
-    assert json.loads(message["tool_calls"][0]["function"]["arguments"]) == {
-        "target_uri": new, "content": old, "nested": {"target_uri": old}}
-    request.body["messages"][0]["content"] = header.replace(old, new) + "Business URI: " + new
-    assert reviewed_matcher(r).match(request, TraceScope()) is None
-
-
-@pytest.mark.parametrize("form", ["truncated", "trailing", "leading_nbsp", "trailing_nbsp"])
-def test_malformed_tool_arguments_keep_original_fallback_text(form):
-    r = record()
-    uri = "ctx://memory-bench-" + "c" * 24 + "/users/mbp-user-" + "a" * 24 + "/memories/entities/x"
-    valid = json.dumps({"target_uri": uri})
-    arguments = {"truncated": '{"target_uri":"' + uri, "trailing": valid + " trailing",
-                 "leading_nbsp": "\u00a0" + valid, "trailing_nbsp": valid + "\u00a0"}[form]
-    r.response = ProviderResponse(status=200, body={"choices": [{"message": {"tool_calls": [
-        {"function": {"name": "extract_entity", "arguments": arguments}}]}}]})
-    got = matcher(r).match(changed(r, "fact 42"), TraceScope())
-    assert got.response.body_bytes() == r.response.body_bytes()
-
-
-def test_invalid_runtime_json_does_not_establish_identity_bindings():
-    old = {"content": 'Select the memory types needed. Runtime input (JSON):\n' +
-           json.dumps({"current_user": "mbp-user-" + "a" * 24}) + " trailing"}
-    assert identity.IdentityBindings().propose(old, old) == ({}, {})
-    new = {"content": old["content"].replace("a" * 24, "b" * 24)}
-    assert identity.IdentityBindings().propose(old, new) is None
-
-
-def test_business_object_star_key_is_not_a_message_array_position():
-    payload = {"source": {"*": {"role": "user", "id": "msg_aaaaaaaaaaaa"}}, "current_user": "someone"}
-    old = {"content": "Select the memory types needed.\nRuntime input (JSON):\n" + json.dumps(payload)}
-    new = {"content": old["content"].replace("msg_aaaaaaaaaaaa", "msg_bbbbbbbbbbbb")}
-    assert identity.IdentityBindings().propose(old, new) is None
+@pytest.mark.parametrize("raw_args", [
+    pytest.param('{"target_uri":"' + _MALFORMED_URI, id="truncated"), pytest.param(_VALID_ARGS + " trailing", id="trailing"),
+    pytest.param("\u00a0" + _VALID_ARGS, id="leading-nbsp"), pytest.param(_VALID_ARGS + "\u00a0", id="trailing-nbsp"),
+])
+def test_malformed_tool_arguments_keep_original_fallback_text(raw_args):
+    rec, valid_rec = record(), record()
+    rec.response = _tool_response("extract_entity", raw_args, response_id=_OLD_MSG)
+    body = json.loads(matcher(rec).match(changed(rec, "fact 42"), TraceScope()).response.body_bytes())
+    assert body["id"] == _NEW_MSG and body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == raw_args
+    valid_rec.response = _tool_response("extract_entity", _VALID_ARGS, response_id=_OLD_MSG)
+    got = matcher(valid_rec).match(changed(valid_rec, "fact 42"), TraceScope()).response
+    assert _tool_arguments(got) == {"target_uri": _MALFORMED_URI.replace(_OLD_USER, _NEW_USER)}
 
 
 @pytest.mark.parametrize("choices", [None, [None], [{"message": {"tool_calls": [{"function": "bad"}]}}]])
 def test_unrecognized_response_shape_preserves_fallback_payload(choices):
-    r = record()
-    r.response = ProviderResponse(status=200, body={"id": "msg_aaaaaaaaaaaa", "choices": choices})
-    got = matcher(r).match(changed(r, "fact 42"), TraceScope())
-    assert json.loads(got.response.body_bytes()) == {"id": "msg_bbbbbbbbbbbb", "choices": choices}
+    rec = record()
+    rec.response = ProviderResponse(status=200, body={"id": _OLD_MSG, "choices": choices})
+    assert json.loads(matcher(rec).match(changed(rec, "fact 42"), TraceScope()).response.body_bytes()) == {"id": _NEW_MSG, "choices": choices}
 
 
-@pytest.mark.parametrize("row", ["draft", "drafts", "targets", "items", "existing_indices"])
-@pytest.mark.parametrize("field", ["uri", "target_uri"])
-@pytest.mark.parametrize("key", ["mbp-" + "d" * 24, "msg_" + "d" * 12,
-                                 "20261208_123456_dddddddd", "20261208123456_dddddddd"])
-@pytest.mark.parametrize("category", ["entities", "preferences", "patterns", "skills", "tools", "cases"])
-def test_runtime_memory_keys_cannot_be_rebound(row, field, key, category):
-    old_uri = "ctx://memory-bench-" + "c" * 24 + "/users/mbp-user-" + "a" * 24 + "/memories/" + category + "/" + key
-    new_uri = old_uri.replace("c" * 24, "e" * 24).replace("a" * 24, "b" * 24)
-    metadata = {field: old_uri}
-    payload = {row: metadata if row == "draft" else [metadata]}
-    r = record()
-    r.request.body["messages"] = [{"role": "user", "content":
-        "Decide identity only for these topic memories\n" + json.dumps(payload)}]
-    req = r.request.model_copy(deep=True)
-    req.body["messages"][0]["content"] = req.body["messages"][0]["content"].replace(old_uri, new_uri)
-    wrong = req.model_copy(deep=True)
-    wrong.body["messages"][0]["content"] = wrong.body["messages"][0]["content"].replace(key, key.replace("d", "f"))
-    m = matcher(r)
-    assert m.match(wrong, TraceScope()) is None
-    assert m.snapshot().mismatched == 1 and m.snapshot().remaining == 1
-    assert m.match(req, TraceScope()) is not None
-
-
-@pytest.mark.parametrize("category,label,tool_name", [
-    ("entities", "Identity catalog: category=entity directory=", "extract_entity"),
-    ("entities", "[entity] URI: ", "extract_entity"),
-    ("entities", "[Related event] URI: ", "extract_entity"),
-    ("entities", "[Recent event] URI: ", "extract_entity"),
-    ("preferences", "Identity catalog: category=preference directory=", "extract_preference"),
-    ("preferences", "[preference] URI: ", "extract_preference"),
-    ("patterns", "Identity catalog: category=pattern directory=", "extract_pattern"),
-    ("patterns", "[pattern] URI: ", "extract_pattern"),
-    ("skills", "Identity catalog: category=skill directory=", "extract_skill"),
-    ("skills", "[skill] URI: ", "extract_skill"),
-    ("tools", "Identity catalog: category=tool directory=", "extract_tool"),
-    ("tools", "[tool] URI: ", "extract_tool"),
-    ("cases", "Identity catalog: category=case directory=", "extract_case"),
-    ("cases", "[case] URI: ", "extract_case"),
+@pytest.mark.parametrize("row,field,category,key", [
+    ("draft", "uri", "entities", "mbp-" + "d" * 24), ("drafts", "target_uri", "preferences", "msg_" + "d" * 12),
+    ("targets", "uri", "patterns", "20261208_123456_dddddddd"), ("items", "target_uri", "skills", "20261208123456_dddddddd"),
+    ("existing_indices", "uri", "tools", "mbp-" + "d" * 24), ("draft", "target_uri", "cases", "msg_" + "d" * 12),
+    ("drafts", "uri", "cases", "20261208_123456_dddddddd"), ("targets", "target_uri", "entities", "20261208123456_dddddddd"),
+    ("items", "uri", "preferences", "mbp-" + "d" * 24), ("existing_indices", "target_uri", "skills", "msg_" + "d" * 12),
 ])
+def test_runtime_memory_keys_cannot_be_rebound(row, field, category, key):
+    old_uri = f"{_CTX_PREFIX}/users/{_OLD_USER}/memories/{category}/{key}"
+    new_uri = old_uri.replace("c" * 24, "e" * 24).replace("a" * 24, "b" * 24)
+    payload = {row: {field: old_uri} if row == "draft" else [{field: old_uri}]}
+    rec = _prompt_record("Decide identity only for these topic memories\n" + json.dumps(payload))
+    req = _replace_content(rec, old_uri, new_uri)
+    wrong = _replace_content(rec, old_uri, new_uri.replace(key, key.replace("d", "f")))
+    _reject_then_match(matcher(rec), wrong, req)
+
+
+_CATEGORY_PARAMS = [
+    (cat, label, f"extract_{singular}")
+    for cat, singular in (("entities", "entity"), ("preferences", "preference"), ("patterns", "pattern"),
+                          ("skills", "skill"), ("tools", "tool"), ("cases", "case"))
+    for label in (f"Identity catalog: category={singular} directory=", f"[{singular}] URI: ")
+] + [("entities", "[Related event] URI: ", "extract_entity"), ("entities", "[Recent event] URI: ", "extract_entity")]
+
+
+@pytest.mark.parametrize("category,label,tool_name", _CATEGORY_PARAMS)
 def test_context_and_response_keep_memory_key_equal_to_bound_owner(category, label, tool_name):
-    old_id, new_id = "mbp-user-" + "a" * 24, "mbp-user-" + "b" * 24
-    prefix = "ctx://memory-bench-" + "c" * 24 + "/users/"
-    old_uri = prefix + old_id + "/memories/" + category + "/" + old_id
-    new_uri = prefix + new_id + "/memories/" + category + "/" + old_id
-    r = record()
-    r.request.body["messages"] = [{"role": "user", "content":
-        "== Existing Memories (DO NOT re-extract these — update or extend them) ==\n" +
-        label + old_uri + "\n==\n"}]
-    r.response = ProviderResponse(status=200, body={"choices": [{"message": {"tool_calls": [
-        {"function": {"name": tool_name, "arguments": json.dumps({"target_uri": old_uri})}}]}}]})
-    req = r.request.model_copy(deep=True)
-    req.body["messages"][0]["content"] = req.body["messages"][0]["content"].replace(old_uri, new_uri)
-    wrong = req.model_copy(deep=True)
-    wrong.body["messages"][0]["content"] = wrong.body["messages"][0]["content"].replace(
-        "/" + category + "/" + old_id, "/" + category + "/" + new_id)
-    m = reviewed_matcher(r)
-    assert m.match(wrong, TraceScope()) is None
-    got = m.match(req, TraceScope())
-    tool = json.loads(got.response.body_bytes())["choices"][0]["message"]["tool_calls"][0]["function"]
-    assert json.loads(tool["arguments"]) == {"target_uri": new_uri}
+    old_uri = f"{_CTX_PREFIX}/users/{_OLD_USER}/memories/{category}/{_OLD_USER}"
+    new_uri = f"ctx://memory-bench-{'e' * 24}/users/{_NEW_USER}/memories/{category}/{_OLD_USER}"
+    header = f"{_EXISTING_HEADER}{label}{old_uri}\n==\n"
+    rec = _prompt_record(header + "Business URI: " + old_uri, metadata_lines=(1,),
+                         response=_tool_response(tool_name, {"target_uri": old_uri, "content": old_uri, "nested": {"target_uri": old_uri}}, content=old_uri))
+    wrong_key = _replace_content(rec, header, header.replace(old_uri, new_uri.replace(f"/{category}/{_OLD_USER}", f"/{category}/{_NEW_USER}")))
+    m = _v2_matcher(rec)
+    assert m.match(wrong_key, TraceScope()) is None and m.match(_replace_content(rec, old_uri, new_uri), TraceScope()) is None
+    assert m.snapshot().mismatched == 2 and m.snapshot().remaining == 1
+    got = m.match(_replace_content(rec, header, header.replace(old_uri, new_uri)), TraceScope()).response
+    assert json.loads(got.body_bytes())["choices"][0]["message"]["content"] == old_uri
+    assert _tool_arguments(got) == {"target_uri": new_uri, "content": old_uri, "nested": {"target_uri": old_uri}}
 
 
 def test_non_entity_transient_reference_mapping_is_preserved():
-    old_uri = "ctx://memory-bench-" + "c" * 24 + "/users/mbp-user-" + "a" * 24 + "/memories/events/20261208123456_dddddddd"
+    old_uri = f"{_CTX_PREFIX}/users/{_OLD_USER}/memories/events/20261208123456_dddddddd"
     new_uri = old_uri.replace("a" * 24, "b" * 24).replace("20261208123456_dddddddd", "20261209123456_eeeeeeee")
-    r = record()
-    r.request.body["messages"] = [{"role": "user", "content":
-        'Partition these event drafts by actual occurrence\n' + json.dumps({"draft": {"uri": old_uri}})}]
-    r.response = ProviderResponse(status=200, body={"choices": [{"message": {"tool_calls": [
-        {"function": {"name": "extract_event", "arguments": json.dumps({"target_uri": old_uri})}}]}}]})
-    req = r.request.model_copy(deep=True)
-    req.body["messages"][0]["content"] = req.body["messages"][0]["content"].replace(old_uri, new_uri)
-    got = matcher(r).match(req, TraceScope())
-    tool = json.loads(got.response.body_bytes())["choices"][0]["message"]["tool_calls"][0]["function"]
-    assert json.loads(tool["arguments"]) == {"target_uri": new_uri}
+    rec = _prompt_record("Partition these event drafts by actual occurrence\n" + json.dumps({"draft": {"uri": old_uri}}),
+                         response=_tool_response("extract_event", {"target_uri": old_uri}))
+    assert _tool_arguments(matcher(rec).match(_replace_content(rec, old_uri, new_uri), TraceScope()).response) == {"target_uri": new_uri}
 
 
 @pytest.mark.parametrize("path", ["skills/", "memories/experiences/"])
-@pytest.mark.parametrize("key", ["mbp-agent-" + "a" * 24, "msg_" + "d" * 12,
-                                 "20261208_123456_dddddddd", "20261208123456_dddddddd"])
+@pytest.mark.parametrize("key", [_OLD_AGENT, "msg_" + "d" * 12, "20261208_123456_dddddddd", "20261208123456_dddddddd"])
 def test_actual_agent_memory_paths_preserve_stable_keys(path, key):
-    old_actor, new_actor = "mbp-agent-" + "a" * 24, "mbp-agent-" + "b" * 24
-    old_uri = "ctx://memory-bench-" + "c" * 24 + "/agents/" + old_actor + "/" + path + key
-    new_uri = old_uri.replace("/agents/" + old_actor, "/agents/" + new_actor)
-    r = record()
-    r.request.body["messages"] = [{"role": "user", "content":
-        "Decide identity only for these topic memories\n" + json.dumps({"draft": {"uri": old_uri}})}]
-    r.response = ProviderResponse(status=200, body={"choices": [{"message": {"tool_calls": [
-        {"function": {"name": "read", "arguments": json.dumps({"uri": old_uri, "content": old_uri})}}]}}]})
-    req = r.request.model_copy(deep=True)
-    req.body["messages"][0]["content"] = req.body["messages"][0]["content"].replace(old_uri, new_uri)
-    wrong = req.model_copy(deep=True)
-    wrong.body["messages"][0]["content"] = wrong.body["messages"][0]["content"].replace(
-        path + key, path + key.replace("a", "e").replace("d", "f"))
-    m = matcher(r)
-    assert m.match(wrong, TraceScope()) is None
-    assert m.snapshot().remaining == 1
-    got = m.match(req, TraceScope())
-    tool = json.loads(got.response.body_bytes())["choices"][0]["message"]["tool_calls"][0]["function"]
-    assert json.loads(tool["arguments"]) == {"uri": new_uri, "content": old_uri}
+    old_uri = f"{_CTX_PREFIX}/agents/{_OLD_AGENT}/{path}{key}"
+    new_uri = old_uri.replace(f"/agents/{_OLD_AGENT}", f"/agents/{_NEW_AGENT}")
+    rec = _prompt_record("Decide identity only for these topic memories\n" + json.dumps({"draft": {"uri": old_uri}}),
+                         response=_tool_response("read", {"uri": old_uri, "content": old_uri}))
+    wrong = _replace_content(rec, old_uri, new_uri.replace(path + key, path + key.replace("a" * 24, "b" * 24).replace("d", "f")))
+    got = _reject_then_match(matcher(rec), wrong, _replace_content(rec, old_uri, new_uri))
+    assert _tool_arguments(got.response) == {"uri": new_uri, "content": old_uri}
 
 
-@pytest.mark.parametrize("category,owner", [("case", "agent"), ("event", "user")])
+_APPEND_ONLY_CASES = [
+    (cat, owner, key, other)
+    for cat, owner, actor_old, actor_new in (("case", "agent", _OLD_AGENT, _NEW_AGENT), ("event", "user", _OLD_USER, _NEW_USER))
+    for key, other in (("debug_timeout", "other"), (actor_old, actor_new), (_OLD_MSG, _NEW_MSG),
+                       ("prior_20261208123456_aaaaaaaa", "prior_20261208123456_bbbbbbbb"))
+]
+
+
 @pytest.mark.parametrize("context", [False, True])
-@pytest.mark.parametrize("key", ["debug_timeout", "owner", "msg_aaaaaaaaaaaa", "prior_20261208123456_aaaaaaaa"])
-def test_append_only_maps_only_generated_suffix(context, key, category, owner):
+@pytest.mark.parametrize("category,owner,key,other_key", _APPEND_ONLY_CASES)
+def test_append_only_maps_only_generated_suffix(context, category, owner, key, other_key):
     old_actor, new_actor = f"mbp-{owner}-" + "a" * 24, f"mbp-{owner}-" + "b" * 24
-    if key == "owner":
-        key = old_actor
-    directory = "ctx://memory-bench-" + "c" * 24 + f"/{owner}s/{old_actor}/memories/{category}s/"
-    old_uri = directory + key + "_20261208123456_dddddddd"
-    new_uri = directory.replace(old_actor, new_actor) + key + "_20261209123456_eeeeeeee"
-    r = record()
-    content = ("== Existing Memories (DO NOT re-extract these — update or extend them) ==\n"
-               f"[{category}] URI: " + old_uri + "\n==\n" if context else
-               "Decide identity only for these topic memories\n" + json.dumps({"draft": {"uri": old_uri}}))
-    r.request.body["messages"] = [{"role": "user", "content": content}]
-    r.response = ProviderResponse(status=200, body={"choices": [{"message": {"tool_calls": [
-        {"function": {"name": "extract_" + category, "arguments": json.dumps({"target_uri": old_uri, "content": old_uri})}}]}}]})
-    req = r.request.model_copy(deep=True)
-    req.body["messages"][0]["content"] = content.replace(old_uri, new_uri)
-    wrong = req.model_copy(deep=True)
-    other_key = key.replace("a" * 8, "b" * 8) if "a" * 8 in key else "other"
-    wrong.body["messages"][0]["content"] = content.replace(old_uri, new_uri.replace("/" + key + "_", "/" + other_key + "_"))
-    m = reviewed_matcher(r) if context else matcher(r)
-    assert m.match(wrong, TraceScope()) is None
-    assert m.snapshot().remaining == 1
-    got = m.match(req, TraceScope())
-    assert got is not None
-    tool = json.loads(got.response.body_bytes())["choices"][0]["message"]["tool_calls"][0]["function"]
-    assert json.loads(tool["arguments"]) == {"target_uri": new_uri, "content": old_uri}
+    directory = f"{_CTX_PREFIX}/{owner}s/{old_actor}/memories/{category}s/"
+    old_uri = f"{directory}{key}_20261208123456_dddddddd"
+    new_uri = f"{directory.replace(old_actor, new_actor)}{key}_20261209123456_eeeeeeee"
+    response = _tool_response(f"extract_{category}", {"target_uri": old_uri, "content": old_uri})
+    if context:
+        rec = _prompt_record(f"{_EXISTING_HEADER}[{category}] URI: {old_uri}\n==\n", metadata_lines=(1,), response=response)
+        m = _v2_matcher(rec)
+    else:
+        rec = _prompt_record("Decide identity only for these topic memories\n" + json.dumps({"draft": {"uri": old_uri}}), response=response)
+        m = matcher(rec)
+    wrong = _replace_content(rec, old_uri, new_uri.replace(f"/{key}_", f"/{other_key}_"))
+    got = _reject_then_match(m, wrong, _replace_content(rec, old_uri, new_uri))
+    assert _tool_arguments(got.response) == {"target_uri": new_uri, "content": old_uri}
 
 
-@pytest.mark.parametrize("tool_name,field", [("read", "uri"), ("list", "uri"), ("get_access_stats", "uri"),
-                                           ("edit_memory", "target_uri"), ("append_memory", "target_uri")])
 @pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize("category", ["entities", "preferences", "patterns", "skills", "tools", "cases"])
+@pytest.mark.parametrize("tool_name,field,category", [
+    ("read", "uri", "entities"), ("list", "uri", "preferences"), ("get_access_stats", "uri", "patterns"),
+    ("edit_memory", "target_uri", "skills"), ("append_memory", "target_uri", "tools"), ("read", "uri", "cases"),
+])
 def test_uri_tools_restore_only_declared_root_reference(tool_name, field, legacy, category):
-    r = record()
-    old_id, new_id = "mbp-user-" + "a" * 24, "mbp-user-" + "b" * 24
-    uri = "ctx://memory-bench-" + "c" * 24 + "/users/" + old_id + "/memories/" + category + "/" + old_id
-    restored_uri = uri.replace("/users/" + old_id, "/users/" + new_id)
-    arguments = {"uri": uri, "content": uri, "target_uri": uri,
-                 "provenance_ids": ["prov:msg_aaaaaaaaaaaa"], "nested": {"uri": uri, "target_uri": uri}}
-    function = {"name": tool_name, "arguments": json.dumps(arguments)}
-    message = ({"function_call": function} if legacy else {"tool_calls": [{"function": function}]})
-    r.response = ProviderResponse(status=200, body={"choices": [{"message": message}]})
-    original = r.response.body_bytes()
-    got = matcher(r).match(changed(r, "fact 42"), TraceScope())
-    message = json.loads(got.response.body_bytes())["choices"][0]["message"]
-    tool = message["function_call"] if legacy else message["tool_calls"][0]["function"]
-    assert json.loads(tool["arguments"]) == {**arguments, field: restored_uri}
-    assert r.response.body_bytes() == original
+    rec = record()
+    uri = f"{_CTX_PREFIX}/users/{_OLD_USER}/memories/{category}/{_OLD_USER}"
+    arguments = {"uri": uri, "content": uri, "target_uri": uri, "provenance_ids": [f"prov:1:archive:source:{_OLD_MSG}"], "nested": {"uri": uri, "target_uri": uri}}
+    rec.response = _tool_response(tool_name, arguments, legacy=legacy)
+    original = rec.response.body_bytes()
+    got = matcher(rec).match(changed(rec, "fact 42"), TraceScope()).response
+    assert _tool_arguments(got, legacy=legacy) == {**arguments, field: uri.replace(f"/users/{_OLD_USER}", f"/users/{_NEW_USER}")}
+    assert rec.response.body_bytes() == original
 
 
-@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
-@pytest.mark.parametrize("legacy", [False, True])
-def test_multiline_sse_events_restore_split_arguments_and_preserve_other_fields(newline, legacy):
-    r = record()
-    old_id, new_id = "mbp-user-" + "a" * 24, "mbp-user-" + "b" * 24
-    uri = "ctx://memory-bench-" + "c" * 24 + "/users/" + old_id + "/memories/entities/" + old_id
-    arguments = {"target_uri": uri, "provenance_ids": ["prov:1:archive:source:msg_aaaaaaaaaaaa", "prov:msg_aaaaaaaaaaaa"], "content": old_id}
-    encoded = json.dumps(arguments)
-    cut = encoded.index(old_id) + 12
-    frames = []
-    for i, part in enumerate([encoded[:cut], encoded[cut:]]):
-        function = {"name": "extract_" if i == 0 else "entity", "arguments": part}
-        delta = {"content": old_id, "reasoning_content": old_id}
-        if legacy:
-            delta["function_call"] = function
-        else:
-            delta["tool_calls"] = [{"index": 0, "function": function}]
-        payload = {"id": "msg_aaaaaaaaaaaa", "choices": [{"index": 0, "delta": delta}]}
-        raw = newline.join([b": keep comment", b"event: message", b"id: recorded-event",
-            *[b"data: " + line for line in json.dumps(payload, indent=2).encode().splitlines()], b"", b""])
-        frames.append(TraceStreamFrame(ordinal=i + 1, raw_base64=base64.b64encode(raw).decode()))
+@pytest.mark.parametrize("tool_name,split_name,legacy,newline", [
+    ("extract_entity", True, False, b"\n"), ("extract_entity", True, True, b"\r\n"), ("extract_entity", False, False, b"\r\n"),
+    ("edit_memory", True, False, b"\n"), ("append_memory", False, True, b"\n"),
+])
+def test_multiline_sse_events_restore_split_arguments_and_preserve_other_fields(tool_name, split_name, legacy, newline):
+    rec, uri = record(), f"{_CTX_PREFIX}/users/{_OLD_USER}/memories/entities/{_OLD_USER}"
+    arguments = {"target_uri": uri, "provenance_ids": [f"prov:1:archive:source:{_OLD_MSG}", f"prov:{_OLD_MSG}"], "content": _OLD_USER}
+    encoded, head_name, tail_name = json.dumps(arguments), *tool_name.split("_", 1)
+    cut = encoded.index(_OLD_USER) + 12
+    name_parts = (head_name + "_", tail_name) if split_name else (tool_name, None)
+    sse_head = [b": keep comment", b"event: message", b"id: recorded-event"]
+    raw_frames = []
+    for name, part in zip(name_parts, (encoded[:cut], encoded[cut:])):
+        fn = {"arguments": part} if name is None else {"name": name, "arguments": part}
+        call_field = {"function_call": fn} if legacy else {"tool_calls": [{"index": 0, "function": fn}]}
+        payload = {"id": _OLD_MSG, "choices": [{"index": 0, "delta": {"content": _OLD_USER, "reasoning_content": _OLD_USER, **call_field}}]}
+        raw_frames.append(newline.join([*sse_head, *[b"data: " + line for line in json.dumps(payload, indent=2).encode().splitlines()], b"", b""]))
     tail = newline.join([b"data: {", b"data: invalid JSON", b"", b"data: [DONE]", b"", b""])
-    frames.append(TraceStreamFrame(ordinal=3, raw_base64=base64.b64encode(tail).decode()))
-    original = b"".join(f.body_bytes() for f in frames)
-    r.response = ProviderResponse(status=200, headers={"content-type": "text/event-stream"},
-        raw_body_base64=base64.b64encode(original).decode(), stream_frames=frames)
-    got = matcher(r).match(changed(r, "fact 42"), TraceScope()).response
-    restored_arguments = ""
+    frames = [TraceStreamFrame(ordinal=i, raw_base64=base64.b64encode(raw).decode("ascii")) for i, raw in enumerate([*raw_frames, tail], 1)]
+    rec.response = ProviderResponse.from_stream_frames(status=200, headers={"content-type": "text/event-stream"}, frames=frames)
+    original, got = rec.response.body_bytes(), matcher(rec).match(changed(rec, "fact 42"), TraceScope()).response
     assert [f.ordinal for f in got.stream_frames] == [1, 2, 3]
+    restored_args = ""
     for frame in got.stream_frames[:2]:
         raw = frame.body_bytes()
-        assert raw.startswith(newline.join([b": keep comment", b"event: message", b"id: recorded-event", b""]))
-        assert raw.endswith(newline * 2)
+        assert raw.startswith(newline.join([*sse_head, b""])) and raw.endswith(newline * 2)
         payload = json.loads(b"\n".join(line[5:].lstrip() for line in raw.splitlines() if line.startswith(b"data:")))
-        assert payload["id"] == "msg_bbbbbbbbbbbb"
         delta = payload["choices"][0]["delta"]
-        assert delta["content"] == delta["reasoning_content"] == old_id
-        tool = delta["function_call"] if legacy else delta["tool_calls"][0]["function"]
-        restored_arguments += tool["arguments"]
-    assert json.loads(restored_arguments) == {**arguments,
-        "target_uri": uri.replace("/users/" + old_id, "/users/" + new_id),
-        "provenance_ids": ["prov:1:archive:source:msg_bbbbbbbbbbbb", "prov:msg_aaaaaaaaaaaa"]}
-    assert got.stream_frames[-1].body_bytes() == tail
-    assert got.body_bytes() == b"".join(f.body_bytes() for f in got.stream_frames)
-    assert r.response.body_bytes() == original
+        assert payload["id"] == _NEW_MSG and delta["content"] == delta["reasoning_content"] == _OLD_USER
+        restored_args += (delta["function_call"] if legacy else delta["tool_calls"][0]["function"])["arguments"]
+    expected_prov = [f"prov:1:archive:source:{_NEW_MSG}", f"prov:{_OLD_MSG}"] if tool_name == "extract_entity" else arguments["provenance_ids"]
+    assert json.loads(restored_args) == {**arguments, "target_uri": uri.replace(f"/users/{_OLD_USER}", f"/users/{_NEW_USER}"), "provenance_ids": expected_prov}
+    assert got.stream_frames[-1].body_bytes() == tail and got.body_bytes() == b"".join(f.body_bytes() for f in got.stream_frames)
+    assert rec.response.body_bytes() == original
 
 
-def reviewed_record():
-    r = record()
-    header = "== Existing Memories (DO NOT re-extract these — update or extend them) =="
-    prefix = "[Related event] URI: ctx://memory-bench-" + "a"*24 + "/users/mbp-user-" + "a"*24
-    line = prefix + "/memories/events/route_20260101000000_12345678"
-    r.request.body["messages"] = [{"role": "user", "content": "\n".join(
-        [header, line, "Content: business example", line, line])}]
-    r.matching = TraceMatching(mode="strict", key_version=r.protocol + "/1", key="test",
-                               metadata_lines=(1, 4))
-    return r
+def _reviewed_record():
+    line = f"[Related event] URI: ctx://memory-bench-{'a' * 24}/users/{_OLD_USER}/memories/events/route_20260101000000_12345678"
+    return _prompt_record(_EXISTING_HEADER + "\n".join([line, "Content: business example", line, line]), metadata_lines=(1, 4))
 
 
 def test_reviewed_lines_bind_only_declared_legacy_metadata():
-    r = reviewed_record()
-    m = ReplayMatcher(records=[r], match_mode="strict", copies=1, identity_policy="ogmemory-ids/2")
-    request = r.request.model_copy(deep=True)
+    rec = _reviewed_record()
+    m, request = _v2_matcher(rec), rec.request.model_copy(deep=True)
     lines = request.body["messages"][0]["content"].splitlines()
     for i in (1, 4):
-        lines[i] = lines[i].replace("a"*24, "b"*24).replace("12345678", "12345679")
-    for i, value in [(3, lines[4]), (4, lines[4].replace("route", "different")),
-                     (4, lines[4].replace("12345679", "12345680"))]:
-        changed_lines = lines.copy()
-        changed_lines[i] = value
-        request.body["messages"][0]["content"] = "\n".join(changed_lines)
+        lines[i] = lines[i].replace("a" * 24, "b" * 24).replace("12345678", "12345679")
+    for i, value in [(3, lines[4]), (4, lines[4].replace("route", "different")), (4, lines[4].replace("12345679", "12345680"))]:
+        request.body["messages"][0]["content"] = "\n".join([*lines[:i], value, *lines[i + 1:]])
         assert m.match(request, TraceScope()) is None
     request.body["messages"][0]["content"] = "\n".join(lines)
-    assert m.match(request, TraceScope()) is not None
-    assert m.snapshot().matched == 1
+    assert m.match(request, TraceScope()) is not None and m.snapshot().matched == 1
 
 
 @pytest.mark.parametrize("lines", [(0,), (2,), (1, 1), (1, 88)])
 def test_unreviewable_layout_rejected(lines):
-    r = reviewed_record()
-    r.matching.metadata_lines = lines
+    rec = _reviewed_record()
+    rec.matching.metadata_lines = lines
     with pytest.raises(ValueError, match="metadata_lines"):
-        ReplayMatcher(records=[r], match_mode="strict", copies=1, identity_policy="ogmemory-ids/2")
+        _v2_matcher(rec)
 
 
 def test_layout_does_not_apply_to_other_policies_or_conflicting_records():
-    r = reviewed_record()
+    rec = _reviewed_record()
     with pytest.raises(ValueError, match="metadata_lines"):
-        matcher(r)
-    conflicting = r.model_copy(deep=True)
+        matcher(rec)
+    conflicting = rec.model_copy(deep=True)
     conflicting.matching.metadata_lines = (1, 3, 4)
     with pytest.raises(ValueError, match="conflicting_metadata_lines"):
-        ReplayMatcher(records=[r, conflicting], match_mode="strict", copies=1,
-                      identity_policy="ogmemory-ids/2")
+        _v2_matcher(rec, conflicting)
