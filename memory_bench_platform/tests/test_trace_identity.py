@@ -180,6 +180,10 @@ def _prompt_record(content, *, metadata_message=0, metadata_lines=(), response=N
     return rec.model_copy(update={"response": response}) if response is not None else rec
 
 
+def _topic_identity_record(payload, *, response=None):
+    return _prompt_record("Decide identity only for these topic memories\n" + json.dumps(payload), response=response)
+
+
 def _replace_content(rec, old, new):
     req = rec.request.model_copy(deep=True)
     req.body["messages"][0]["content"] = req.body["messages"][0]["content"].replace(old, new)
@@ -380,7 +384,7 @@ def test_runtime_memory_keys_cannot_be_rebound(row, field, category, key):
     old_uri = f"{_CTX_PREFIX}/users/{_OLD_USER}/memories/{category}/{key}"
     new_uri = old_uri.replace("c" * 24, "e" * 24).replace("a" * 24, "b" * 24)
     payload = {row: {field: old_uri} if row == "draft" else [{field: old_uri}]}
-    rec = _prompt_record("Decide identity only for these topic memories\n" + json.dumps(payload))
+    rec = _topic_identity_record(payload)
     req = _replace_content(rec, old_uri, new_uri)
     wrong = _replace_content(rec, old_uri, new_uri.replace(key, key.replace("d", "f")))
     _reject_then_match(matcher(rec), wrong, req)
@@ -423,8 +427,7 @@ def test_non_entity_transient_reference_mapping_is_preserved():
 def test_actual_agent_memory_paths_preserve_stable_keys(path, key):
     old_uri = f"{_CTX_PREFIX}/agents/{_OLD_AGENT}/{path}{key}"
     new_uri = old_uri.replace(f"/agents/{_OLD_AGENT}", f"/agents/{_NEW_AGENT}")
-    rec = _prompt_record("Decide identity only for these topic memories\n" + json.dumps({"draft": {"uri": old_uri}}),
-                         response=_tool_response("read", {"uri": old_uri, "content": old_uri}))
+    rec = _topic_identity_record({"draft": {"uri": old_uri}}, response=_tool_response("read", {"uri": old_uri, "content": old_uri}))
     wrong = _replace_content(rec, old_uri, new_uri.replace(path + key, path + key.replace("a" * 24, "b" * 24).replace("d", "f")))
     got = _reject_then_match(matcher(rec), wrong, _replace_content(rec, old_uri, new_uri))
     assert _tool_arguments(got.response) == {"uri": new_uri, "content": old_uri}
@@ -450,7 +453,7 @@ def test_append_only_maps_only_generated_suffix(context, category, owner, key, o
         rec = _prompt_record(f"{_EXISTING_HEADER}[{category}] URI: {old_uri}\n==\n", metadata_lines=(1,), response=response)
         m = _v2_matcher(rec)
     else:
-        rec = _prompt_record("Decide identity only for these topic memories\n" + json.dumps({"draft": {"uri": old_uri}}), response=response)
+        rec = _topic_identity_record({"draft": {"uri": old_uri}}, response=response)
         m = matcher(rec)
     wrong = _replace_content(rec, old_uri, new_uri.replace(f"/{key}_", f"/{other_key}_"))
     got = _reject_then_match(m, wrong, _replace_content(rec, old_uri, new_uri))
