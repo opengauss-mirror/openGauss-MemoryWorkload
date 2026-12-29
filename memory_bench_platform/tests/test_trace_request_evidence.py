@@ -1,16 +1,23 @@
 import base64
 from decimal import Decimal
 import json
+from http.server import ThreadingHTTPServer
+from threading import Thread
+from urllib.error import HTTPError
 
 import pytest
 
 from memory_bench_platform import cli
+from memory_bench_platform.protocol import TraceChannelConfig, TraceRuntimeConfig
+from memory_bench_platform.trace_runtime import TraceRuntime
+from memory_bench_platform.trace_runtime.redaction import redact_json
 from memory_bench_platform.trace_runtime import protocol as trace_protocol
 from memory_bench_platform.trace_runtime.bundle import BundleWriter
-from memory_bench_platform.trace_runtime.matching import ReplayMatcher
-from memory_bench_platform.trace_runtime.protocol import CURRENT_KEY_VERSION, TraceMatching
-from test_trace_capture_replay import capture_one
+from memory_bench_platform.trace_runtime.matching import ReplayMatcher, identity_key, matching_key
+from memory_bench_platform.trace_runtime.protocol import CURRENT_KEY_VERSION, TraceMatching, TraceScope
+from test_trace_capture_replay import capture_one, _ProviderHandler, _post
 from test_trace_identity import changed, record
+from test_trace_matching import _embedding_record
 
 
 def test_cli_replay_restores_marked_ids(tmp_path):
@@ -102,3 +109,156 @@ def test_ordered_precision_is_scoped_to_legacy_records(legacy_version, monkeypat
     new.request = actual
     with pytest.raises(ValueError, match="ambiguous ordered fingerprints"):
         ReplayMatcher(records=[old, new], match_mode="ordered", copies=1)
+
+
+def test_legacy_lossy_requests_are_not_usable_as_strict_evidence():
+    record = _embedding_record(1)
+    record.request.body["input"] = ["https://example.test/?token=[REDACTED]"]
+    with pytest.raises(ValueError, match="trace_request_evidence_missing"):
+        ReplayMatcher(records=[record], match_mode="strict", copies=1)
+
+
+def message_record():
+    r = record()
+    r.matching = None
+    r.request.body["messages"] = [{"role": "user", "id": "msg_aaaaaaaaaaaa", "content": "fact 42"}]
+    return r
+
+
+def current_proof(source, raw, pointers=(), mode="strict"):
+    return TraceMatching(
+        mode=mode, key="stored", key_version=f"{source.protocol}/{CURRENT_KEY_VERSION}",
+        request_key=matching_key(raw, "strict", source.scope),
+        identity_key=identity_key(raw), redact_json_pointers=pointers,
+        fingerprint_key=matching_key(raw, "fingerprint", source.scope) if mode == "fingerprint" else None,
+    )
+
+
+@pytest.mark.parametrize("pointers", [(), ("/temperature",)])
+def test_exact_evidence_keeps_identity_remapping_and_business_values_separate(pointers):
+    source = message_record()
+    source.request.body["messages"].append({"role": "user", "content": "https://example.test/?token=alpha"})
+    raw = source.request.model_copy(deep=True)
+    source.matching = current_proof(source, raw, pointers)
+    source.request.body = redact_json(raw.body, pointers)
+    matcher = ReplayMatcher(records=[source], match_mode="strict", copies=1, identity_policy="ogmemory-ids/1")
+    current = changed(source.model_copy(update={"request": raw}), "fact 42")
+    wrong = current.model_copy(deep=True)
+    wrong.body["messages"][-1]["content"] = "https://example.test/?token=beta"
+    assert matcher.match(wrong, TraceScope()) is None
+    assert json.loads(matcher.match(current, TraceScope()).response.body_bytes()) == {"id": "msg_" + "b" * 12}
+    assert matcher.snapshot().remaining == 0
+
+
+@pytest.mark.parametrize("protocol,identity", [("openai-embeddings", None), ("openai-chat-completions", "ogmemory-ids/1")])
+def test_raw_request_evidence_distinguishes_unparsed_bodies(protocol, identity):
+    record = _embedding_record(1)
+    record.protocol = protocol
+    original = record.request.model_copy(update={"body": None, "raw_body_base64": "YWxwaGE="})
+    record.request = original.model_copy(update={"raw_body_base64": None})
+    record.matching = current_proof(record, original)
+    matcher = ReplayMatcher(records=[record], match_mode="strict", copies=1, identity_policy=identity)
+    assert matcher.match(original.model_copy(update={"raw_body_base64": "YmV0YQ=="}), TraceScope()) is None
+    assert matcher.match(original.model_copy(update={"raw_body_base64": None}), TraceScope()) is None
+    assert matcher.match(original, TraceScope()) is not None
+
+
+def test_legacy_request_without_body_evidence_is_rejected():
+    record = _embedding_record(1)
+    record.request.body = None
+    with pytest.raises(ValueError, match="trace_request_evidence_missing"):
+        ReplayMatcher(records=[record], match_mode="strict", copies=1)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_mixed_legacy_and_redacted_queue_heads_keep_fifo_and_identity_bindings(reverse):
+    legacy = message_record()
+    raw = legacy.request.model_copy(deep=True)
+    recent = legacy.model_copy(deep=True)
+    recent.trace_id = "recent"
+    recent.request.body = redact_json(raw.body, ("/temperature",))
+    recent.matching = current_proof(recent, raw, ("/temperature",))
+    records = [recent, legacy] if reverse else [legacy, recent]
+    matcher = ReplayMatcher(records=records, match_mode="strict", copies=2, identity_policy="ogmemory-ids/1")
+    for expected in records:
+        for _ in range(2):
+            assert matcher.match(changed(legacy, "fact 42"), TraceScope()).trace_id == expected.trace_id
+    assert matcher.snapshot().matched == 4 and matcher.snapshot().remaining == 0
+    assert matcher.match(changed(legacy, "fact 42"), TraceScope()) is None
+    assert matcher.snapshot().mismatched == 1
+
+
+def test_fingerprint_evidence_keeps_stream_only_relaxation():
+    record = _embedding_record(1)
+    record.request.body["stream"] = False
+    record.matching = current_proof(record, record.request, mode="fingerprint")
+    matcher = ReplayMatcher(records=[record], match_mode="fingerprint", copies=1)
+    current = record.request.model_copy(deep=True)
+    current.body["stream"] = True
+    assert matcher.match(current, TraceScope()) is not None
+
+
+@pytest.mark.parametrize("mode,remap", [("strict", False), ("fingerprint", False), ("strict", True)])
+def test_original_target_is_matched_but_never_archived(tmp_path, mode, remap):
+    source = message_record()
+    path = "/v1/chat/completions" if remap else "/v1/embeddings"
+    payload = source.request.body if remap else {"model": "embed", "input": ["hello"]}
+    payload["metadata"] = {"user_id": "private-metadata"}
+    actual = changed(source, "fact 42").body if remap else payload
+    key = "api_key" if mode == "fingerprint" else "token"
+    target = path + f"?route=2&{key}=alpha"
+
+    class Provider(_ProviderHandler):
+        def do_POST(self):
+            assert self.path == target
+            self.path = path
+            super().do_POST()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        channel = TraceChannelConfig(protocol=source.protocol if remap else "openai-embeddings",
+            match_mode=mode, order_scope="fingerprint", redact_json_pointers=["/metadata/user_id"],
+            upstream_base_url=f"http://127.0.0.1:{server.server_port}")
+        capture = TraceRuntime.prepare(TraceRuntimeConfig(mode="capture", profile_id="test",
+            output_path=str(tmp_path / "bundle"), channels={"model": channel}))
+        try:
+            with capture.activate() as bindings:
+                _post(bindings.endpoints["model"] + target, payload, request_id="source")
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+    assert capture.verify_and_collect().valid
+    replay = TraceRuntime.prepare(TraceRuntimeConfig(mode="replay-zero-delay", profile_id="test",
+        bundle_path=str(tmp_path / "bundle"), channels={"model": channel.model_copy(update={
+            "upstream_base_url": None, "redact_json_pointers": [], "identity_policy": "ogmemory-ids/1" if remap else None})}))
+    with replay.activate() as bindings:
+        url = bindings.endpoints["model"] + target
+        with pytest.raises(HTTPError) as error:
+            _post(url.replace("alpha", "beta"), actual, request_id="different")
+        assert error.value.code == 409
+        assert _post(url, actual, request_id="correct")[0] == 200
+    summary = replay.verify_and_collect()
+    assert not summary.valid and summary.channels["model"].matched == summary.channels["model"].mismatched == 1
+    replay.collect(tmp_path, summary)
+    for file in (tmp_path / "bundle/model/records.jsonl", tmp_path / "artifacts/trace_runtime/mismatch.jsonl"):
+        text = file.read_text()
+        assert "private-metadata" not in text
+        assert "alpha" not in text and "beta" not in text and f"{key}=[REDACTED]" in text
+
+
+@pytest.mark.parametrize("version", [None, "1", CURRENT_KEY_VERSION, "unknown"])
+def test_redacted_target_without_original_evidence_cannot_be_replayed(version):
+    record = _embedding_record(1)
+    record.request.path += "?token=[REDACTED]"
+    if version:
+        record.matching = TraceMatching(mode="strict", key="stored", key_version=f"{record.protocol}/{version}")
+    with pytest.raises(ValueError, match="trace_request_evidence_missing"):
+        ReplayMatcher(records=[record], match_mode="strict", copies=1)
+
+
+def test_ordered_replay_does_not_merge_masked_sessions():
+    record = _embedding_record(1)
+    record.scope.session_id = "[REDACTED]"
+    with pytest.raises(ValueError, match="trace_order_scope_redacted"):
+        ReplayMatcher(records=[record], match_mode="ordered", order_scope="session", copies=1)
