@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +10,13 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+
+if __package__:
+    from . import openclaw_sessions
+else:
+    # Also support direct execution and file-based skill loaders.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import openclaw_sessions
 
 
 def _resolve_openclaw_bin() -> str:
@@ -54,17 +60,7 @@ def build_openclaw_message(request: dict) -> str:
     return rendered or _extract_message(request)
 
 
-def session_id_from_key(session_key: str) -> str:
-    digest = hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:32]
-    return "-".join(
-        [
-            digest[:8],
-            digest[8:12],
-            digest[12:16],
-            digest[16:20],
-            digest[20:32],
-        ]
-    )
+session_id_from_key = openclaw_sessions.session_id_from_key
 
 
 def build_openclaw_command(request: dict) -> list[str]:
@@ -203,7 +199,8 @@ def collect_openclaw_session_artifacts(
         candidates = [Path(str(configured))]
     else:
         state_dir = Path(os.environ.get("OPENCLAW_STATE_DIR") or Path.home() / ".openclaw")
-        candidates = [state_dir / "agents" / agent_id / "sessions" / f"{session_id}.jsonl"]
+        path = openclaw_sessions.transcript(state_dir / "agents" / agent_id / "sessions", session_id)
+        candidates = [path] if path else []
     for candidate in candidates:
         if candidate.is_file():
             return [
@@ -239,6 +236,24 @@ def extract_openclaw_response_text(payload: dict) -> str:
     return ""
 
 
+def _session_evidence(request, *, agent_id, session_id="", gateway_key=""):
+    if os.environ.get("OPENCLAW_STATE_DIR") == "":
+        return session_id, [], ""
+    try:
+        if gateway_key:
+            # HTTP uses a Gateway-assigned UUID. CLI already knows its session ID.
+            state_dir = Path(os.environ.get("OPENCLAW_STATE_DIR") or Path.home() / ".openclaw")
+            folder = state_dir / "agents" / agent_id / "sessions"
+            session_id = openclaw_sessions.lookup(folder, gateway_key) or ""
+        artifacts = collect_openclaw_session_artifacts(
+            request, agent_id=agent_id, session_id=session_id,
+        )
+        return session_id, artifacts, ""
+    except Exception as exc:
+        # Preserve the answer. Plugins still enforce their own required receipts.
+        return session_id, [], f"OpenClaw session evidence unavailable ({type(exc).__name__})"
+
+
 def run_openclaw_http(request: dict) -> dict:
     url, headers, body = build_openclaw_http_request(request)
     timeout_seconds = float(request.get("metadata", {}).get("timeout_seconds") or 600)
@@ -265,16 +280,14 @@ def run_openclaw_http(request: dict) -> dict:
     gateway_key = headers.get("X-OpenClaw-Session-Key", "").lower()
     if gateway_key and not gateway_key.startswith("agent:"):
         gateway_key = f"agent:{agent_id.lower()}:{gateway_key}"
-    # Gateway allocates a UUID; the CLI's deterministic hash is not its session ID.
-    resolved_session_id = ""
-    state_dir = Path(os.environ.get("OPENCLAW_STATE_DIR") or Path.home() / ".openclaw")
-    store = state_dir / "agents" / agent_id / "sessions/sessions.json"
-    if store.is_file() and gateway_key:
-        resolved_session_id = str(json.loads(store.read_text()).get(gateway_key, {}).get("sessionId") or "")
+    resolved_session_id, artifacts, evidence_error = _session_evidence(
+        request, agent_id=str(agent_id), gateway_key=gateway_key,
+    )
     return {
         "status": "ok",
         "agent": "openclaw",
         "transport": "http",
+        **({"stderr": evidence_error} if evidence_error else {}),
         "http_request": {"method": "POST", "url": url},
         "request": request,
         "raw": payload,
@@ -288,11 +301,7 @@ def run_openclaw_http(request: dict) -> dict:
             },
         },
         "turns": [{"text": text}] if text else [],
-        "artifacts": collect_openclaw_session_artifacts(
-            request,
-            agent_id=str(metadata.get("agent_id") or os.environ.get("OPENCLAW_AGENT_ID") or "main"),
-            session_id=resolved_session_id,
-        ),
+        "artifacts": artifacts,
         "metrics": [{"name": "duration_ms", "value": duration_ms}],
     }
 
@@ -333,12 +342,17 @@ def main() -> None:
         else ""
     )
     gateway_session_key = str(prompt_report.get("sessionKey") or "")
+    _, artifacts, evidence_error = _session_evidence(
+        request,
+        agent_id=str(metadata.get("agent_id") or os.environ.get("OPENCLAW_AGENT_ID") or "main"),
+        session_id=resolved_session_id,
+    )
     response = {
         "status": payload.get("status", "ok"),
         "agent": "openclaw",
         "transport": "cli",
         "command": cmd,
-        "stderr": proc.stderr,
+        "stderr": proc.stderr if not evidence_error else f"{proc.stderr}\n{evidence_error}",
         "request": request,
         "raw": payload,
         "output": {
@@ -351,11 +365,7 @@ def main() -> None:
             },
         },
         "turns": result_payload.get("payloads", []),
-        "artifacts": collect_openclaw_session_artifacts(
-            request,
-            agent_id=str(metadata.get("agent_id") or os.environ.get("OPENCLAW_AGENT_ID") or "main"),
-            session_id=resolved_session_id,
-        ),
+        "artifacts": artifacts,
         "metrics": [
             {
                 "name": "duration_ms",

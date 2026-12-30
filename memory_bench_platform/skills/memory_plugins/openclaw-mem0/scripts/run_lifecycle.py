@@ -14,6 +14,9 @@ import sys
 import time
 
 import runpy
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "agents/openclaw/scripts"))
+import openclaw_sessions
+
 validate_gateway_url = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/deployment_openclaw.py"))["validate_gateway_url"]
 
 PLUGIN = "openclaw-mem0"
@@ -333,8 +336,8 @@ def dispatch(request, path, config, version):
             if not key.startswith("agent:main:"):
                 raise ValueError("Session key must belong to main Agent")
             # Fresh OpenClaw sessions prevent previous QA messages influencing this question.
-            store = path.parent / f"state/agents/{agent}/sessions/sessions.json"
-            if store.exists() and key in json.loads(store.read_text()):
+            store = path.parent / f"state/agents/{agent}/sessions"
+            if openclaw_sessions.lookup(store, key) is not None:
                 raise ValueError("OpenClaw session already exists; use a fresh run/session")
             if phase == "ingest":
                 isolate_ingest_window(path, state)

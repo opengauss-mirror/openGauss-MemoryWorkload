@@ -32,7 +32,8 @@ def prepare(spec, context):
     relative_package = upstream.relative_to(package_root)
     package_root = COMMON["owned_package"](package_root, directory.with_name(directory.name + "-official") / "node_modules")
     upstream = package_root / relative_package
-    plugin_path = str(Path("/official") / relative_package)
+    modules_path = "/official/node_modules"
+    plugin_path = str(Path(modules_path) / relative_package)
     options = spec.get("options", {})
     if set(options) - {"top_k", "timeout"}:
         raise ValueError("Mem0 deployment options are top_k and timeout")
@@ -52,7 +53,7 @@ def prepare(spec, context):
     provenance["base_config_sha256"] = adapter["config_digest"](config)
     adapter["save"](provenance_path, provenance)
     service = COMMON["service"](directory)
-    service["volumes"].append({"type": "bind", "source": str(package_root), "target": "/official", "read_only": True})
+    service["volumes"].append({"type": "bind", "source": str(package_root), "target": modules_path, "read_only": True})
     return {"service": service, "metadata": {"fingerprint": digest(directory)}}
 
 

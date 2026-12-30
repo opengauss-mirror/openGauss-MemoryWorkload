@@ -242,6 +242,52 @@ def test_http_failed_payload_is_not_a_successful_answer(monkeypatch):
 import pytest
 
 
+@pytest.mark.parametrize("stage", ["lookup", "transcript"])
+def test_http_keeps_answer_when_session_evidence_fails(monkeypatch, stage):
+    from io import BytesIO
+    from skills.agents.openclaw.scripts import run_task as runner
+
+    def unavailable(*args, **kwargs):
+        raise OSError("private details")
+
+    monkeypatch.setattr(runner.urllib.request, "urlopen", lambda *a, **kw:
+                        BytesIO(b'{"status":"completed","output_text":"ok","usage":{"total_tokens":9}}'))
+    monkeypatch.setattr(runner.openclaw_sessions, "lookup", lambda *a: "actual-id")
+    monkeypatch.setattr(runner.openclaw_sessions, stage, unavailable)
+    result = runner.run_openclaw_http({"metadata": {"agent_id": "main", "session_key": "qa"}, "messages": []})
+    assert result["turns"] == [{"text": "ok"}]
+    assert result["raw"]["usage"]["total_tokens"] == 9
+    assert result["artifacts"] == []
+    assert result["output"]["session_id"] == ("" if stage == "lookup" else "actual-id")
+    diagnostic = result["stderr"]
+    assert "OSError" in diagnostic and "private details" not in diagnostic
+
+
+def test_cli_keeps_answer_and_stderr_when_snapshot_fails(monkeypatch, capsys):
+    import io
+    import json
+    from types import SimpleNamespace
+    from skills.agents.openclaw.scripts import run_task as runner
+
+    def unavailable(*args, **kwargs):
+        raise ValueError("private details")
+
+    request = {"metadata": {"session_id": "test"}, "messages": []}
+    payload = {"result": {"payloads": [{"text": "ok"}], "meta": {"usage": {"totalTokens": 9}}}}
+    proc = SimpleNamespace(stdout=json.dumps(payload), stderr="native receipt")
+    monkeypatch.setenv("OPENCLAW_TRANSPORT", "cli")
+    monkeypatch.setattr(runner.sys, "stdin", io.StringIO(json.dumps(request)))
+    monkeypatch.setattr(runner, "build_openclaw_command", lambda req: ["openclaw"])
+    monkeypatch.setattr(runner.subprocess, "run", lambda *a, **kw: proc)
+    monkeypatch.setattr(runner.openclaw_sessions, "transcript", unavailable)
+    runner.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["raw"] == payload and result["turns"] == [{"text": "ok"}]
+    assert result["artifacts"] == []
+    assert "native receipt" in result["stderr"] and "ValueError" in result["stderr"]
+    assert "private details" not in result["stderr"]
+
+
 @pytest.mark.parametrize("transport", ["cli", "http"])
 @pytest.mark.parametrize("binding", [
     {"memory_integration": "backend_direct", "memory_plugin_id": None},

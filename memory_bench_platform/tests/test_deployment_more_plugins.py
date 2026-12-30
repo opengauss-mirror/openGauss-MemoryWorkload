@@ -58,6 +58,7 @@ def test_real_adapter_prepare_bind_drift_cleanup(tmp_path, provider):
     def invoke(argv,*,env,cwd):
         seen.append(env)
         assert env['OPENCLAW_GATEWAY_URL']=='http://127.0.0.1:28080'
+        assert env['OPENCLAW_STATE_DIR'] == str(Path(binding['directory']) / 'state')
         return _successful_native(argv, env=env, cwd=cwd)
     assert run_deployment('suite',tmp_path,None,docker,invoke)==0
     if provider=='memos':

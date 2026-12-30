@@ -42,14 +42,23 @@ def test_probe_accepts_matching_initialize_without_waiting_for_sse_eof(stream, v
     root = Path(__file__).resolve().parents[2]
     cfg = yaml.safe_load((root/"examples/jiuwenmemory-openclaw/deployment.yaml").read_text())
     script = cfg["agents"]["claw"]["verify"]["command"][-1]
-    script = script.replace("require('/app/package.json').version", "'test-runtime'")
+    # Exercise the shipped probe without requiring a local OpenClaw installation.
+    script = """
+        require('node:child_process').execFileSync = (file, args) => {
+            if (file !== 'openclaw' || JSON.stringify(args) !== '["--version"]')
+                throw Error('unexpected command');
+            return 'OpenClaw 2026.6.9';
+        };
+    """ + script
     try:
         env = {**os.environ, "MEMORY_URL": f"http://127.0.0.1:{server.server_port}"}
         result = subprocess.run([NODE, "-e", script], env=env, text=True,
                                 capture_output=True, timeout=8)
         assert (result.returncode == 0) is valid, result.stderr
         if valid:
-            assert json.loads(result.stdout)["reachable"]["memory"] is True
+            report = json.loads(result.stdout)
+            assert report["reachable"]["memory"] is True
+            assert report["version"] == "OpenClaw 2026.6.9"
         assert not release.is_set()
     finally:
         release.set()

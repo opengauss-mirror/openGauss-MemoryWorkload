@@ -141,15 +141,19 @@ def test_plugin_shared_environment_rejected_before_writing(tmp_path, monkeypatch
             execution_spec=ExecutionSpec(sample_concurrency=2, qa_concurrency=2))
 
 
-def test_token_session_lookup_uses_bound_environment(tmp_path, monkeypatch):
+@pytest.mark.parametrize("transport", ["http", "cli"])
+def test_token_session_lookup_uses_bound_environment(tmp_path, monkeypatch, transport):
+    from skills.agents.openclaw.scripts.run_task import session_id_from_key
+
     monkeypatch.setenv("OPENCLAW_STATE_DIR", str(tmp_path / "wrong"))
     folder = tmp_path / "right" / "agents/main/sessions"
     folder.mkdir(parents=True)
     (folder / "sessions.json").write_text(json.dumps({"agent:main:test": {"sessionId": "uuid"}}))
     request = RenderedTaskInput(task_id="t", metadata={"session_key": "agent:main:test"})
-    with adapter_environment({"OPENCLAW_STATE_DIR": str(tmp_path / "right")}):
+    with adapter_environment({"OPENCLAW_STATE_DIR": str(tmp_path / "right"), "OPENCLAW_TRANSPORT": transport}):
         _, candidates = token_usage._session_candidates(request, {})
-        assert folder / "uuid.jsonl" in candidates
+        expected = "uuid" if transport == "http" else session_id_from_key("agent:main:test")
+        assert candidates == [folder / f"{expected}.jsonl"]
 
 
 def test_parallel_bound_transcripts_count_once(tmp_path):

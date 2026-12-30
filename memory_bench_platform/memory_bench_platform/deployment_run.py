@@ -250,6 +250,10 @@ def run_deployment(name: str, cwd: Path, combination_id: str | None, docker: Doc
                     elif agent.client:
                         env[agent.client.endpoint_env] = _child_url(group_ports, "agent_" + combo.id.replace("-", "_"), agent)
                     env.pop("MEMORY_BENCH_DEPLOYED_SAMPLE_GATEWAYS", None)
+                    if agent.skill == "openclaw":
+                        # Only a bound plugin Gateway can supply a local session directory.
+                        env["OPENCLAW_STATE_DIR"] = ""
+                        env.pop("OPENCLAW_SESSION_JSONL", None)
                     binding = state.plugin_runtimes.get(combo.id)
                     bindings = [binding] if binding else []
                     for service_name in combo.agent_services()[1:] if binding else ():

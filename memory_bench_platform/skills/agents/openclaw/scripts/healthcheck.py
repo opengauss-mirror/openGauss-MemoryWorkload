@@ -2,23 +2,28 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 
 MIN_PLUGIN_VERSION = (2026, 4, 8)
 
 
+def parse_version(version_text: str) -> str | None:
+    # The CLI may decorate a package version with a name and build hash.
+    match = re.fullmatch(
+        r"(?:OpenClaw\s+)?v?(\d+\.\d+\.\d+(?:[-+.][\w.-]+)*)(?:\s+\([^)]+\))?",
+        version_text.strip(), re.IGNORECASE,
+    )
+    return match[1] if match else None
+
+
 def parse_version_tuple(version_text: str) -> tuple[int, int, int] | None:
-    parts = version_text.strip().split()
-    if len(parts) < 2:
+    version = parse_version(version_text)
+    if not version:
         return None
-    nums = parts[1].split(".")
-    if len(nums) < 3:
-        return None
-    try:
-        return tuple(int(x) for x in nums[:3])
-    except ValueError:
-        return None
+    major, minor, patch = re.split(r"[-+.]", version)[:3]
+    return int(major), int(minor), int(patch)
 
 
 def version_gte(left: tuple[int, int, int] | None, right: tuple[int, int, int]) -> bool:

@@ -5,6 +5,7 @@ name: jiuwenmemory-openclaw-locomo
 agents:
   claw:
     skill: openclaw
+    isolate_gateway_config: true
     image:
       name: ${OPENCLAW_IMAGE}
     command:
@@ -39,10 +40,10 @@ agents:
         \ Error('MCP initialize rejected');initialized=valid(message);if(initialized)break;}\n\
         \   }\n  }\n }finally{await reader.cancel().catch(()=>{});}\n}else{initialized=valid(await\
         \ res.json());}\nif(!initialized)throw Error('MCP initialize did not return\
-        \ matching result');\nconsole.log(JSON.stringify({version:require('/app/package.json').version,\n\
+        \ matching result');\nconsole.log(JSON.stringify({version:require('node:child_process').execFileSync('openclaw',['--version'],{encoding:'utf8'}).trim(),\n\
         endpoints:{MEMORY_URL:process.env.MEMORY_URL},reachable:{memory:true},effective_parameters:{}}))\n\
         })().catch(e=>{console.error(e.message);process.exit(1)})"
-      expected_version: 2026.6.9
+      expected_version: ${OPENCLAW_EXPECTED_VERSION:-auto}
     client:
       endpoint_env: OPENCLAW_GATEWAY_URL
     service_endpoints:

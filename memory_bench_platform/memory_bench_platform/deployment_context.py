@@ -374,7 +374,7 @@ def build_deployment_context(
                     cid = state.containers[group.project_key][name]
                     check = services[name].verify
                     result = docker.exec_json(cid, check.command)
-                    if result.get("version") != check.expected_version:
+                    if not check.accepts_version(result.get("version"), skill=services[name].skill):
                         raise ValueError("verify_version_changed")
                     observed[name] = result.get("effective_parameters", {})
                 if role == "memory_embedding" and "BENCH_TEI_CONTAINER" in services[name].environment:

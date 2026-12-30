@@ -4,6 +4,10 @@ Workload 使用 Docker Compose v2 创建测试容器，完成历史写入、QA �
 
 先在 Linux 上完成一次平台安装和数据准备，再选择 [DeepSeek Harness](#deepseek-harness) 或 OpenClaw 的部署示例。命令均从仓库根目录运行。
 
+示例默认使用 OpenClaw 2026.6.9。换镜像时，先在当前终端设置 `export OPENCLAW_IMAGE=你的镜像名:标签`，并确保镜像包含 `openclaw`、Node.js、`sh`、`mktemp` 和 `cp`。默认通过 `openclaw --version` 识别版本，仍会检查 Gateway 就绪状态和服务连通性。要严格复现实验，可同时设置 `export OPENCLAW_EXPECTED_VERSION=2026.6.9`，版本不符会停止部署。使用第三方插件时还需确认插件支持所选镜像。
+
+标准 Gateway 每次启动都会把 Workload 生成的配置复制到容器内的临时目录。OpenClaw 可自行迁移副本，重启后会重新读取当前阶段的配置。已有部署需先清理再重新部署才能使用这个启动方式。
+
 安装平台并准备数据。已有 LoCoMo 格式数据时可跳过下载，在 .env 中把 DATA_PATH 指向该文件。安装后按下表选择数据。
 
 ```bash
@@ -173,7 +177,7 @@ Workload 负责写入与检索，OpenClaw 负责回答。各示例的 `DIRECT_GA
 dir=examples/ogmemory-openclaw
 test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
 docker compose version
-export OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.6.9
+export OPENCLAW_IMAGE="${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.6.9}"
 docker pull "$OPENCLAW_IMAGE"
 ```
 
@@ -201,10 +205,10 @@ PYTHON
 (
   set -eu
   mkdir -p vendor
-  src=$(mktemp -d "$PWD/vendor/ogmemory-dev-XXXXXXXX")
-  git clone --depth 1 --single-branch --branch dev https://gitcode.com/opengauss/oGMemory.git "$src"
+  src=$(mktemp -d "$PWD/vendor/ogmemory-master-XXXXXXXX")
+  git clone --depth 1 --single-branch --branch master https://gitcode.com/opengauss/oGMemory.git "$src"
   revision=$(git -C "$src" rev-parse HEAD)
-  image="workload-ogmemory:dev-$revision"
+  image="workload-ogmemory:master-$revision"
   docker build --label "org.opencontainers.image.revision=$revision" \
     -t "$image" -f "$src/docker/Dockerfile.compose" "$src"
   python - "$dir/.env" "$image" <<'PYTHON'
@@ -214,7 +218,7 @@ from dotenv import set_key
 env_file, image = sys.argv[1:]
 set_key(env_file, "MEMORY_IMAGE", image)
 PYTHON
-  printf 'oGMemory dev commit %s\n' "$revision"
+  printf 'oGMemory master commit %s\n' "$revision"
 )
 ```
 
@@ -236,7 +240,7 @@ set -eu
 dir=examples/openviking-openclaw
 test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
 docker compose version
-export OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.6.9
+export OPENCLAW_IMAGE="${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.6.9}"
 docker pull "$OPENCLAW_IMAGE"
 export MEMORY_IMAGE=openviking-cn-beijing.cr.volces.com/volcengine/openviking:v0.5.4
 docker pull "$MEMORY_IMAGE"
@@ -290,7 +294,7 @@ set -eu
 dir=examples/mem0-openclaw
 test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
 docker compose version
-export OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.6.9
+export OPENCLAW_IMAGE="${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.6.9}"
 docker pull "$OPENCLAW_IMAGE"
 vi "$dir/.env"
 memory-bench experiment --config "$dir/experiment-direct.yaml"
@@ -314,7 +318,7 @@ set -eu
 dir=examples/memos-openclaw
 test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
 docker compose version
-export OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.6.9
+export OPENCLAW_IMAGE="${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.6.9}"
 docker pull "$OPENCLAW_IMAGE"
 docker pull python:3.11-slim-bookworm
 mkdir -p vendor
@@ -381,7 +385,7 @@ set -eu
 dir=examples/jiuwenmemory-openclaw
 test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
 docker compose version
-export OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.6.9
+export OPENCLAW_IMAGE="${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.6.9}"
 docker pull "$OPENCLAW_IMAGE"
 test -d agent-memory/.git || git clone --quiet --depth 1 --branch v0.2.1 https://github.com/openJiuwen-ai/agent-memory.git
 test "$(git -C agent-memory rev-parse HEAD)" = "$(git -C agent-memory rev-parse v0.2.1^{commit})"
@@ -411,7 +415,7 @@ set -eu
 dir=examples/hindsight-openclaw
 test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
 docker compose version
-export OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.6.9
+export OPENCLAW_IMAGE="${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.6.9}"
 docker pull "$OPENCLAW_IMAGE"
 docker pull ghcr.io/vectorize-io/hindsight:1.2.1
 docker pull python:3.11-slim-bookworm
@@ -436,7 +440,7 @@ memory-bench experiment --config "$dir/experiment-direct.yaml"
 dir=examples/ogmemory-openclaw
 test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
 docker compose version
-export OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.6.9
+export OPENCLAW_IMAGE="${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.6.9}"
 docker pull "$OPENCLAW_IMAGE"
 ```
 
@@ -466,12 +470,12 @@ PYTHON
 (
   set -eu
   mkdir -p vendor
-  src=$(mktemp -d "$PWD/vendor/ogmemory-dev-XXXXXXXX")
-  git clone --depth 1 --single-branch --branch dev https://gitcode.com/opengauss/oGMemory.git "$src"
+  src=$(mktemp -d "$PWD/vendor/ogmemory-master-XXXXXXXX")
+  git clone --depth 1 --single-branch --branch master https://gitcode.com/opengauss/oGMemory.git "$src"
   revision=$(git -C "$src" rev-parse HEAD)
   plugin="$src/plugins/openclaw"
   test -f "$plugin/openclaw.plugin.json"
-  image="workload-ogmemory:dev-$revision"
+  image="workload-ogmemory:master-$revision"
   docker build --label "org.opencontainers.image.revision=$revision" \
     -t "$image" -f "$src/docker/Dockerfile.compose" "$src"
   python - "$dir/.env" "$image" "$plugin" <<'PYTHON'
@@ -482,16 +486,40 @@ env_file, image, plugin = sys.argv[1:]
 set_key(env_file, "MEMORY_IMAGE", image)
 set_key(env_file, "PLUGIN_PATH", plugin)
 PYTHON
-  printf 'oGMemory dev commit %s\n' "$revision"
+  printf 'oGMemory master commit %s\n' "$revision"
 )
 ```
 
-**运行评测**
+**选择运行方式**
+
+准备好镜像和插件后，填写 `.env`，再从下面两种启动方式中选一种。
 
 ```bash
 unset MEMORY_IMAGE PLUGIN_PATH
 vi "$dir/.env"
+```
+
+**方法一：一键部署并评测**。结束后自动清理本次创建的容器，不能继续复用该 Gateway。
+
+```bash
 memory-bench experiment --config "$dir/experiment.yaml"
+```
+
+#### 单独部署并复用 oGMemory Gateway
+
+使用方法二或三且没有现成 Gateway 时，先完成上方 oGMemory 插件的镜像和 `.env` 配置准备，跳过 `experiment`。在仓库根目录执行以下命令。若修改过 `deployment.yaml` 顶层的 `name`，查询和清理时请用实际名称替换 `ogmemory-openclaw-locomo`。
+
+```bash
+memory-bench deploy --config examples/ogmemory-openclaw/deployment.yaml
+memory-bench deploy status --deployment ogmemory-openclaw-locomo
+```
+
+确认 `ready` 为 `true` 后，按[方法二的已有服务指南](existing-services.md#复用专用-gateway)查找容器、端口和运行目录，填写 `examples/existing-services/.env.plugin`。之后可使用该指南的 YAML 命令或[方法三的 Python 命令](README.md#方法三用-python-命令行参数运行评测)。每次评测都会重启 Gateway，请勿同时运行多个评测。
+
+全部评测结束后，在部署时的仓库根目录执行以下命令。它会删除本次部署的容器和数据卷，保留 `runs/` 中的报告。
+
+```bash
+memory-bench undeploy --deployment ogmemory-openclaw-locomo
 ```
 
 ### OpenViking · agent_plugin
@@ -504,7 +532,7 @@ set -eu
 dir=examples/openviking-openclaw
 test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
 docker compose version
-export OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.6.9
+export OPENCLAW_IMAGE="${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.6.9}"
 docker pull "$OPENCLAW_IMAGE"
 export MEMORY_IMAGE=openviking-cn-beijing.cr.volces.com/volcengine/openviking:v0.5.4
 docker pull "$MEMORY_IMAGE"
@@ -527,7 +555,7 @@ set -eu
 dir=examples/mem0-openclaw
 test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
 docker compose version
-export OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.6.9
+export OPENCLAW_IMAGE="${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.6.9}"
 docker pull "$OPENCLAW_IMAGE"
 docker pull python:3.11-slim-bookworm
 docker pull pgvector/pgvector:pg16
@@ -556,7 +584,7 @@ set -eu
 dir=examples/memos-openclaw
 test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
 docker compose version
-export OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.6.9
+export OPENCLAW_IMAGE="${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.6.9}"
 docker pull "$OPENCLAW_IMAGE"
 docker pull python:3.11-slim-bookworm
 mkdir -p vendor/memos-local
@@ -588,7 +616,7 @@ set -eu
 dir=examples/jiuwenmemory-openclaw
 test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
 docker compose version
-export OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.6.9
+export OPENCLAW_IMAGE="${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.6.9}"
 docker pull "$OPENCLAW_IMAGE"
 test -d agent-memory/.git || git clone --quiet --depth 1 --branch v0.2.1 https://github.com/openJiuwen-ai/agent-memory.git
 test "$(git -C agent-memory rev-parse HEAD)" = "$(git -C agent-memory rev-parse v0.2.1^{commit})"
@@ -618,7 +646,7 @@ set -eu
 dir=examples/hindsight-openclaw
 test -f "$dir/.env" || install -m 600 "$dir/.env.example" "$dir/.env"
 docker compose version
-export OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.6.9
+export OPENCLAW_IMAGE="${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.6.9}"
 docker pull "$OPENCLAW_IMAGE"
 docker pull ghcr.io/vectorize-io/hindsight:1.2.1
 docker pull python:3.11-slim-bookworm
@@ -648,7 +676,7 @@ read -rp "本次部署名称: " deployment
 memory-bench undeploy --deployment "$deployment"
 ```
 
-运行完成后，在终端输出的运行目录中打开 `reports/run_report.html`。也可以查看 `reports/summary.json` 中的准确率、评分覆盖率和运行有效性。
+运行完成后，先[检查评测有效性](README.md#检查评测有效性)，再打开 `reports/run_report.html`。即使命令退出码为 0，也可能有历史写入或压缩失败。
 
 ```bash
 find runs -path '*/reports/summary.json'

@@ -50,7 +50,7 @@ PYTHON
 
 自备文件也可使用绝对路径。LoCoMo 使用 conversation 和 QA 格式。LongMemEval 每条记录包含一个问题、参考答案和带日期的 haystack sessions。更换同格式的样本集只改 DATA_PATH。评测结果比较时请记录实际使用的文件。[LongMemEval 数据文件](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/tree/main)
 
-已有 oGMemory 服务使用实例当前运行的版本。需要用官方 `dev` 建立同版本的测试服务和插件时，按[部署并测试](deploy-and-test.md)的 oGMemory 步骤准备。
+已有 oGMemory 服务使用实例当前运行的版本。需要为 OpenClaw 从官方 `master` 准备同版本的测试服务和插件时，按[部署并测试](deploy-and-test.md)的 oGMemory 源码构建步骤操作。
 
 完成上述准备后，在仓库根目录选择下面一个模式和一个记忆系统。每个例子通过 `MEMORY_BACKEND` 指定本次后端。模板中的示例地址、密钥和路径须换为当前服务的值；已在 Shell 导出的其他同名变量优先于配置文件。
 
@@ -124,6 +124,10 @@ Harness 用户可直接[查看结果与保留的数据](#查看结果与保留�
 准备已配置回答模型并启用 `/v1/responses` 的 Gateway。`/readyz` 只能确认 Gateway 就绪，按下方所选模式检查实际请求。
 
 ### backend_direct：连接已有记忆 API
+
+在 `.env` 中将 `OPENCLAW_STATE_DIR` 设为当前 Gateway 状态目录在宿主机上的绝对路径。未设置时默认读取 `~/.openclaw`。若远程 Gateway 的状态目录不可访问，请显式填写 `OPENCLAW_STATE_DIR=`，避免误读本机会话。此时 Agent 的 Token 统计依赖响应中的 `usage`，可能缺少中间调用的用量。
+
+Workload 自动识别旧版 `sessions.json` / JSONL 和新版 OpenClaw SQLite 会话库。使用 SQLite 时需能读取数据库及 WAL，并能在对应 Agent 目录创建 `.memory-bench-transcripts` 用于保存 JSONL 快照。原库只读，快照含对话内容，请按评测数据保管。升级后重新执行上面的安装命令以安装 `zstandard`。
 
 下面每个例子都使用 `.env`。选择已关闭记忆插件自动写入与召回的回答 Gateway，填写从 Workload 主机可达的 `OPENCLAW_GATEWAY_URL` 和访问令牌 `OPENCLAW_GATEWAY_TOKEN`。填写所选数据集的 `DATA_PATH`、`BENCHMARK_ID` 和评分模型三项配置（见上表），再按下方说明启用对应服务的变量，删除变量前的 `#` 并填写真实值。
 
@@ -250,7 +254,11 @@ MEMORY_BACKEND=hindsight memory-bench run --config "$dir/experiment.yaml"
 
 ### agent_plugin：连接已有插件 Gateway
 
-在专用 Gateway 的 Docker 主机上执行。Workload 会切换写入与只读 QA 配置并重启该容器，请独占使用。先查询自己的容器、宿主端口和运行目录；若还没有兼容的专用 Gateway，请按[部署并测试](deploy-and-test.md)准备。
+#### 复用专用 Gateway
+
+在专用 Gateway 的 Docker 主机上执行。Workload 会切换写入与只读 QA 配置并重启该容器，请独占使用。若尚未部署 oGMemory，请先按[单独部署并复用 Gateway](deploy-and-test.md#单独部署并复用-ogmemory-gateway)准备服务。
+
+查询自己的容器、宿主端口和运行目录。配置 `OPENCLAW_GATEWAY_URL` 时使用 `http://127.0.0.1:宿主映射端口`。
 
 ```bash
 docker ps --filter label=memory-bench.runtime --format 'table {{.Names}}	{{.Ports}}'
@@ -382,7 +390,7 @@ MEMORY_BACKEND=hindsight memory-bench run --config "$dir/experiment-plugin.yaml"
 
 已有的记忆服务及 OpenClaw Gateway 会保留。测试写入的记忆可能留在后端；如需从空数据开始，请使用专用测试实例或该后端支持的独立数据空间。报告和日志保存在本次运行目录。
 
-在命令输出的本次运行目录查看 `reports/summary.json`。先核对 `run_validity.valid` 和 `evaluation_coverage`，再看 `benchmark_score`。逐题结果在 `reports/case_results.json`。使用 JiuwenMemory 插件时，还要检查 `artifacts/memory_plugin/openclaw-jiuwenmemory/` 的回执。写入看 `ingest_verified`，问答看 `recall_verified`；仅有搜索调用次数不足以确认召回成功。
+即使命令退出码为 0，也请先[检查评测有效性](README.md#检查评测有效性)，再看 `benchmark_score`。逐题结果在 `reports/case_results.json`。使用 JiuwenMemory 插件时，还要检查 `artifacts/memory_plugin/openclaw-jiuwenmemory/` 的回执。写入看 `ingest_verified`，问答看 `recall_verified`；仅有搜索调用次数不足以确认召回成功。
 
 BEAM 的 `benchmark_score` 是按类别计算的宏平均分。需要分类明细时，将下方路径设为本次运行目录。
 

@@ -37,10 +37,8 @@ auth:
   root_api_key: $${OG_ROOT_API_KEY}
 memory:
   after_turn_threshold: 1000000
-  mode: eager
-  dual_pass_enabled: false
-extraction:
-  mode: eager
-  dual_pass_enabled: false
+  extraction:
+    mode: fast
+    dual_pass_enabled: false
 agent_memory:
   enabled: false

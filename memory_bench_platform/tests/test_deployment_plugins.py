@@ -44,7 +44,8 @@ def configured(tmp_path, provider):
 
 
 @pytest.mark.parametrize('provider', ['ogmemory', 'mem0'])
-def test_deploy_bind_repeat_and_cleanup(tmp_path, provider):
+def test_deploy_bind_repeat_and_cleanup(tmp_path, provider, monkeypatch):
+    monkeypatch.setenv("OPENCLAW_SESSION_JSONL", "/standalone/session.jsonl")
     path, raw = configured(tmp_path, provider)
     original = Path(raw['combinations'][0]['plugin_runtime']['source_config']).read_bytes()
     docker = RecordingDocker()
@@ -56,9 +57,14 @@ def test_deploy_bind_repeat_and_cleanup(tmp_path, provider):
     assert directory.is_relative_to(tmp_path / '.memory-bench')
     assert directory.joinpath('openclaw.json').stat().st_mode & 0o777 == 0o600
     assert not runtime_issues(binding)
+    config = json.loads(directory.joinpath('openclaw.json').read_text())
     if provider == 'ogmemory':
-        config = json.loads(directory.joinpath('openclaw.json').read_text())
         assert config['plugins']['entries']['og-memory-context-engine']['hooks']['allowConversationAccess'] is True
+    elif provider == 'mem0':
+        mount = next(v for v in docker.specs[cid]['volumes'] if v['target'] == '/official/node_modules')
+        assert Path(mount['source']) == tmp_path / 'node_modules'
+        assert mount['read_only']
+        assert config['plugins']['load']['paths'] == ['/official/node_modules/@mem0/openclaw-mem0']
     seen = []
     def invoke(argv, *, env, cwd):
         seen.append(env)
@@ -66,6 +72,8 @@ def test_deploy_bind_repeat_and_cleanup(tmp_path, provider):
         assert env['OPENCLAW_STATE_DIR'] == str(directory / 'state')
         assert env['OGMEM_API_URL' if provider == 'ogmemory' else 'MEM0_GATEWAY_CONTAINER']
         cid = state.containers[binding['group']][binding['service']]
+        assert 'OPENCLAW_SESSION_JSONL' not in env
+        assert env['OGMEM_GATEWAY_CONTAINER' if provider == 'ogmemory' else 'MEM0_GATEWAY_CONTAINER'] == cid
         docker.containers[cid]['State']['StartedAt'] = 'after native phase restart'
         return _successful_native(argv, env=env, cwd=cwd)
     for _ in range(2):
