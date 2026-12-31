@@ -15,6 +15,9 @@ import urllib.request
 import urllib.error
 from urllib.parse import urlsplit
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "agents/openclaw/scripts"))
+import openclaw_sessions
+
 PLUGIN = 'hindsight-openclaw'
 VERSION = '1.2.0'
 
@@ -309,8 +312,8 @@ def run(request):
                 if not key:raise ValueError('Explicit session key required')
                 if not key.startswith('agent:'):key='agent:main:'+key
                 if not key.startswith('agent:main:'):raise ValueError('Only main agent supported')
-                store=path.parent/'state/agents/main/sessions/sessions.json'
-                if store.exists() and key in json.loads(store.read_text()):raise ValueError('Session already exists')
+                store=path.parent/'state/agents/main/sessions'
+                if openclaw_sessions.lookup(store, key) is not None:raise ValueError('Session already exists')
                 rows=operations(config,state['bank_id'],missing=True)
                 if not completed(rows):raise ValueError('Bank still processing')
                 if phase == 'ingest':

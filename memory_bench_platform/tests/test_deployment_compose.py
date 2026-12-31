@@ -105,3 +105,30 @@ def test_pool_renders_isolated_replicas_and_explicit_upstreams(tmp_path):
     assert all("ports" not in services[name] for name in names)
     assert pool["ports"][0]["host_ip"] == "127.0.0.1"
     assert required_resources((group,)).memory_mb == 896
+
+
+def test_gateway_copies_managed_config_at_startup_only(tmp_path):
+    path, raw = fixture_config(tmp_path)
+    command = ["openclaw", "gateway", "run", "--verbose"]
+    raw["agents"]["claw"]["isolate_gateway_config"] = True
+    raw["agents"]["claw"].update(command=command, environment={"OPENCLAW_CONFIG_PATH": "/runtime/agent.json"})
+    raw["agents"]["worker"]["command"] = command
+    path.write_text(yaml.safe_dump(raw))
+    group = resolve_groups(load_deployment(path))[0]
+    mounts = prepare_instance_configs(group, tmp_path / "generated")
+    services = render_project(group, "suite", mounts)["services"]
+    gateway = services["agent_claw_common"]
+    script = next(m for m in gateway["volumes"] if m["target"].endswith("/start_gateway.sh"))
+    assert script["read_only"] and os.path.isfile(script["source"])
+    assert gateway["command"] == ["sh", script["target"], *command]
+    assert gateway["tmpfs"][0].startswith("/run/mbp-openclaw:")
+    assert services["agent_worker_common"]["command"] == command
+
+    # The same managed config without opt-in keeps the exact template command.
+    del raw["agents"]["claw"]["isolate_gateway_config"]
+    raw["agents"]["claw"]["command"] = command[:-1]
+    path.write_text(yaml.safe_dump(raw))
+    group = resolve_groups(load_deployment(path))[0]
+    gateway = render_project(group, "suite", mounts)["services"]["agent_claw_common"]
+    assert gateway["command"] == command[:-1]
+    assert "tmpfs" not in gateway

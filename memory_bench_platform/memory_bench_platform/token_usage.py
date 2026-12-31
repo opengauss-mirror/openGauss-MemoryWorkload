@@ -230,48 +230,80 @@ def _response_usage(result):
 
 
 def _session_candidates(request, result):
+    from skills.agents.openclaw.scripts import openclaw_sessions
     from .integration import _adapter_environment
     environment = {**os.environ, **_adapter_environment.get()}
     meta = request.metadata
     aid = str(meta.get("agent_id") or environment.get("OPENCLAW_AGENT_ID") or "main")
-    folder = (Path(environment.get("OPENCLAW_STATE_DIR") or Path.home() / ".openclaw") / "agents" / aid / "sessions").resolve()
-    paths = [Path(a["path"]) for a in result.get("artifacts", [])
-             if a.get("kind") == "openclaw_session_jsonl" and a.get("path")]
-    explicit = meta.get("session_jsonl") or environment.get("OPENCLAW_SESSION_JSONL")
-    if explicit:
-        paths.append(Path(explicit))
-    sid = _object(result.get("output")).get("session_id")
     transport = result.get("transport") or environment.get("OPENCLAW_TRANSPORT", "").strip().lower()
     if not transport:
         transport = "http" if (environment.get("OPENCLAW_GATEWAY_URL")
                                or environment.get("OPENCLAW_GATEWAY_BASE_URL")) else "cli"
     key = str(meta.get("session_key") or "")
+    sid = _object(result.get("output")).get("session_id")
+    full_key = None
     if transport == "http":
-        # The HTTP runner sends an explicit session key, not the requested ID as
-        # the transcript UUID. Failed calls have no output from which to read it.
+        # Explicit IDs are keys on HTTP; the Gateway assigns the actual UUID.
         if not key and meta.get("session_id"):
             key = f"agent:{aid}:explicit:{meta['session_id']}"
+        if key:
+            full_key = key.lower() if key.lower().startswith("agent:") else f"agent:{aid.lower()}:{key.lower()}"
     elif not sid:
         sid = meta.get("session_id")
+    explicit = meta.get("session_jsonl") or environment.get("OPENCLAW_SESSION_JSONL")
+    if environment.get("OPENCLAW_STATE_DIR") == "":
+        return None, []
+    folder = (Path(environment.get("OPENCLAW_STATE_DIR") or Path.home() / ".openclaw") / "agents" / aid / "sessions").resolve()
+    if explicit:
+        # Match the runner: the explicit transcript may mirror the SQLite session.
+        return folder, [Path(explicit).resolve()]
+    paths = [Path(a["path"]) for a in result.get("artifacts", [])
+             if a.get("kind") == "openclaw_session_jsonl" and a.get("path")]
+    if paths:
+        # Reuse the runner's verified evidence instead of exporting a second time.
+        return folder, list(dict.fromkeys(p.resolve() for p in paths))
     if not sid and key:
-        index = folder / "sessions.json"
-        full_key = key.lower() if key.lower().startswith("agent:") else f"agent:{aid.lower()}:{key.lower()}"
-        if index.is_file():
-            sid = _object(json.loads(index.read_text()).get(full_key)).get("sessionId")
-        if not sid and transport != "http":
-            h = hashlib.sha256(key.encode()).hexdigest()[:32]
-            sid = f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+        if full_key:
+            sid = openclaw_sessions.lookup(folder, full_key)
+        else:
+            sid = openclaw_sessions.session_id_from_key(key)
     if sid:
-        paths.append(folder / f"{sid}.jsonl")
-    # The explicit path, state lookup and artifact can name the same file via
-    # different relative paths/symlinks. They are one evidence source.
-    return folder, list(dict.fromkeys(p.resolve() for p in paths))
+        path = openclaw_sessions.transcript(folder, sid)
+        if path:
+            paths.append(path.resolve())
+    return folder, paths
+
+
+def _prefix_digest(stream, size):
+    """Hash only the captured prefix without loading a long transcript into memory."""
+    digest = hashlib.sha256()
+    while size:
+        chunk = stream.read(min(size, 1 << 20))
+        if not chunk:
+            raise OSError("Transcript truncated during prefix check")
+        digest.update(chunk)
+        size -= len(chunk)
+    return digest.digest()
 
 
 def _session_offsets(request):
     folder, paths = _session_candidates(request, {})
-    return {str(p): (p.stat().st_ino, p.stat().st_size)
-            for p in set(paths + list(folder.glob("*.jsonl"))) if p.is_file()}
+    if folder is None:
+        return None
+    offsets = {}
+    for path in set(paths + list(folder.glob("*.jsonl"))):
+        if not path.is_file():
+            continue
+        if path in paths:
+            # Exported and explicit transcripts can be replaced atomically.
+            # Verify the old content before counting an appended suffix.
+            with path.open("rb") as stream:
+                size = os.fstat(stream.fileno()).st_size
+                offsets[str(path)] = (_prefix_digest(stream, size), size)
+        else:
+            stat = path.stat()
+            offsets[str(path)] = (stat.st_ino, stat.st_size)
+    return offsets
 
 
 def _collect_agent(request, result, before, failed, attempt_id, agent_id):
@@ -298,11 +330,14 @@ def _collect_agent(request, result, before, failed, attempt_id, agent_id):
         try:
             if not path.is_file() or before is None:
                 continue
-            inode, offset = before.get(str(path), (path.stat().st_ino, 0))
-            if path.stat().st_ino != inode or path.stat().st_size < offset:
-                warning("transcript_replaced_or_truncated", evidence_ref=str(path))
-                continue
             with path.open("rb") as f:
+                stat = os.fstat(f.fileno())
+                identity, offset = before.get(str(path), (stat.st_ino, 0))
+                if stat.st_size < offset or (
+                    _prefix_digest(f, offset) if isinstance(identity, bytes) else stat.st_ino
+                ) != identity:
+                    warning("transcript_replaced_or_truncated", evidence_ref=str(path))
+                    continue
                 f.seek(offset)
                 while True:
                     position = f.tell()

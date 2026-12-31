@@ -205,6 +205,29 @@ def test_shared_second_agent_warmup_targets_its_own_container(tmp_path):
     assert warmup_calls[0].endswith("agent_worker_common")
 
 
+@pytest.mark.parametrize("pooled", [False, True])
+def test_managed_openclaw_ignores_standalone_session_sources(tmp_path, monkeypatch, pooled):
+    path, raw = (pooled_fixture if pooled else fixture_config)(tmp_path)
+    if not pooled:
+        raw["combinations"][0]["memory_integration"] = "backend_direct"
+        path.write_text(yaml.safe_dump(raw))
+    else:
+        upstreams = [f"http://agent_claw_common_{n}:8080" for n in range(1, 4)]
+        monkeypatch.setattr("memory_bench_platform.deployment_lifecycle._pool_status",
+                            lambda url: {"upstreams": upstreams, "assignments": {}, "request_counts": {}})
+    monkeypatch.setenv("OPENCLAW_STATE_DIR", "unrelated")
+    monkeypatch.setenv("OPENCLAW_SESSION_JSONL", "unrelated.jsonl")
+    docker = RecordingDocker()
+    deploy(path, tmp_path, docker)
+
+    def invoke(argv, *, env, cwd):
+        assert env["OPENCLAW_STATE_DIR"] == ""
+        assert "OPENCLAW_SESSION_JSONL" not in env
+        return _successful_native(argv, env=env, cwd=cwd)
+
+    assert run_deployment("suite", tmp_path, "claw-common", docker, invoke) == 0
+
+
 def test_pooled_run_uses_pool_url_and_detects_restart(tmp_path, monkeypatch):
     path, _ = pooled_fixture(tmp_path)
     upstreams = [f"http://agent_claw_common_{n}:8080" for n in range(1, 4)]

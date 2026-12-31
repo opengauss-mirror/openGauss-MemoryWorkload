@@ -36,6 +36,20 @@ def required_resources(groups: tuple[DeploymentGroup, ...]) -> ResourceRequest:
     return ResourceRequest(cpu, memory)
 
 
+def _isolate_gateway_config(service: dict) -> None:
+    # Gateway may migrate its config in place. Keep the checked source intact
+    # and re-read it on each docker restart (including ingest -> QA switches).
+    if not service.get("command"):
+        raise ValueError("isolate_gateway_config requires an explicit command")
+    service["tmpfs"] = ["/run/mbp-openclaw:mode=1777,noexec,nosuid,nodev"]
+    script = SKILLS_ROOT / "agents/openclaw/scripts/start_gateway.sh"
+    target = "/opt/memory-bench/start_gateway.sh"
+    service.setdefault("volumes", []).append({
+        "type": "bind", "source": str(script.resolve()), "target": target, "read_only": True,
+    })
+    service["command"] = ["sh", target, *service["command"]]
+
+
 def _port(port: int) -> dict[str, object]:
     return {"target": port, "host_ip": "127.0.0.1", "protocol": "tcp"}
 
@@ -234,6 +248,10 @@ def render_project(group: DeploymentGroup, deployment_name: str,
         for name in names:
             services[name] = _service(template, group.source_root, generated_mounts.get(name, []),
                                       agent_network_membership, endpoint_vars(template, combo.id), deps, name, state_root)
+            if template.skill == "openclaw" and template.isolate_gateway_config:
+                config_path = services[name]["environment"].get("OPENCLAW_CONFIG_PATH")
+                if combo.plugin_runtime or any(m["target"] == config_path for m in generated_mounts.get(name, [])):
+                    _isolate_gateway_config(services[name])
             if combo.execution.sample_concurrency > 1 and template.healthcheck_interval_seconds is None:
                 # Check restarted sample Gateways promptly unless the deployment overrides the interval.
                 services[name]["healthcheck"]["interval"] = "10s"

@@ -10,6 +10,9 @@ from datetime import datetime
 from urllib.parse import urlsplit
 from uuid import UUID
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "agents/openclaw/scripts"))
+import openclaw_sessions
+
 SEARCH = "jiuwen__memory_search"
 ADD = "jiuwen__memory_add"
 INGEST_AGENT = "jiuwen-ingest"
@@ -23,8 +26,8 @@ def transcript(result, state_dir, agent):
     if not sid:
         return None, []
     sid = str(UUID(sid))
-    file = state_dir / "agents" / agent / "sessions" / f"{sid}.jsonl"
-    if not file.is_file():
+    file = openclaw_sessions.transcript(state_dir / "agents" / agent / "sessions", sid)
+    if not file or not file.is_file():
         return None, []
     return sid, [json.loads(line).get("message", {}) for line in file.read_text().splitlines()]
 

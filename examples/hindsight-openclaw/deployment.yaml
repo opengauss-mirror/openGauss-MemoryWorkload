@@ -5,6 +5,7 @@ name: hindsight-openclaw-locomo
 agents:
   claw:
     skill: openclaw
+    isolate_gateway_config: true
     image:
       name: ${OPENCLAW_IMAGE}
     command:
@@ -23,8 +24,8 @@ agents:
       - node
       - -e
       - (async()=>{if(!(await
-        fetch(process.env.MEMORY_URL+'/health')).ok)throw Error('memory not ready');console.log(JSON.stringify({version:require('/app/package.json').version,endpoints:{MEMORY_URL:process.env.MEMORY_URL},reachable:{memory:true},effective_parameters:{}}))})().catch(e=>{console.error(e.message);process.exit(1)})
-      expected_version: 2026.6.9
+        fetch(process.env.MEMORY_URL+'/health')).ok)throw Error('memory not ready');console.log(JSON.stringify({version:require('node:child_process').execFileSync('openclaw',['--version'],{encoding:'utf8'}).trim(),endpoints:{MEMORY_URL:process.env.MEMORY_URL},reachable:{memory:true},effective_parameters:{}}))})().catch(e=>{console.error(e.message);process.exit(1)})
+      expected_version: ${OPENCLAW_EXPECTED_VERSION:-auto}
     client:
       endpoint_env: OPENCLAW_GATEWAY_URL
     service_endpoints:

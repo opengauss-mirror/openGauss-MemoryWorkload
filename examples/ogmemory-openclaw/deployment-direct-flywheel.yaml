@@ -6,6 +6,7 @@ hardware_profile: arm183-bge-m3
 agents:
   claw:
     skill: openclaw
+    isolate_gateway_config: true
     image: {name: "${OPENCLAW_IMAGE}"}
     resources: {cpus: 8, memory_mb: 16384}
     command: [openclaw, gateway, run]
@@ -17,7 +18,7 @@ agents:
       - -e
       - fetch('http://127.0.0.1:18789/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))
     verify:
-      expected_version: 2026.6.9
+      expected_version: ${OPENCLAW_EXPECTED_VERSION:-auto}
       command:
         - node
         - -e
@@ -29,7 +30,7 @@ agents:
             const primary=config.agents.defaults.model.primary;
             if(primary!=="bench/"+model || !provider.apiKey) throw Error("model mismatch");
             if(!(await fetch(process.env.MEMORY_URL+"/api/v1/health")).ok) throw Error("unreachable");
-            console.log(JSON.stringify({version:require("/app/package.json").version,
+            console.log(JSON.stringify({version:require('node:child_process').execFileSync('openclaw',['--version'],{encoding:'utf8'}).trim(),
               endpoints:{MEMORY_URL:process.env.MEMORY_URL},reachable:{memory:true},
               effective_parameters:{primary,llm:{provider:provider.api,model,
                 hosted:new URL(provider.baseUrl).origin==="https://api.deepseek.com",

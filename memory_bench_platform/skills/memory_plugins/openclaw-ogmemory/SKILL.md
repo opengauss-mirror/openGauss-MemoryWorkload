@@ -16,11 +16,12 @@
   `sessions.compact` 调用原生 context engine，触发提取与归档。QA 关闭 `autoCapture`，
   使用新会话通过 `assemble/compose` 召回；不需要新增“只缓冲”插件开关。
 - 明确开启原生 `compactTakeoverEnabled`，使用 `shortTermIndexMode=async`，不修改插件源码。
+- 托管部署从专属 Gateway 挂载的状态目录读取会话和 Token 证据，保留 `OGMEM_GATEWAY_CONTAINER` 执行原生压缩。
 - 基准测试使用 HTTP `/v1/responses`：回答/写入指令放 `instructions`，用户内容放 `input`。
   指令不再拼入检索文本。带基准指令的任务不支持 CLI `--message` 回退。
 - `run_lifecycle.py` 更新专用配置、重启专用 Docker Gateway 并等待就绪，再记录已加载的配置哈希。
   需要在同一 Docker 主机上运行 Workload；不支持共享 Gateway 或并发使用同一 runtime。
-- HTTP 会话 ID 从 Gateway 的 `sessions.json` 读取，不使用 CLI 的哈希值代替。
+- HTTP 会话 ID 从 Gateway 的 `sessions.json` 或 Agent SQLite 会话索引 读取，不使用 CLI 的哈希值代替。
 - 每个 run + sample 使用独立 account/user，同时设置匹配的 `authAccountId`。
   仅支持 OpenClaw 的 `main` Agent。历史写入、就绪检查和 QA 均使用 `main`。
   历史与 QA 使用相同记忆身份，每个问题使用独立 OpenClaw session。

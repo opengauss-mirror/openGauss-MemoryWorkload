@@ -71,6 +71,18 @@ class Verify(StrictModel):
     command: list[str]
     expected_version: str
 
+    def accepts_version(self, actual: object, *, skill: str | None) -> bool:
+        if skill != "openclaw":
+            return actual == self.expected_version
+        if not isinstance(actual, str) or not actual.strip():
+            return False
+        from skills.agents.openclaw.scripts.healthcheck import parse_version
+
+        version = parse_version(actual)
+        if self.expected_version == "auto":
+            return version is not None
+        return actual == self.expected_version or version == self.expected_version
+
 
 class Resources(StrictModel):
     cpus: float | None = None
@@ -108,6 +120,7 @@ class ModelProxy(StrictModel):
 
 
 class Service(StrictModel):
+    isolate_gateway_config: bool = False
     privileged: bool = False
     skill: str | None = None
     image: Image | None = None

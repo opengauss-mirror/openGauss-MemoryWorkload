@@ -5,6 +5,7 @@ name: memos-openclaw-locomo
 agents:
   claw:
     skill: openclaw
+    isolate_gateway_config: true
     image:
       name: ${OPENCLAW_IMAGE}
     command:
@@ -24,8 +25,8 @@ agents:
       command:
       - node
       - -e
-      - (async()=>{console.log(JSON.stringify({version:require('/app/package.json').version,endpoints:{},reachable:{},effective_parameters:{}}))})().catch(e=>{console.error(e.message);process.exit(1)})
-      expected_version: 2026.6.9
+      - (async()=>{console.log(JSON.stringify({version:require('node:child_process').execFileSync('openclaw',['--version'],{encoding:'utf8'}).trim(),endpoints:{},reachable:{},effective_parameters:{}}))})().catch(e=>{console.error(e.message);process.exit(1)})
+      expected_version: ${OPENCLAW_EXPECTED_VERSION:-auto}
     client:
       endpoint_env: OPENCLAW_GATEWAY_URL
 memories:

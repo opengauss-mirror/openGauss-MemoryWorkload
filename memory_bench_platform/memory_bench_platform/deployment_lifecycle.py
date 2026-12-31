@@ -109,7 +109,7 @@ def _verify_service(docker: DockerClient, container_id: str, template: Service,
             issues.append(f"mount changed: {mount['target']}")
     if template.verify:
         result = docker.exec_json(container_id, template.verify.command)
-        if result.get("version") != template.verify.expected_version:
+        if not template.verify.accepts_version(result.get("version"), skill=template.skill):
             issues.append("version changed")
         for key, value in rendered.get("environment", {}).items():
             if key in template.service_endpoints and result.get("endpoints", {}).get(key) != value:

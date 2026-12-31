@@ -17,6 +17,9 @@ import time
 import urllib.request
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "agents/openclaw/scripts"))
+import openclaw_sessions
+
 PLUGIN = 'memos-local-plugin'
 VERSION = '2.0.8'
 QA_READ_ONLY_TOOLS = ('memos_search', 'memos_get')
@@ -221,10 +224,11 @@ def audit_session(root, pending, handle):
     if not re.fullmatch(r'[A-Za-z0-9_-]+', sid):
         raise ValueError('Invalid actual session ID')
     directory = root / 'state/agents/main/sessions'
-    index = json.loads((directory / 'sessions.json').read_text())
-    if index.get(pending['session_key'], {}).get('sessionId') != sid:
+    if openclaw_sessions.lookup(directory, pending['session_key']) != sid:
         raise ValueError('Actual QA session index mismatch')
-    path = directory / (sid + '.jsonl')
+    path = openclaw_sessions.transcript(directory, sid)
+    if not path:
+        raise ValueError('Missing QA transcript')
     records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
     if not records or not any(x.get('message', {}).get('role') == 'assistant' for x in records):
         raise ValueError('Missing QA transcript')
@@ -407,8 +411,8 @@ def _dispatch(request, root, info, config):
             if phase != state['phase'] or meta.get('scope_id') != state['scope_id']:
                 raise ValueError('Scope/phase mismatch')
             key = session_key(req)
-            index = root / 'state/agents/main/sessions/sessions.json'
-            if key in state.get('failed_ingest_sessions', []) or key in state.get('failed_qa_sessions', []) or (index.exists() and key in json.loads(index.read_text())):
+            index = root / 'state/agents/main/sessions'
+            if key in state.get('failed_ingest_sessions', []) or key in state.get('failed_qa_sessions', []) or openclaw_sessions.lookup(index, key) is not None:
                 raise ValueError('Session already exists')
             state[lease] = {'nonce': uuid.uuid4().hex, 'session_key': key, 'phase': phase, 'log_since': time.time(), 'before': db_snapshot(db)}
             output = state[lease]

@@ -5,6 +5,7 @@ name: mem0-openclaw-locomo
 agents:
   claw:
     skill: openclaw
+    isolate_gateway_config: true
     image:
       name: ${OPENCLAW_IMAGE}
     command:
@@ -25,8 +26,8 @@ agents:
       - node
       - -e
       - (async()=>{await
-        new Promise((ok,no)=>{const s=require('node:net').connect(5432,'vector',()=>{s.end();ok()});s.on('error',no);s.setTimeout(5000,()=>s.destroy(Error('timeout')))});console.log(JSON.stringify({version:require('/app/package.json').version,endpoints:{VECTOR_URL:process.env.VECTOR_URL},reachable:{vector:true},effective_parameters:{}}))})().catch(e=>{console.error(e.message);process.exit(1)})
-      expected_version: 2026.6.9
+        new Promise((ok,no)=>{const s=require('node:net').connect(5432,'vector',()=>{s.end();ok()});s.on('error',no);s.setTimeout(5000,()=>s.destroy(Error('timeout')))});console.log(JSON.stringify({version:require('node:child_process').execFileSync('openclaw',['--version'],{encoding:'utf8'}).trim(),endpoints:{VECTOR_URL:process.env.VECTOR_URL},reachable:{vector:true},effective_parameters:{}}))})().catch(e=>{console.error(e.message);process.exit(1)})
+      expected_version: ${OPENCLAW_EXPECTED_VERSION:-auto}
     client:
       endpoint_env: OPENCLAW_GATEWAY_URL
     service_endpoints:
